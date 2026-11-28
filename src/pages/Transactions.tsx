@@ -6,7 +6,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import { cn } from '@/lib/utils'
-import { toAgorot, txInvoiceAgorot, txSupplierAgorot, txIncomeAgorot, txSupplierAmount, txIncome, jerusalemYearMonth } from '@/lib/finance'
+import { toAgorot, txInvoicedAgorot, txSupplierAgorot, txIncomeAgorot, txSupplierAmount, txIncome, jerusalemYearMonth } from '@/lib/finance'
+import { fmtIsoDate } from '@/lib/placement'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { normalizeLead } from '@/lib/bonus'
 import type {
@@ -50,6 +51,9 @@ const HEBREW_MONTHS = [
   'ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני',
   'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר',
 ]
+
+// dd/MM/yy (chip) — from the date string, never new Date()
+const shortDate = (iso: string | null | undefined) => { const d = fmtIsoDate(iso); return d.length === 10 ? `${d.slice(0, 6)}${d.slice(8)}` : d }
 
 const formatCurrency = (n: number | null | undefined) => {
   if (n == null) return '—'
@@ -140,6 +144,15 @@ export default function Transactions() {
     return m
   }, [allBillingEvents])
 
+  // Repair 40 (D1): סכום חשבונית = what has actually been issued as a חשבון עסקה (Σ non-cancelled events
+  // with a document). הכנסה stays the expected income of the deal. One definition: finance.ts.
+  const invoicedByTxn = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const [id, evs] of eventsByTxn) m.set(id, txInvoicedAgorot({ id }, evs))
+    return m
+  }, [eventsByTxn])
+  const invoicedAgorot = (t: Transaction) => invoicedByTxn.get(t.id) ?? 0
+
   const approveMut = useMutation({
     mutationFn: async (txnId: string) => {
       // 10s abort so a hung approve can't freeze the row's button.
@@ -187,6 +200,7 @@ export default function Transactions() {
   const filterClosingYear = param('year', 'all')
   const filterLead = param('lead', 'all')
   const filterService = param('svc', 'all')
+  const filterPlacement = param('ps', 'all') // Repair 40 (D7): all | active | not_completed
   const payMode: 'due' | 'paid' = !isRecruiter && param('pm', 'due') === 'paid' ? 'paid' : 'due'
   const payFrom = isRecruiter ? '' : param('from')
   const payTo = isRecruiter ? '' : param('to')
@@ -270,7 +284,7 @@ export default function Transactions() {
   const payRangeActive = !!(payFrom || payTo)
   const anyFilterActive =
     !!searchDebounced || filterClosingYear !== 'all' || filterClosingMonth !== 'all' ||
-    filterLead !== 'all' || filterService !== 'all' || billBuckets.size > 0 || payRangeActive
+    filterLead !== 'all' || filterService !== 'all' || filterPlacement !== 'all' || billBuckets.size > 0 || payRangeActive
 
   const filtered = useMemo(() => {
     return transactions.filter((t) => {
@@ -282,6 +296,7 @@ export default function Transactions() {
         const name = resolveServiceName(t)
         if (filterService === 'none' ? name !== '' : name !== filterService) return false
       }
+      if (filterPlacement !== 'all' && (t.placement_status ?? 'active') !== filterPlacement) return false
       const evs = eventsByTxn.get(t.id) ?? []
       if (!billMatches(evs)) return false
       if (payRangeActive) {
@@ -295,7 +310,7 @@ export default function Transactions() {
       return true
     })
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transactions, searchDebounced, filterClosingMonth, filterClosingYear, filterLead, filterService, billBuckets, payMode, payFrom, payTo, eventsByTxn, serviceNameById, today])
+  }, [transactions, searchDebounced, filterClosingMonth, filterClosingYear, filterLead, filterService, filterPlacement, billBuckets, payMode, payFrom, payTo, eventsByTxn, serviceNameById, today])
 
   const clearAllFilters = () => {
     setSearchInput('')
@@ -312,6 +327,7 @@ export default function Transactions() {
     key === 'service_type' ? resolveServiceName(t)
     : key === 'supplier_amount_calc' ? txSupplierAmount(t)
     : key === 'income_calc' ? txIncome(t)
+    : key === 'net_invoice_amount' ? invoicedAgorot(t)
     : (t as Record<string, unknown>)[key]
 
   const sorted = useMemo(() => {
@@ -319,7 +335,7 @@ export default function Transactions() {
     arr.sort((a, b) => compareBySort(a, b, sort, getSortValue))
     return arr
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtered, sort, serviceNameById])
+  }, [filtered, sort, serviceNameById, invoicedByTxn])
 
   // Totals row — derived from `sorted` (the exact rows rendered) so the footer
   // always matches what is visible. Integer agorot to avoid float drift.
@@ -330,11 +346,12 @@ export default function Transactions() {
     let pending = 0
     let pendingCount = 0
     for (const t of sorted) {
-      invoice += txInvoiceAgorot(t)
+      invoice += invoicedByTxn.get(t.id) ?? 0
       supplier += txSupplierAgorot(t)
       income += txIncomeAgorot(t)
       if (t.needs_approval && !t.approved_at) {
-        pending += txInvoiceAgorot(t)
+        // expected basis (הכנסה): an unapproved deal cannot have an issued invoice
+        pending += txIncomeAgorot(t)
         pendingCount += 1
       }
     }
@@ -346,7 +363,7 @@ export default function Transactions() {
       pendingApprovalTotal: pending / 100,
       pendingApprovalCount: pendingCount,
     }
-  }, [sorted])
+  }, [sorted, invoicedByTxn])
 
   const [wizardOpen, setWizardOpen] = useState(false)
   const [editing, setEditing] = useState<Transaction | null>(null)
@@ -455,6 +472,20 @@ export default function Transactions() {
               <SelectItem value="all">כל סוגי השירות</SelectItem>
               {serviceTypes.map((s) => (<SelectItem key={s.id} value={s.name}>{s.name}</SelectItem>))}
               <SelectItem value="none">ללא סוג שירות</SelectItem>
+            </SelectContent>
+          </Select>
+
+          {/* Repair 40 (D7) — סטטוס השמה */}
+          <Select value={filterPlacement} onValueChange={(v) => setParam('ps', v ?? 'all')}>
+            <SelectTrigger className="w-40 shrink-0 border-purple-200 focus:ring-purple-400" data-testid="filter-placement">
+              <span className="text-sm truncate">
+                {filterPlacement === 'active' ? 'סטטוס השמה: פעילה' : filterPlacement === 'not_completed' ? 'סטטוס השמה: לא הושלמה' : 'סטטוס השמה'}
+              </span>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">הכל</SelectItem>
+              <SelectItem value="active">פעילה</SelectItem>
+              <SelectItem value="not_completed">לא הושלמה</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -572,6 +603,14 @@ export default function Transactions() {
                             {t.period_start ?? ''} → {t.period_end ?? ''}
                           </span>
                         ) : positionCandidate || '—'}
+                        {t.placement_status === 'not_completed' && (
+                          <span
+                            className="block w-fit mt-0.5 rounded-full border border-red-200 bg-red-50 px-2 text-[11px] leading-5 text-red-600 font-normal"
+                            data-testid="placement-chip"
+                          >
+                            לא הושלמה · {shortDate(t.placement_status_date)}
+                          </span>
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         {t.kind === 'service' ? formatCurrency(t.salary) : '—'}
@@ -586,7 +625,7 @@ export default function Transactions() {
                       <TableCell className="text-right">
                         <DateCell value={t.work_start_date} />
                       </TableCell>
-                      {!isRecruiter && <TableCell className="text-right">{formatCurrency(t.net_invoice_amount)}</TableCell>}
+                      {!isRecruiter && <TableCell className="text-right" data-testid="cell-invoiced">{formatCurrency(invoicedAgorot(t) / 100)}</TableCell>}
                       {showSupplier && (
                         <TableCell className="text-right">
                           {toAgorot(t.supplier_percent) > 0 ? formatCurrency(txSupplierAmount(t)) : '—'}
@@ -637,16 +676,18 @@ export default function Transactions() {
                   <TableCell className="text-right" />
                   <TableCell className="text-right">
                     {formatCurrency(totals.invoiceTotal)}
-                    {totals.pendingApprovalCount > 0 && (
-                      <span className="block text-xs text-amber-600 font-normal">
-                        מתוכם ממתין לאישור: {formatCurrency(totals.pendingApprovalTotal)}
-                      </span>
-                    )}
                   </TableCell>
                   {showSupplier && (
                     <TableCell className="text-right">{formatCurrency(totals.supplierTotal)}</TableCell>
                   )}
-                  <TableCell className="text-right">{formatCurrency(totals.incomeTotal)}</TableCell>
+                  <TableCell className="text-right">
+                    {formatCurrency(totals.incomeTotal)}
+                    {totals.pendingApprovalCount > 0 && (
+                      <span className="block text-xs text-amber-600 font-normal" data-testid="pending-approval-line">
+                        מתוכם ממתין לאישור: {formatCurrency(totals.pendingApprovalTotal)}
+                      </span>
+                    )}
+                  </TableCell>
                   <TableCell className="text-right" />
                   <TableCell className="text-right" />
                 </TableRow>

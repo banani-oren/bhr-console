@@ -51,6 +51,8 @@ import { computeHoursInvoiceAmount, isGiyusName, sumEventInvoice } from '@/lib/f
 import { buildDealEvents } from '@/lib/dealEvents'
 import { HOURS_SERVICE_NAME, hoursCloseFields, isHoursServiceName } from '@/lib/hoursService'
 import { Badge } from '@/components/ui/badge'
+import PlacementStatusField from '@/components/PlacementStatus'
+import { fmtIsoDate, type PlacementResult, type PlacementStatusValue } from '@/lib/placement'
 import { Separator } from '@/components/ui/separator'
 import {
   Select,
@@ -245,6 +247,9 @@ export default function TransactionDialog({
   // actually changed it (vs. just re-saving other fields) before offering to
   // recalculate billing events.
   const originalFinalSalaryRef = useRef<number>(0)
+  // Repair 40: סטטוס השמה lives outside DialogState on purpose — it is written ONLY by set_placement_status
+  // (never by שמור) and is refreshed from the RPC result, because `editing` is the table's stale copy.
+  const [placement, setPlacement] = useState<{ status: PlacementStatusValue; date: string | null }>({ status: 'active', date: null })
 
   // Last-resort safety net backing up handleSave's own 10s abort timeout.
   useSaveWatchdog(saveStatus === 'saving', () => {
@@ -305,6 +310,7 @@ export default function TransactionDialog({
         editing.close_date ??
         (typeof custom.sign_date === 'string' ? (custom.sign_date as string) : null)
       originalFinalSalaryRef.current = Number(custom.final_salary) || 0
+      setPlacement({ status: editing.placement_status ?? 'active', date: editing.placement_status_date ?? null })
       setState({
         kind: editing.kind ?? 'service',
         service_type_id: editing.service_type_id,
@@ -333,6 +339,7 @@ export default function TransactionDialog({
       })
     } else {
       originalFinalSalaryRef.current = 0
+      setPlacement({ status: 'active', date: null })
       const s = emptyState(profile?.full_name ?? '')
       if (initial) {
         s.kind = initial.kind ?? s.kind
@@ -553,6 +560,13 @@ export default function TransactionDialog({
         }
       }
 
+      // Repair 40: a לא הושלמה deal keeps the reduced value set by set_placement_status — a save must not
+      // recompute or mirror it back to salary × commission%.
+      if (placement.status === 'not_completed') {
+        delete payload.net_invoice_amount
+        delete payload.commission_amount
+      }
+
       for (const k of ['commission_percent', 'salary', 'net_invoice_amount', 'commission_amount', 'hours_total', 'hourly_rate_used']) {
         if (payload[k] !== undefined && payload[k] !== null && payload[k] !== '') {
           payload[k] = Number(payload[k])
@@ -586,6 +600,8 @@ export default function TransactionDialog({
         advanceAmount: effectiveAdvanceAmount,
         existingEvents: txnBillingEvents,
         shouldReconcile,
+        warrantyEndDate: state.warranty_end_date,
+        placementNotCompleted: placement.status === 'not_completed',
       })
 
       // Auto-flip pending → to_bill for past-dated events when the transaction is approved.
@@ -664,6 +680,19 @@ export default function TransactionDialog({
     } finally {
       clearTimeout(timeoutId)
     }
+  }
+
+  // Repair 40: the RPC already committed — mirror its result into the dialog so a later שמור cannot
+  // resurrect the old value, then refresh the table + this deal's events.
+  const handlePlacementApplied = (r: PlacementResult) => {
+    setPlacement({ status: r.status, date: r.date })
+    if (r.new_net != null) {
+      const net = Number(r.new_net)
+      setState((s) => ({ ...s, net_invoice_amount: net, custom: { ...s.custom, net_invoice_amount: net } }))
+    }
+    queryClient.invalidateQueries({ queryKey: ['transactions'] })
+    queryClient.invalidateQueries({ queryKey: ['billing_events'] })
+    void refetchEvents()
   }
 
   const isGiyus = isGiyusName(state.service_type_name)
@@ -1089,6 +1118,17 @@ export default function TransactionDialog({
                       onChange={(e) => setState((s) => ({ ...s, close_date: e.target.value || null }))}
                     />
                   </div>
+                  {/* Repair 40 — סטטוס השמה (גיוס, existing deals). Changes only through the RPC + confirmation. */}
+                  {isGiyus && editing && (
+                    <PlacementStatusField
+                      transactionId={editing.id}
+                      status={placement.status}
+                      statusDate={placement.date}
+                      canEdit={!isRecruiterView}
+                      currentNet={state.net_invoice_amount ?? (Number(state.custom.net_invoice_amount) || null)}
+                      onApplied={handlePlacementApplied}
+                    />
+                  )}
                 </>
               )}
               <div className="space-y-1.5 md:col-span-2">
@@ -1185,6 +1225,7 @@ export default function TransactionDialog({
                 onChange={() => refetchEvents()}
                 transaction={editing}
                 selectedClient={selectedClient}
+                placementDate={placement.status === 'not_completed' ? placement.date : null}
               />
             </>
           )}
@@ -1229,12 +1270,15 @@ function BillingEventsPanel({
   onChange,
   transaction,
   selectedClient,
+  placementDate,
 }: {
   events: BillingEvent[]
   approved: boolean
   onChange: () => void
   transaction: Transaction
   selectedClient: Client | null
+  /** Repair 40: set (dd) when the placement is לא הושלמה — banner + no auto-generation (D6). */
+  placementDate: string | null
 }) {
   const { profile } = useAuth()
   // Billing-event management is the back-office function: both admin and
@@ -1253,6 +1297,11 @@ function BillingEventsPanel({
       <h3 className="text-sm font-semibold text-purple-700 mb-3">
         חיובים ותשלומים{!approved && <span className="text-amber-600 text-xs ms-2">(העסקה ממתינה לאישור)</span>}
       </h3>
+      {placementDate && (
+        <div className="mb-3 rounded-md border border-red-200 bg-red-50/70 px-3 py-2 text-sm text-red-700" data-testid="placement-banner">
+          ההשמה לא הושלמה · {fmtIsoDate(placementDate)} — חיובים עתידיים בוטלו
+        </div>
+      )}
       {events.length === 0 ? (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">אין אירועי חיוב לעסקה זו.</p>
@@ -1261,6 +1310,7 @@ function BillingEventsPanel({
               transaction={transaction}
               selectedClient={selectedClient}
               onGenerated={onChange}
+              blocked={!!placementDate}
             />
           )}
         </div>
@@ -1415,10 +1465,13 @@ function GenerateBillingEventsButton({
   transaction,
   selectedClient,
   onGenerated,
+  blocked = false,
 }: {
   transaction: Transaction
   selectedClient: Client | null
   onGenerated: () => void
+  /** Repair 40 / D6: placement is לא הושלמה — no auto-generated events. */
+  blocked?: boolean
 }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1457,6 +1510,7 @@ function GenerateBillingEventsButton({
         candidateName,
         serviceType,
         advanceBillingDate: transaction.entry_date,
+        warrantyEndDate: isGiyusName(serviceType) ? transaction.warranty_end_date : null,
       })
       await upsertBillingEvents(transaction.id, events, controller.signal)
 
@@ -1491,7 +1545,8 @@ function GenerateBillingEventsButton({
         size="sm"
         variant="outline"
         className="text-purple-700 border-purple-300"
-        disabled={loading}
+        disabled={loading || blocked}
+        title={blocked ? 'ההשמה לא הושלמה — לא נוצרים אירועי חיוב אוטומטית' : undefined}
         onClick={handleGenerate}
       >
         {loading ? 'יוצר...' : 'צור אירועי חיוב'}
@@ -1634,6 +1689,9 @@ function BillingEventRow({
           <span className={`inline-block w-2.5 h-2.5 rounded-full flex-shrink-0 ${STATUS_COLOR[event.status]}`} />
           <span className="text-sm font-medium">{event.description ?? '—'}</span>
           <Badge variant="outline" className="text-xs">{STATUS_LABEL[event.status]}</Badge>
+          {event.status === 'cancelled' && event.cancelled_reason === 'placement_not_completed' && (
+            <span className="text-xs text-red-600" data-testid="cancel-reason">בוטל — ההשמה לא הושלמה</span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <Input
