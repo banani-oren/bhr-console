@@ -78,13 +78,13 @@ Changed 2026-10-17 (Repair 21) — **authorized by Oren**: removed שירות + 
 | # | Header | Source |
 |---|---|---|
 | 1 | לקוח (+ amber "ממתין לאישור" badge under the name when unapproved) | `t.client_name` |
-| 2 | משרה / מועמד | `t.position_name` + `t.candidate_name` |
+| 2 | משרה / מועמד (+ Repair 40: muted-red chip "לא הושלמה · dd/MM/yy" when `placement_status='not_completed'` — no new column) | `t.position_name` + `t.candidate_name` |
 | 3 | שכר | `t.salary` |
 | 4 | % עמלה | `t.commission_percent` |
 | 5 | מוביל | `t.service_lead` |
 | 6 | תאריך סגירה | `t.close_date` |
 | 7 | תחילת עבודה | `t.work_start_date` |
-| 8 | סכום חשבונית | `t.net_invoice_amount` |
+| 8 | סכום חשבונית — **Repair 40 (Oren 2026-11-28): what has ACTUALLY been invoiced** = Σ amount of the deal's non-cancelled events with a חשבון עסקה/קבלה (`txInvoicedAgorot`, `finance.ts`); ₪0 until the first invoice is issued. The contracted deal value is **הכנסה** (col 10), not this column | `txInvoicedAgorot(t, events)` (sort key `net_invoice_amount` sorts by it) |
 | 9 | עמלת ספק — **admin + administration only** (recruiters: header, cell and footer cell omitted) | `txSupplierAmount(t)` |
 | 10 | הכנסה | `txIncome(t)` |
 | 11 | חיובים | billing event status dots |
@@ -92,9 +92,9 @@ Changed 2026-10-17 (Repair 21) — **authorized by Oren**: removed שירות + 
 
 Recruiters therefore see 11 columns. Service type is no longer a column but stays searchable (`resolveServiceName` is in the search predicate).
 
-Footer: totals row (Repair 20, extended Repair 21) — count in col 1; סכום חשבונית total (+ "מתוכם ממתין לאישור" sub-line) under col 8; עמלת ספק total (admin/administration) and הכנסה total — all derived from the visible (`sorted`) set via `finance.ts`. No footer in loading/empty states.
+Footer: totals row (Repair 20, extended Repair 21, Repair 40) — count in col 1; סכום חשבונית total (Σ invoiced) under col 8; the "מתוכם ממתין לאישור" amber sub-line is on the **expected (הכנסה) basis** and sits under col 10 since Repair 40 (an unapproved deal cannot have an invoice); עמלת ספק total (admin/administration) and הכנסה total — all derived from the visible (`sorted`) set via `finance.ts`. No footer in loading/empty states.
 
-Filters (Repair 26, requested by Oren 2026-10-18 — do NOT "restore" Repair 8's removal of the old dropdowns; these are new and deliberate): search · **שנה** · **חודש סגירה** · **מוביל** (admin/administration only; `normalizeLead`) · **סוג שירות** (service_types names + "ללא סוג שירות"; matched through `resolveServiceName`) · **מועד תשלום** (toggle צפוי=`due_date` / בפועל=`payment_date`, from/to range, any non-cancelled event in range) · **חיובים header popover** (multi-select buckets: טרם חויב, לחיוב עכשיו, ממתין לתשלום, באיחור [`isOverduePayment`, no payment_date], שולם, מבוטל, ללא חיובים — a deal matches if ANY event is in ANY selected bucket). All filters combine; the totals row follows them. **State lives in the URL query string** (`q`, `year`, `month`, `lead`, `svc`, `pm`, `from`, `to`, `bill` comma list; defaults are omitted) — no localStorage. "נקה סינונים" appears whenever any filter is active. Filter rows wrap (no horizontal scroll). Defaults: כל השנים + כל החודשים. *(The old "month filter has no year" limitation was resolved by Repair 25, 2026-10-17.)*
+Filters (Repair 26, requested by Oren 2026-10-18 — do NOT "restore" Repair 8's removal of the old dropdowns; these are new and deliberate): search · **שנה** · **חודש סגירה** · **מוביל** (admin/administration only; `normalizeLead`) · **סוג שירות** (service_types names + "ללא סוג שירות"; matched through `resolveServiceName`) · **מועד תשלום** (toggle צפוי=`due_date` / בפועל=`payment_date`, from/to range, any non-cancelled event in range) · **סטטוס השמה** (Repair 40, URL `ps` = `active` | `not_completed`; all roles) · **חיובים header popover** (multi-select buckets: טרם חויב, לחיוב עכשיו, ממתין לתשלום, באיחור [`isOverduePayment`, no payment_date], שולם, מבוטל, ללא חיובים — a deal matches if ANY event is in ANY selected bucket). All filters combine; the totals row follows them. **State lives in the URL query string** (`q`, `year`, `month`, `lead`, `svc`, `ps`, `pm`, `from`, `to`, `bill` comma list; defaults are omitted) — no localStorage. "נקה סינונים" appears whenever any filter is active. Filter rows wrap (no horizontal scroll). Defaults: כל השנים + כל החודשים. *(The old "month filter has no year" limitation was resolved by Repair 25, 2026-10-17.)*
 
 ---|---|---|
 | 1 | לקוח | `t.client_name` |
@@ -135,6 +135,7 @@ App Dev/
 │   │   ├── auditLabels.ts              # Repair 24: Hebrew field-label map + value formatting + Jerusalem timestamp/boundary helpers for the audit log
 │   │   ├── bonus.ts                    # Bonus engine — single source of truth for every bonus surface (Repair 16). fetchBonusEvents() → buildBonusDeals() → buildLedgerFromDeals(): a DEAL counts only when fully collected, at full value, in the month of its last payment (Repair 27); paymentIncomeByMonth() = per-payment INCOME (not bonus). See "Bonus Engine".
 │   │   ├── billingBuckets.ts           # Repair 29: BILL_BUCKETS (טרם חויב · לחיוב עכשיו · ממתין לתשלום · באיחור · שולם · מבוטל) with `match(event, today)` — the ONE definition shared by Transactions (חיובים popover) and BillingReports (סטטוס popover)
+│   │   ├── placement.ts                # Repair 40: PlacementResult types, PLACEMENT_LABEL, fmtIsoDate (dd/MM/yyyy by string slice), placementErrorMessage (RPC codes → Hebrew)
 │   │   ├── dealEvents.ts               # Repair 31: buildDealEvents() — the billing-event drafts of a deal save (extracted verbatim from TransactionDialog.handleSave); run in the browser for admin/administration and server-side by recruiter-save-deal
 │   │   ├── bonusOverview.ts            # Repair 31: buildBonusOverview() — recruiter bonus payload (amounts + deal COUNTS only) on top of bonus.ts; runs in my-bonus-overview
 │   │   ├── ilCalendar.ts               # Repair 32: THE Israeli working-day calendar — IL_NON_WORKING_DAYS (19 days, 2026–2027), isWorkday / isNonWorkingDay / isErevHoliday / addBusinessDays / workdaysBetween / expectedHours / workdaysLeftInMonth. Matched pair with il_non_working_days + bhr_is_workday + bhr_add_business_days; `npm run test:calendar` fails on any drift
@@ -160,6 +161,7 @@ App Dev/
 │   │   ├── Layout.tsx                  # Desktop shell: RTL sidebar (right) + main content
 │   │   ├── RequireRole.tsx             # Route guard — checks profile.role
 │   │   ├── TransactionDialog.tsx       # Add/edit transaction (dynamic fields from ServiceType)
+│   │   ├── PlacementStatus.tsx         # Repair 40: סטטוס השמה field (+ תאריך סטטוס) of TransactionDialog's תאריכים section and its dry-run confirmation dialog; ALL status changes go through set_placement_status
 │   │   ├── DeleteTransactionDialog.tsx # Repair 26: deliberate deal delete — shows what is deleted with the deal (billed/paid warning), forces release/move choice for linked hours, calls delete_transaction RPC, inline Hebrew errors, 10s abort
 │   │   ├── UnsentInvoicesDialog.tsx    # Repair 36: popup of חשבונות עסקה that should already have gone to the client (isUnsentInvoiceDue), once per full load for admin + administration; mounted in Layout.tsx
 │   │   ├── AgreementUploader.tsx       # PDF upload + extract-agreement edge function
@@ -252,6 +254,7 @@ App Dev/
 │       ├── 20261020_2_attendance_recruiter_window.sql # Repair 32: recruiter attendance writes limited to the current month (RLS)
 │       ├── 20261022_repair35_picker_and_client_status.sql # Repair 35: picker always returns p_id; clients.status CHECK/NOT NULL/default
 │       ├── 20261023_repair36_invoice_sent.sql        # Repair 36: billing_events.invoice_sent / invoice_send_date / invoice_send_date_is_manual + trigger + save RPC INSERT list + backfill
+│       ├── 20261128_repair40_placement_status.sql    # Repair 40: transactions.placement_status/_date/_original_net (+CHECKs, guard trigger), billing_events.cancelled_reason, set_placement_status() RPC (+dry-run), my_deals returns the status
 │       └── 20261017_2_hours_deals_backfill.sql       # Repair 25: fill-only, idempotent backfill of hours deals (service type, kind, period, rate, net, close date, closing month/year); excludes recruitment-signal rows and probable duplicates of a paid deal
 │
 ├── scripts/
@@ -391,6 +394,10 @@ transactions
   approved_by uuid → profiles
   approved_at timestamptz
   needs_approval bool DEFAULT false
+  -- Repair 40 (גיוס placement status; written ONLY by set_placement_status(), guarded by trigger trg_transactions_guard_placement)
+  placement_status text NOT NULL DEFAULT 'active' CHECK IN ('active','not_completed')
+  placement_status_date date          -- CHECK: set iff placement_status = 'not_completed'
+  placement_original_net numeric      -- net_invoice_amount captured when marked; restored on reversal
   created_at timestamptz
 
 billing_events                     -- Source of truth for all money events (added Phase 2)
@@ -409,6 +416,7 @@ billing_events                     -- Source of truth for all money events (adde
   receipt_number text              -- חשבונית מס קבלה number (entered manually → triggers paid)
   advance_applied numeric DEFAULT 0
   supplier_amount numeric DEFAULT 0
+  cancelled_reason text              -- Repair 40: 'placement_not_completed' = cancelled by set_placement_status() and restored by its reversal; NULL = cancelled by hand / work_end_date
   invoice_sent bool NOT NULL DEFAULT false           -- נשלח ללקוח (Repair 36, 20261023_repair36_invoice_sent.sql) — set by a user only; trigger clears it with the invoice number
   invoice_send_date date                              -- תאריך שליחה ללקוח — = invoice_date unless invoice_send_date_is_manual (trigger bhr_billing_events_set_send_date)
   invoice_send_date_is_manual bool NOT NULL DEFAULT false
@@ -656,7 +664,7 @@ pending → to_bill → billed → paid
 **Service transactions** — events generated by `generateServiceBillingEvents()`:
 - Uses `client.payment_split_json` to split commission across multiple events
 - First event deducts `advance_applied` from amount
-- `billing_date` = `work_start_date` + `split.days`
+- `billing_date` = `work_start_date` + `split.days` — **except (Repair 40 / D8, גיוס only):** when the deal has `warranty_end_date`, the client's split has more than one entry and the LAST entry's `days > 0`, the last split event's `billing_date` = `warranty_end_date` (end of the guarantee period). Editing `warranty_end_date` moves it on the next save only while it has no invoice/receipt and is not cancelled (billed/paid/cancelled rows occupy their index and are never regenerated). Single-entry splits, `days = 0` last entries and deals without a warranty date are unchanged.
 
 **Advance (מקדמה) — since Batch 8 Phase 3.** The advance is a PART OF THE
 COMMISSION, never a percentage of gross salary: `resolveAdvanceAmount()`
@@ -762,6 +770,8 @@ but never added to the RPC until `20261003_hours_billing_rpc.sql` (Repair 15,
 them for over two months. Treat this as a standing checklist item whenever a
 column is added to either table. (Repair 36, 2026-10-19: `invoice_sent`, `invoice_send_date`, `invoice_send_date_is_manual` were added to the INSERT list in the same change; the RPC never UPDATEs existing events, so billed/paid rows keep their sending state — proven by two saves with identical event rows.)
 
+**Repair 40 exception — the three placement columns are deliberately NOT in this RPC's UPDATE/INSERT lists** (`placement_status`, `placement_status_date`, `placement_original_net`). They change only through `set_placement_status()`; a dialog save can never overwrite them (key-presence semantics leave them untouched) and trigger `trg_transactions_guard_placement` rejects any other writer (`placement_status_rpc_only`). Do NOT "fix" this by adding them. Consequently TransactionDialog's save, `buildDealEvents` and `recruiter-save-deal` skip net/commission recomputation and event generation for a `not_completed` deal (carrying the open events forward, because this RPC deletes every pending/to_bill row missing from `p_events`).
+
 ---
 
 ## Money terminology (Repair 21, 2026-10-17)
@@ -770,7 +780,7 @@ Labels only — no column was renamed. **Every money number comes from `src/lib/
 
 | UI term | Meaning | Source |
 |---|---|---|
-| **סכום חשבונית** (never "סכום נטו") | billed to the client, before VAT | `transactions.net_invoice_amount`, `billing_events.amount` |
+| **סכום חשבונית** (never "סכום נטו") | billed to the client, before VAT. **Deal-level, in the Transactions table (Repair 40): only what has actually been invoiced** — Σ amount of non-cancelled events carrying a document (`txInvoicedAgorot`); the contracted value is הכנסה / `net_invoice_amount`. Other surfaces (dialog, BillingReports, dashboards, reports, Excel) still label `net_invoice_amount` "סכום חשבונית" — deliberately not changed in Repair 40 (see Phase History) | `billing_events.amount` (invoiced) / `transactions.net_invoice_amount` (contracted) |
 | **עמלת ספק** | the sub-supplier's share | `transactions.supplier_percent`, `billing_events.supplier_amount` |
 | **הכנסה** | סכום חשבונית − עמלת ספק | computed (`txIncome` / `eventIncome`), no column |
 | **תקבולים** | money actually received = סכום חשבונית of paid events, by `payment_date` | `billing_events` where `status='paid'` |
@@ -1081,6 +1091,16 @@ Trigger: the dashboard showed "גבייה החודש 100% — ₪62,198 מתוך
 
 ---
 
+## Placement status — "לא הושלמה" (Repair 40, Oren 2026-11-28)
+
+גיוס deals carry `placement_status` **פעילה** (default) / **לא הושלמה** + `placement_status_date`. This **supersedes the 2026-08-22 "no separate status field" decision for this one purpose**; `close_date` keeps its meaning (the placement was filled) and is not touched.
+- **One writer:** RPC `set_placement_status(p_transaction_id, p_status, p_date, p_dry_run)` — SECURITY DEFINER, admin + administration only (recruiters: read-only, RPC raises `placement_forbidden`), row-locked, one DB transaction. `p_dry_run = true` runs the same logic in a sub-transaction and rolls it back (the UI confirmation dialog is fed by it). Idempotent (same status/date = no-op). Errors are codes (`placement_forbidden|bad_status|bad_date|not_giyus|not_found`) mapped to Hebrew in `lib/placement.ts`.
+- **D3 which events survive on date D:** non-cancelled events with planned `billing_date` ≤ D stay (owed even if not invoiced); later/undated events are cancelled with `cancelled_reason='placement_not_completed'` — **unless a חשבון עסקה/קבלה exists** (never auto-cancelled; kept + warning "אירוע חיוב שהופק לאחר תאריך הסטטוס — יש לבדוק ידנית").
+- **D4:** `net_invoice_amount` (+ `custom_fields.net_invoice_amount` mirror) = Σ surviving events; the original is kept in `placement_original_net`. Bonus needs no special rule: once the survivors are paid, Repair 27's fully-collected test passes at the reduced value (unit-tested: ₪19,700 counts in the month of the last payment; with the stale ₪54,000 it would stay partial).
+- **D5 reversal:** restores exactly the rows tagged `placement_not_completed` (status recomputed: receipt→paid, invoice→billed, approved ∧ planned date ≤ today→to_bill, else pending), restores the net, clears the date. Hand-cancelled events stay cancelled. Changing the date of an already-not-completed deal restores and re-applies from the original.
+- **D6:** no event is generated or re-amounted while `not_completed` (work-start entered later, final-salary reconcile, צור אירועי חיוב button — disabled with a Hebrew tooltip, `recruiter-save-deal`). Manual "+ הוסף אירוע" stays available.
+- **UI:** TransactionDialog תאריכים section (גיוס, existing deals) → סטטוס השמה Select + תאריך סטטוס; every change opens the dry-run confirmation (stay / cancelled / restored / warnings / value old → new); red banner "ההשמה לא הושלמה · dd/MM/yyyy — חיובים עתידיים בוטלו" in the billing section; cancelled rows show "בוטל — ההשמה לא הושלמה". Transactions: chip in the משרה / מועמד cell + the `ps` filter. `my_deals` returns the status (never the original net).
+
 ## Phase History
 
 Full detail for every phase (diagnosis, QA evidence, commits) lives in
@@ -1124,6 +1144,7 @@ broken.
 | Repair 30: Billing Reports Polish + Company Logo | SortableHead right-aligned everywhere; דוחות חיוב two-line headers + tighter columns + compact client picker (same height as neighbours); company logo (favicon, PWA icons, sidebar, login, mobile, print view, PDFs) via `BrandLogo` + generated assets; no migration |
 | Repair 31: Recruiter Portal | Recruiters lose all accounting data at the data layer (RLS lockdown + my_deals / client-picker / hours-clients RPCs); bonus via my-bonus-overview Edge Function (same engine, counts + bonus only); recruiter-save-deal generates billing events server-side (parity proven); new recruiter dashboard (bonus hero, KPIs, chart, open deals), 8-column Transactions, trimmed deal dialog, delete = admin/administration only |
 | Repair 32: Recruiter Portal Corrections + Israeli Working Days | Client picker fixed (root cause: corrupted Hebrew literal in the RPC); il_non_working_days + holiday-aware business days (SQL + TS, parity-tested); recruiter bonus hero rewritten (מובטח/צפוי/הערכה, tiles, no conditional wording); שעות החודש = attendance, missing-days card links to the exact dates; recruiter attendance by month with server-enforced current-month edit window |
+| Repair 40: Invoiced Column + Placement Status | סכום חשבונית (עסקאות) = actually invoiced (`txInvoicedAgorot`), הכנסה = expected; גיוס placement status פעילה/לא הושלמה via `set_placement_status` (events by planned date, net shrinks, reversible, no auto-generation); last split event follows warranty_end_date (D8); `ps` filter + chip |
 | Repair 37: Unsent Popup Width | Unsent-invoices popup widened to 1100px with fixed column widths, sticky header and a 70vh scrolling body; no migration |
 | Repair 36: Invoice-Sent Tracking | billing_events gains נשלח ללקוח + תאריך שליחה (auto = תאריך הפקה, manual override); TransactionDialog fields, דוחות חיוב column (13 fit at 1440) + "טרם נשלחו" toggle, system-open popup for admin/administration; `isUnsentInvoiceDue` |
 | Repair 35: Clients Table + Recruiter Picker Fix | Clients table gains ימי אחריות + סוג הסכם, explicit status filter, inline active/inactive Switch; `search_clients_for_picker` always returns the selected id (root cause of the recruiter losing the client); `clients.status` CHECK + default |
