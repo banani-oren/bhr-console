@@ -43,6 +43,10 @@ export type DealEventsInput = {
   shouldReconcile: boolean
   /** a newPlaceholder id generator, injectable for tests; defaults to crypto.randomUUID */
   newId?: () => string
+  /** Repair 40 / D8: the deal's תקופת אחריות מסתיימת — the last split event of a גיוס deal follows it. */
+  warrantyEndDate?: string | null
+  /** Repair 40 / D6: placement_status = 'not_completed' → no event is created or re-amounted by a save. */
+  placementNotCompleted?: boolean
 }
 
 export type DealEventsResult = {
@@ -74,6 +78,17 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
   const newId = input.newId ?? (() => crypto.randomUUID())
   const isGiyusNow = isGiyusName(serviceTypeName)
   const hasExistingEvents = existingEvents.length > 0
+
+  // Repair 40 / D6 — a לא הושלמה deal never gets generated or re-amounted events. The save RPC deletes
+  // every pending/to_bill row not present in p_events, so the open events are carried forward untouched
+  // (cancelled / billed / paid rows are never deleted by the RPC and keep their index).
+  if (input.placementNotCompleted) {
+    return {
+      events: existingEvents.filter((e) => e.status === 'pending' || e.status === 'to_bill').map(toDraft),
+      reconcileWarning: null,
+      shouldGenerateEvents: false,
+    }
+  }
 
   let events: BillingEventDraft[] = []
   let reconcileWarning: string | null = null
@@ -177,6 +192,7 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
         supplierPercent: supplierPct,
         candidateName: String(custom.candidate_name ?? ''),
         serviceType: serviceTypeName,
+        warrantyEndDate: isGiyusNow ? input.warrantyEndDate ?? null : null,
       })
       events = toUpsert
       reconcileWarning = warning
@@ -192,6 +208,7 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
         candidateName: String(custom.candidate_name ?? ''),
         serviceType: serviceTypeName,
         advanceBillingDate: entryDate,
+        warrantyEndDate: isGiyusNow ? input.warrantyEndDate ?? null : null,
       })
     }
   }

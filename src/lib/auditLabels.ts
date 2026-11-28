@@ -50,6 +50,11 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   hours_total: 'סה"כ שעות',
   hourly_rate_used: 'תעריף שעה',
   needs_approval: 'דורש אישור',
+  // Repair 40
+  placement_status: 'סטטוס השמה',
+  placement_status_date: 'תאריך סטטוס השמה',
+  placement_original_net: 'שווי עסקה מקורי',
+  cancelled_reason: 'סיבת ביטול',
   approved_at: 'אושר בתאריך',
   approved_by: 'אושר על ידי',
   created_by: 'נוצר על ידי',
@@ -93,7 +98,7 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
 
 const MONEY_KEYS = new Set([
   'amount', 'supplier_amount', 'advance_applied', 'salary', 'net_invoice_amount',
-  'commission_amount', 'hourly_rate', 'hourly_rate_used', 'advance_amount',
+  'commission_amount', 'hourly_rate', 'hourly_rate_used', 'advance_amount', 'placement_original_net',
 ])
 const PERCENT_KEYS = new Set(['commission_percent', 'supplier_percent'])
 const BOOL_KEYS = new Set(['needs_approval', 'is_billable', 'due_date_is_manual', 'time_log_enabled', 'invoice_sent', 'invoice_send_date_is_manual'])
@@ -119,6 +124,8 @@ export function formatAuditValue(key: string, v: unknown): string {
   if (BOOL_KEYS.has(key) || typeof v === 'boolean') return v === true || v === 'true' ? 'כן' : 'לא'
   if (MONEY_KEYS.has(key) && Number.isFinite(Number(v))) return ILS.format(Number(v))
   if (PERCENT_KEYS.has(key) && Number.isFinite(Number(v))) return `${Number(v)}%`
+  if (key === 'placement_status') return v === 'not_completed' ? 'לא הושלמה' : v === 'active' ? 'פעילה' : String(v)
+  if (key === 'cancelled_reason' && v === 'placement_not_completed') return 'ההשמה לא הושלמה'
   if (key === 'billed_transaction_id') return `עסקה ${String(v).slice(0, 8)}`
   if (typeof v === 'string' && isDateKey(key)) return fmtDate(v)
   if (typeof v === 'object') return JSON.stringify(v)

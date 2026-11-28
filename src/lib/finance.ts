@@ -84,6 +84,36 @@ export const txInvoiceAmount = (t: FinanceTransaction) => fromAgorot(txInvoiceAg
 export const txSupplierAmount = (t: FinanceTransaction) => fromAgorot(txSupplierAgorot(t))
 export const txIncome = (t: FinanceTransaction) => fromAgorot(txIncomeAgorot(t))
 
+// ── Invoiced amount of a deal (Repair 40, Oren 2026-11-28) ───────────────
+// "סכום חשבונית" in the Transactions table = what has ACTUALLY been issued as a חשבון עסקה:
+// Σ amount of the deal's non-cancelled events that carry a document. "הכנסה" stays the
+// expected income of the deal (txIncome). Same definition as computeEventStatus: a stored
+// status of billed/paid, or a חשבון עסקה / חשבונית מס קבלה number, means a document exists.
+export type InvoicedEvent = FinanceEvent & {
+  transaction_id?: string | null
+  invoice_number?: string | null
+  receipt_number?: string | null
+}
+
+const hasText = (v: string | null | undefined) => !!v && v.trim() !== ''
+
+export function isEventInvoiced(e: InvoicedEvent): boolean {
+  if (e.status === 'cancelled') return false
+  return e.status === 'billed' || e.status === 'paid' || hasText(e.invoice_number) || hasText(e.receipt_number)
+}
+
+/** Σ amount (integer agorot) of the deal's invoiced events. `events` may be the deal's own list or any list (filtered by transaction_id). */
+export function txInvoicedAgorot(t: { id?: string | null }, events: InvoicedEvent[]): number {
+  let sum = 0
+  for (const e of events) {
+    if (t.id && e.transaction_id && e.transaction_id !== t.id) continue
+    if (isEventInvoiced(e)) sum += eventInvoiceAgorot(e)
+  }
+  return sum
+}
+export const txInvoiced = (t: { id?: string | null }, events: InvoicedEvent[]) =>
+  fromAgorot(txInvoicedAgorot(t, events))
+
 // ── Sums (single rounding point) ────────────────────────────────────────
 export const sumEventInvoice = (evs: FinanceEvent[]) =>
   fromAgorot(evs.reduce((s, e) => s + eventInvoiceAgorot(e), 0))

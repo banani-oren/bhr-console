@@ -47,13 +47,20 @@ Deno.serve(async (req) => {
     if (id) {
       const { data } = await admin
         .from('transactions')
-        .select('service_lead, custom_fields, supplier_percent, approved_at, needs_approval')
+        .select('service_lead, custom_fields, supplier_percent, approved_at, needs_approval, placement_status')
         .eq('id', id)
         .maybeSingle()
       existing = data
       if (!existing || existing.service_lead !== prof.full_name) return json({ error: 'not authorized to save this transaction' }, 403)
     }
     if (payload.service_lead !== prof.full_name) return json({ error: 'not authorized to save this transaction' }, 403)
+
+    // Repair 40: a לא הושלמה deal keeps its reduced value and its events — a save never re-amounts either.
+    const placementNotCompleted = existing?.placement_status === 'not_completed'
+    if (placementNotCompleted) {
+      delete payload.net_invoice_amount
+      delete payload.commission_amount
+    }
 
     // The recruiter never edits the supplier — never let her payload clear it.
     delete payload.supplier_id
@@ -106,6 +113,8 @@ Deno.serve(async (req) => {
       advanceAmount: client?.advance_amount != null ? String(client.advance_amount) : '',
       existingEvents,
       shouldReconcile: finalSalaryChanged && existingEvents.length > 0,
+      warrantyEndDate: (payload.warranty_end_date as string | null) || null,
+      placementNotCompleted,
     })
 
     // Same rule as the dialog: a recruiter's brand-new deal awaits approval (no flip); an

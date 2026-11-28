@@ -281,10 +281,17 @@ export function generateServiceBillingEvents(params: {
   candidateName: string
   serviceType: string
   advanceBillingDate?: string | null
+  /**
+   * Repair 40 / D8 (גיוס only — the caller passes it only for גיוס): when the deal has a
+   * warranty_end_date and the client's split has more than one entry whose LAST entry has
+   * days > 0, the last split event is due at the end of the guarantee period — it follows
+   * warranty_end_date instead of work_start_date + days. Otherwise unchanged.
+   */
+  warrantyEndDate?: string | null
 }): BillingEventDraft[] {
   const { transactionId, salary, commissionPercent, workStartDate,
           paymentSplit, advanceAmount, supplierPercent, candidateName, serviceType,
-          advanceBillingDate } = params
+          advanceBillingDate, warrantyEndDate } = params
 
   const totalCommission = salary * (commissionPercent / 100)
 
@@ -326,11 +333,14 @@ export function generateServiceBillingEvents(params: {
   // always apply to what's left to collect, not the original gross total.
   const remaining = hasAdvance ? Math.max(totalCommission - advance, 0) : totalCommission
 
-  for (const s of split) {
+  for (const [si, s] of split.entries()) {
     const gross = remaining * (s.percent / 100)
     const supplierAmt = Math.round(gross * (supplierPercent / 100) * 100) / 100
     const amount = Math.round(gross * 100) / 100
-    const billingDate = addDays(workStartDate, s.days)
+    const followsGuarantee =
+      si === split.length - 1 && split.length > 1 && s.days > 0 &&
+      !!warrantyEndDate && /^\d{4}-\d{2}-\d{2}/.test(warrantyEndDate) && warrantyEndDate.slice(0, 10) >= workStartDate
+    const billingDate = followsGuarantee ? warrantyEndDate!.slice(0, 10) : addDays(workStartDate, s.days)
     const description = [serviceType, candidateName, `${s.percent}%`].filter(Boolean).join(' · ')
 
     events.push({
@@ -533,11 +543,13 @@ export function reconcileFinalSalaryBillingEvents(params: {
   supplierPercent: number
   candidateName: string
   serviceType: string
+  /** Repair 40 / D8 — passed through so a reconcile keeps the same dates a fresh generation would. */
+  warrantyEndDate?: string | null
 }): { toUpsert: BillingEventDraft[]; warning: string | null } {
   const {
     transactionId, existingEvents, finalSalary, commissionPercent,
     workStartDate, paymentSplit, advanceAmount, supplierPercent,
-    candidateName, serviceType,
+    candidateName, serviceType, warrantyEndDate,
   } = params
 
   const locked = existingEvents.filter((e) => e.status === 'billed' || e.status === 'paid')
@@ -562,6 +574,7 @@ export function reconcileFinalSalaryBillingEvents(params: {
     supplierPercent,
     candidateName,
     serviceType,
+    warrantyEndDate,
   })
   const toRegen = fresh.filter((e) => !lockedIndices.has(e.event_index))
 

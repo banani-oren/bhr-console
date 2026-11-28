@@ -47,6 +47,19 @@ export function fromAgorot(a: number): number {
   return a / 100
 }
 
+/**
+ * THE hours-deal amount (Repair 38): hours × hourly rate, rounded once to
+ * agorot. null when either input is missing, non-numeric or not positive —
+ * never a guessed rate, never ₪0.
+ */
+export function computeHoursInvoiceAmount(hours: Numish, rate: Numish): number | null {
+  if (hours == null || hours === '' || rate == null || rate === '') return null
+  const h = Number(hours)
+  const r = Number(rate)
+  if (!Number.isFinite(h) || !Number.isFinite(r) || h <= 0 || r <= 0) return null
+  return fromAgorot(Math.round(h * r * 100))
+}
+
 // ── Event level (agorot) ────────────────────────────────────────────────
 export const eventInvoiceAgorot = (ev: FinanceEvent) => toAgorot(ev.amount)
 export const eventSupplierAgorot = (ev: FinanceEvent) => toAgorot(ev.supplier_amount ?? 0)
@@ -71,6 +84,36 @@ export const txIncomeAgorot = (t: FinanceTransaction) => txInvoiceAgorot(t) - tx
 export const txInvoiceAmount = (t: FinanceTransaction) => fromAgorot(txInvoiceAgorot(t))
 export const txSupplierAmount = (t: FinanceTransaction) => fromAgorot(txSupplierAgorot(t))
 export const txIncome = (t: FinanceTransaction) => fromAgorot(txIncomeAgorot(t))
+
+// ── Invoiced amount of a deal (Repair 40, Oren 2026-11-28) ───────────────
+// "סכום חשבונית" in the Transactions table = what has ACTUALLY been issued as a חשבון עסקה:
+// Σ amount of the deal's non-cancelled events that carry a document. "הכנסה" stays the
+// expected income of the deal (txIncome). Same definition as computeEventStatus: a stored
+// status of billed/paid, or a חשבון עסקה / חשבונית מס קבלה number, means a document exists.
+export type InvoicedEvent = FinanceEvent & {
+  transaction_id?: string | null
+  invoice_number?: string | null
+  receipt_number?: string | null
+}
+
+const hasText = (v: string | null | undefined) => !!v && v.trim() !== ''
+
+export function isEventInvoiced(e: InvoicedEvent): boolean {
+  if (e.status === 'cancelled') return false
+  return e.status === 'billed' || e.status === 'paid' || hasText(e.invoice_number) || hasText(e.receipt_number)
+}
+
+/** Σ amount (integer agorot) of the deal's invoiced events. `events` may be the deal's own list or any list (filtered by transaction_id). */
+export function txInvoicedAgorot(t: { id?: string | null }, events: InvoicedEvent[]): number {
+  let sum = 0
+  for (const e of events) {
+    if (t.id && e.transaction_id && e.transaction_id !== t.id) continue
+    if (isEventInvoiced(e)) sum += eventInvoiceAgorot(e)
+  }
+  return sum
+}
+export const txInvoiced = (t: { id?: string | null }, events: InvoicedEvent[]) =>
+  fromAgorot(txInvoicedAgorot(t, events))
 
 // ── Sums (single rounding point) ────────────────────────────────────────
 export const sumEventInvoice = (evs: FinanceEvent[]) =>

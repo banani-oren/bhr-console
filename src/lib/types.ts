@@ -100,6 +100,8 @@ export type BillingEvent = {
   receipt_number: string | null
   advance_applied: number
   supplier_amount: number
+  /** Repair 40: 'placement_not_completed' = cancelled by set_placement_status() (restored by its reversal); null = cancelled by hand. */
+  cancelled_reason?: string | null
   created_at: string
   updated_at: string
 }
@@ -144,6 +146,10 @@ export type Transaction = {
   approved_by: string | null
   approved_at: string | null
   needs_approval: boolean
+  /** Repair 40 (גיוס only): changes ONLY through set_placement_status(). */
+  placement_status?: 'active' | 'not_completed'
+  placement_status_date?: string | null
+  placement_original_net?: number | null
   created_at: string
 }
 
