@@ -199,7 +199,7 @@ export default function PaperlessLinkSection({ linkedId, linkedName, linkSource,
           {refreshing ? 'מרענן...' : 'רענן רשימה מפייפרלס'}
         </Button>
         <span className="text-xs text-muted-foreground" data-testid="paperless-last-sync">
-          {lastSync ? `עודכן לאחרונה: ${fmtSyncTime(lastSync)}` : 'הרשימה טרם נטענה'}
+          {isLoading ? '' : lastSync ? `עודכן לאחרונה: ${fmtSyncTime(lastSync)}` : 'הרשימה טרם נטענה'}
         </span>
       </div>
       {refreshError && (
