@@ -1,10 +1,5 @@
 import { launch } from './cdp.mjs'
-const w = Number(process.argv[2] ?? 1440)
-const b = await launch('admin', w)
+const b = await launch('administration', 1440)
 await b.nav('https://app.banani-hr.com/billing-reports'); await b.closePopups(); await b.search('TEST-R45')
-const m = () => b.ev(`(()=>{const t=document.querySelector('table');const c=t.parentElement;const th=[...t.querySelectorAll('th')].find(x=>x.innerText.includes('מספר חשבון עסקה'));return JSON.stringify({tableW:t.getBoundingClientRect().width,contW:c.clientWidth,contScroll:c.scrollWidth,pageNoScroll:document.documentElement.scrollWidth<=document.documentElement.clientWidth,invColW:th.getBoundingClientRect().width,btns:[...document.querySelectorAll('[data-testid^=paperless-]')].length})})()`)
-console.log('with paperless UI   ', await m())
-await b.ev(`const s=document.createElement('style');s.id='hide';s.textContent='[data-testid^=paperless-]{display:none!important}';document.head.appendChild(s);1`)
-await b.sleep(300)
-console.log('paperless UI hidden ', await m())
+console.log(await b.ev(`JSON.stringify([...document.querySelectorAll('[data-testid^=paperless-]')].map(x=>({t:x.dataset.testid,h:x.outerHTML.slice(0,200),row:x.closest('tr')?.innerText.replace(/\s+/g,' ').slice(0,80)})))`))
 b.close()

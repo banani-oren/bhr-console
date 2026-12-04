@@ -960,7 +960,7 @@ function BillingEventDashRow({
             )}
           </div>
         )}
-        {hasInvoiceNumber && event.paperless_pdf_path && (
+        {paperless.isAdmin && hasInvoiceNumber && event.paperless_pdf_path && (
           <div className="mt-1">
             <Button type="button" size="sm" variant="ghost" disabled={pdBusy !== null} onClick={() => void downloadPdf()}
               title="הורד חשבון עסקה (PDF)" aria-label="הורד חשבון עסקה (PDF)" data-testid="paperless-pdf-btn"
