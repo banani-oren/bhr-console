@@ -36,9 +36,11 @@ import { Card } from '@/components/ui/card'
 import { Textarea } from '@/components/ui/textarea'
 import { Separator } from '@/components/ui/separator'
 import LabeledToggle from '@/components/LabeledToggle'
-import { Plus, Upload, Search, Pencil, Trash2, X } from 'lucide-react'
+import { Plus, Upload, Search, Pencil, Trash2, X, Check } from 'lucide-react'
 import AgreementUploader from '@/components/AgreementUploader'
 import AdvanceEditor from '@/components/AdvanceEditor'
+import PaperlessLinkSection from '@/components/PaperlessLinkSection'
+import { useAuth } from '@/lib/auth'
 import { useSafeMutation } from '@/hooks/useSafeMutation'
 import {
   SortableHead,
@@ -72,6 +74,11 @@ type ClientForm = {
   hourly_rate: string
   time_log_enabled: boolean
   time_log_permissions: string[]
+  // Repair 43 — Paperless link; written to the DB only when paperless_dirty (the user changed it in this dialog)
+  paperless_client_id: string | null
+  paperless_client_name: string | null
+  paperless_link_source: string | null
+  paperless_dirty: boolean
 }
 
 const emptyForm: ClientForm = {
@@ -93,6 +100,10 @@ const emptyForm: ClientForm = {
   hourly_rate: '',
   time_log_enabled: false,
   time_log_permissions: [],
+  paperless_client_id: null,
+  paperless_client_name: null,
+  paperless_link_source: null,
+  paperless_dirty: false,
 }
 
 function clientToForm(c: Client): ClientForm {
@@ -115,6 +126,10 @@ function clientToForm(c: Client): ClientForm {
     hourly_rate: c.hourly_rate != null ? String(c.hourly_rate) : '',
     time_log_enabled: c.time_log_enabled ?? false,
     time_log_permissions: [],
+    paperless_client_id: c.paperless_client_id ?? null,
+    paperless_client_name: c.paperless_client_name ?? null,
+    paperless_link_source: c.paperless_link_source ?? null,
+    paperless_dirty: false,
   }
 }
 
@@ -137,6 +152,16 @@ function formToPayload(form: ClientForm) {
     advance_amount: form.advance_amount ? Number(form.advance_amount) : null,
     hourly_rate: form.hourly_rate ? Number(form.hourly_rate) : null,
     time_log_enabled: form.time_log_enabled,
+    // Repair 43: the four paperless_* columns are sent ONLY when the user changed the link in this dialog,
+    // so an ordinary edit (or a stale form) can never overwrite or null an existing link.
+    ...(form.paperless_dirty
+      ? {
+          paperless_client_id: form.paperless_client_id,
+          paperless_client_name: form.paperless_client_id ? form.paperless_client_name : null,
+          paperless_linked_at: form.paperless_client_id ? new Date().toISOString() : null,
+          paperless_link_source: form.paperless_client_id ? ('manual' as const) : null,
+        }
+      : {}),
   }
 }
 
@@ -263,6 +288,9 @@ function PaymentSplitEditor({
 
 export default function Clients() {
   const queryClient = useQueryClient()
+  const { profile } = useAuth()
+  // Repair 43: the פייפרלס column + dialog section are for admin / administration only.
+  const showPaperless = profile?.role === 'admin' || profile?.role === 'administration'
 
   const [search, setSearch] = useState('')
   // Repair 35: the status filter lives in the URL (?status=active|inactive); default = all.
@@ -842,13 +870,14 @@ export default function Clients() {
                 <TableHead className="text-right">סוג הסכם</TableHead>
                 <SortableHead col="hourly_rate" label="תעריף/שעה" sort={sort} onToggle={toggleSort} />
                 <SortableHead col="status" label="סטטוס" sort={sort} onToggle={toggleSort} />
+                {showPaperless && <TableHead className="text-right" data-testid="paperless-col-head">פייפרלס</TableHead>}
                 <TableHead className="text-right">פעולות</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {sorted.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={9} className="text-center text-muted-foreground py-8">
+                  <TableCell colSpan={showPaperless ? 10 : 9} className="text-center text-muted-foreground py-8">
                     לא נמצאו לקוחות
                   </TableCell>
                 </TableRow>
@@ -897,6 +926,28 @@ export default function Clients() {
                         <span data-testid="client-status-label">{statusLabel(client.status)}</span>
                       </label>
                     </TableCell>
+                    {showPaperless && (
+                      <TableCell data-testid="paperless-cell">
+                        {client.paperless_client_id ? (
+                          <span
+                            className="inline-flex items-center text-green-600"
+                            title={client.paperless_client_name ?? client.paperless_client_id}
+                            aria-label={`מקושר לפייפרלס: ${client.paperless_client_name ?? client.paperless_client_id}`}
+                            data-testid="paperless-linked"
+                          >
+                            <Check className="h-4 w-4" />
+                          </span>
+                        ) : (
+                          <Badge
+                            variant="outline"
+                            className="bg-amber-50 text-amber-700 border-amber-300 text-[10px] whitespace-nowrap"
+                            data-testid="paperless-unlinked"
+                          >
+                            לא מקושר
+                          </Badge>
+                        )}
+                      </TableCell>
+                    )}
                     <TableCell>
                       <div className="flex gap-1" onClick={(e) => e.stopPropagation()}>
                         <Button size="icon" variant="ghost" onClick={() => openEdit(client)} title="עריכה">
@@ -1127,6 +1178,21 @@ export default function Clients() {
                 )}
               </div>
             </div>
+
+            {showPaperless && (
+              <>
+                <Separator />
+                <PaperlessLinkSection
+                  linkedId={form.paperless_client_id}
+                  linkedName={form.paperless_client_name}
+                  linkSource={form.paperless_dirty ? (form.paperless_client_id ? 'manual' : null) : form.paperless_link_source}
+                  companyId={form.company_id}
+                  onChange={(sid, name) =>
+                    setForm((f) => ({ ...f, paperless_client_id: sid, paperless_client_name: name, paperless_dirty: true }))
+                  }
+                />
+              </>
+            )}
 
           </div>
 

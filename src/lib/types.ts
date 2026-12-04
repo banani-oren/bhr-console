@@ -47,6 +47,11 @@ export type Client = {
   advance_amount: number | null
   hourly_rate: number | null
   time_log_enabled: boolean
+  // Repair 43 — Paperless link (admin/administration only; written by the Clients dialog and the R43 backfill)
+  paperless_client_id?: string | null
+  paperless_client_name?: string | null
+  paperless_linked_at?: string | null
+  paperless_link_source?: 'auto_taxid' | 'auto_latest_doc' | 'manual' | null
   created_at: string
 }
 
