@@ -71,3 +71,10 @@ Verified 2026-12-04: a temporary admin-only edge function (`paperless-probe`, JW
 - **clients.search `sName:""` from the edge function:** 83 cards, 73 with a ח.פ (`sNumber`); the cache row maps `sBusinessName` → name, digits of `sNumber` → tax_digits.
 - **Duplicate ח.פ cards (3):** אקסלנס נשואה (`ow2rm69wmd` 2025-07 vs `pbxeoshlo4` 2026-10), גרואו פיימנטס (only `ow2rm6a62v` has documents), קבוצת גינדי חן ואיתי (only `ow2rm6a8oh` has documents).
 - **Edge function `paperless-clients`** (the first production Paperless caller) returns Paperless errors as HTTP 200 `{ ok:false, error:<Hebrew>, iCode }`, auth errors as 401/403.
+
+## Phase 3 additions (Repair 45, verified 2026-12-04)
+- **`sCurrency`: do NOT send it.** `sCurrency:'ILS'` made invoices.create answer iCode 17 "שער מטבע חסר". Omitting it gives ILS (₪) by default — verified on a real preview.
+- **Preview (`bIsPreview:true`)** returns the JPG URL and the next document number (expected 10183 when the highest Bill was 10182). The preview image shows ₪, 18% VAT, the stamp "טיוטה" and the item line; the rendering puts the % sign before the number ("%70") — a Paperless rendering quirk, cosmetic.
+- **`documents.search`**: `aInvoiceTypes` does not filter (filter client-side on `sInvoiceType === 'Bill'`) and results carry NO line items, so a document cannot be matched by its item text.
+- Not yet observed on a real issuance: the exact create-response field names for number / document id / PDF URL (the edge function reads sInvoiceNumber, sDocumentID, sURL and falls back to ONE documents.search).
+- Real calls spent in Repair 45: 3 previews (one rejected with iCode 17), 0 searches, 0 documents.
