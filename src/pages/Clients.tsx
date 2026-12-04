@@ -870,7 +870,7 @@ export default function Clients() {
                 <TableHead className="text-right">סוג הסכם</TableHead>
                 <SortableHead col="hourly_rate" label="תעריף/שעה" sort={sort} onToggle={toggleSort} />
                 <SortableHead col="status" label="סטטוס" sort={sort} onToggle={toggleSort} />
-                {showPaperless && <TableHead className="text-right" data-testid="paperless-col-head">פייפרלס</TableHead>}
+                {showPaperless && <TableHead className="text-right text-xs !px-0.5" data-testid="paperless-col-head">פייפרלס</TableHead>}
                 <TableHead className="text-right">פעולות</TableHead>
               </TableRow>
             </TableHeader>
@@ -927,7 +927,7 @@ export default function Clients() {
                       </label>
                     </TableCell>
                     {showPaperless && (
-                      <TableCell data-testid="paperless-cell">
+                      <TableCell data-testid="paperless-cell" className="!px-0.5 text-center">
                         {client.paperless_client_id ? (
                           <span
                             className="inline-flex items-center text-green-600"
@@ -940,7 +940,7 @@ export default function Clients() {
                         ) : (
                           <Badge
                             variant="outline"
-                            className="bg-amber-50 text-amber-700 border-amber-300 text-[10px] whitespace-nowrap"
+                            className="bg-amber-50 text-amber-700 border-amber-300 text-[10px] whitespace-normal text-center leading-tight h-auto px-1.5 py-0.5 w-11"
                             data-testid="paperless-unlinked"
                           >
                             לא מקושר
