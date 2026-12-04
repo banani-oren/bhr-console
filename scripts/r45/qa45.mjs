@@ -18,7 +18,7 @@ const L = (label, n) => `[TEST-R45] ${label} אירוע ${n}`
 // the row (tr) of a TEST event, found by its unique description
 const rowSel = (label, n) => `[...document.querySelectorAll('tbody tr')].find(tr=>tr.innerText.includes(${JSON.stringify(L(label, n))}))`
 const inRow = (label, n, expr) => ev(`(()=>{const tr=${rowSel(label, n)};if(!tr)return 'NOROW';return (${expr})(tr)})()`)
-const btnInfo = (label, n, tid) => inRow(label, n, `tr=>{const x=tr.querySelector('[data-testid=${tid}]');if(!x)return null;const t=x.closest('span[title]')?.title||x.title||'';return {dis:x.disabled,title:t,text:x.innerText.trim()}}`)
+const btnInfo = (label, n, tid) => inRow(label, n, `tr=>{const x=tr.querySelector('[data-testid=${tid}]');if(!x)return null;const t=x.closest('span[title]')?.title||x.title||x.getAttribute('aria-label')||'';return {dis:x.disabled,title:t,text:x.innerText.trim()}}`)
 const clickRow = (label, n, tid) => inRow(label, n, `tr=>{const x=tr.querySelector('[data-testid=${tid}]');if(!x||x.disabled)return false;x.click();return true}`)
 const dlg = (expr) => ev(`(()=>{const d=document.querySelector('[data-testid=paperless-dialog]');if(!d)return null;return (${expr})(d)})()`)
 const dtext = () => dlg('d=>d.innerText.replace(/\\s+/g," ")')
@@ -68,7 +68,7 @@ for (const [l, n, txt] of reasons) {
 }
 check('INV (already has invoice number): no issue action', (await btnInfo('INV', 1, 'paperless-issue-btn')) === null)
 const unk = await btnInfo('UNK', 2, 'paperless-reconcile-btn')
-check('UNK: "בדוק בפייפרלס" action; issue is blocked', unk && unk.text.includes('בדוק בפייפרלס') && (await btnInfo('UNK', 2, 'paperless-issue-btn')) === null, JSON.stringify(unk))
+check('UNK: "בדוק בפייפרלס" action; issue is blocked', unk && unk.title.includes('בדוק בפייפרלס') && (await btnInfo('UNK', 2, 'paperless-issue-btn')) === null, JSON.stringify(unk))
 check('ISS (issued, PDF stored): PDF icon, no issue button', (await btnInfo('ISS', 2, 'paperless-pdf-btn')) !== null && (await btnInfo('ISS', 2, 'paperless-issue-btn')) === null)
 check('ISSNOPDF (issued, no PDF): "הורד PDF" action', (await btnInfo('ISSNOPDF', 2, 'paperless-fetch-pdf-btn')) !== null)
 check('ISS row shows number 99201 + status חויב, נשלח ללקוח unchecked', await inRow('ISS', 2, `tr=>tr.querySelector('input.h-7').value==='99201' && tr.innerText.includes('חויב') && tr.querySelector('[data-testid=sent-checkbox]')?.getAttribute('aria-checked')==='false'`))

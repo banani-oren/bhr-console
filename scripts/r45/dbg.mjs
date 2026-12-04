@@ -1,5 +1,10 @@
 import { launch } from './cdp.mjs'
-const b = await launch('admin', 1440)
-await b.nav('https://app.banani-hr.com/billing-reports'); await b.closePopups(); await b.search('ISS אירוע 2')
-console.log(await b.ev(`(()=>{const tr=[...document.querySelectorAll('tbody tr')].find(tr=>tr.innerText.includes('[TEST-R45] ISS אירוע 2'));return JSON.stringify({v:tr.querySelector('input.h-7')?.value,txt:tr.innerText.replace(/\s+/g,' ').slice(0,200),cb:tr.querySelector('[data-testid=sent-checkbox]')?.outerHTML.slice(0,300)})})()`))
+const w = Number(process.argv[2] ?? 1440)
+const b = await launch('admin', w)
+await b.nav('https://app.banani-hr.com/billing-reports'); await b.closePopups(); await b.search('TEST-R45')
+const m = () => b.ev(`(()=>{const t=document.querySelector('table');const c=t.parentElement;const th=[...t.querySelectorAll('th')].find(x=>x.innerText.includes('מספר חשבון עסקה'));return JSON.stringify({tableW:t.getBoundingClientRect().width,contW:c.clientWidth,contScroll:c.scrollWidth,pageNoScroll:document.documentElement.scrollWidth<=document.documentElement.clientWidth,invColW:th.getBoundingClientRect().width,btns:[...document.querySelectorAll('[data-testid^=paperless-]')].length})})()`)
+console.log('with paperless UI   ', await m())
+await b.ev(`const s=document.createElement('style');s.id='hide';s.textContent='[data-testid^=paperless-]{display:none!important}';document.head.appendChild(s);1`)
+await b.sleep(300)
+console.log('paperless UI hidden ', await m())
 b.close()
