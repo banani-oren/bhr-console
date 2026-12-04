@@ -136,6 +136,7 @@ App Dev/
 │   │   ├── bonus.ts                    # Bonus engine — single source of truth for every bonus surface (Repair 16). fetchBonusEvents() → buildBonusDeals() → buildLedgerFromDeals(): a DEAL counts only when fully collected, at full value, in the month of its last payment (Repair 27); paymentIncomeByMonth() = per-payment INCOME (not bonus). See "Bonus Engine".
 │   │   ├── billingBuckets.ts           # Repair 29: BILL_BUCKETS (טרם חויב · לחיוב עכשיו · ממתין לתשלום · באיחור · שולם · מבוטל) with `match(event, today)` — the ONE definition shared by Transactions (חיובים popover) and BillingReports (סטטוס popover)
 │   │   ├── placement.ts                # Repair 40: PlacementResult types, PLACEMENT_LABEL, fmtIsoDate (dd/MM/yyyy by string slice), placementErrorMessage (RPC codes → Hebrew)
+│   │   ├── paperless.ts                # Repair 43: browser side of the Paperless client link — PaperlessCard type, fetchPaperlessCache() (reads public.paperless_clients), syncPaperlessClients() (ONE call to the paperless-clients edge function, on click only; Hebrew errors), fmtSyncTime() (dd/MM/yyyy HH:mm Asia/Jerusalem), normHe() Hebrew search normaliser, MSG_PAPERLESS_BUSY
 │   │   ├── dealEvents.ts               # Repair 31: buildDealEvents() — the billing-event drafts of a deal save (extracted verbatim from TransactionDialog.handleSave); run in the browser for admin/administration and server-side by recruiter-save-deal
 │   │   ├── bonusOverview.ts            # Repair 31: buildBonusOverview() — recruiter bonus payload (amounts + deal COUNTS only) on top of bonus.ts; runs in my-bonus-overview
 │   │   ├── ilCalendar.ts               # Repair 32: THE Israeli working-day calendar — IL_NON_WORKING_DAYS (19 days, 2026–2027), isWorkday / isNonWorkingDay / isErevHoliday / addBusinessDays / workdaysBetween / expectedHours / workdaysLeftInMonth. Matched pair with il_non_working_days + bhr_is_workday + bhr_add_business_days; `npm run test:calendar` fails on any drift
@@ -165,6 +166,7 @@ App Dev/
 │   │   ├── DeleteTransactionDialog.tsx # Repair 26: deliberate deal delete — shows what is deleted with the deal (billed/paid warning), forces release/move choice for linked hours, calls delete_transaction RPC, inline Hebrew errors, 10s abort
 │   │   ├── UnsentInvoicesDialog.tsx    # Repair 36: popup of חשבונות עסקה that should already have gone to the client (isUnsentInvoiceDue), once per full load for admin + administration; mounted in Layout.tsx
 │   │   ├── AgreementUploader.tsx       # PDF upload + extract-agreement edge function
+│   │   ├── PaperlessLinkSection.tsx    # Repair 43: "כרטיס בפייפרלס" section of the Clients dialog (admin + administration only): searchable picker over the cached Paperless clients (name + ח.פ), "נקה קישור", "רענן רשימה מפייפרלס" + last-sync time, amber ח.פ-mismatch warning. Edits form state only — the link is saved by the dialog's normal save
 │   │   ├── BonusWidget.tsx             # Compact per-employee bonus card (current month, actual + תחזית) on AdminDashboard — mounted there since Repair 16 (previously built but never wired in anywhere)
 │   │   ├── ClientPicker.tsx            # Autocomplete client selector. Repair 31: for role recruiter it searches through the `search_clients_for_picker` RPC (clients has no recruiter SELECT). Repair 29: arrow-key/Enter navigation (Esc closes), optional `popoverClassName` (BillingReports passes `min-w-[16rem] max-h-72`); defaults unchanged — TransactionDialog still doesn't auto-open
 │   │   ├── SortableHead.tsx            # Shared sortable <TableHead> + SortState/toggleSortKey/compareBySort (Repair 8). Repair 30: label + indicator sit at the RIGHT edge (`justify-start` in RTL; indicator aligned with the label's last line) on every table that uses it
@@ -180,7 +182,7 @@ App Dev/
 │   │   ├── Login.tsx                   # Login form (email + password)
 │   │   ├── SetPassword.tsx             # Password reset / first-login flow. ⚠ Routing gates on `recoveryMode` ONLY (arrived via reset/magic link), NOT on `profiles.password_set` (Repair 5b) — a normal login session always goes to the app, so a stale password_set=false can never trap a user. password_set is still written true on a successful set; it is not a routing gate. PKCE recovery detected via ?code/?type=recovery query params + #type=recovery hash (Repair 5).
 │   │   ├── Dashboard.tsx               # Role-aware: loads correct dashboard per role
-│   │   ├── Clients.tsx                 # Client list + ClientDialog (create/edit). Repair 35 columns: שם לקוח · איש קשר · נייד · עמלה % · ימי אחריות (sortable) · סוג הסכם (agreementTypeLabel, not sortable) · תעריף/שעה · סטטוס (inline Switch) · פעולות. Status filter "סטטוס:" פעילים/לא פעילים/הכל in the URL (?status=active|inactive). Admin + administration.
+│   │   ├── Clients.tsx                 # Client list + ClientDialog (create/edit). Repair 35 columns: שם לקוח · איש קשר · נייד · עמלה % · ימי אחריות (sortable) · סוג הסכם (agreementTypeLabel, not sortable) · תעריף/שעה · סטטוס (inline Switch) · פעולות. Status filter "סטטוס:" פעילים/לא פעילים/הכל in the URL (?status=active|inactive). Admin + administration. **Repair 43: column פייפרלס inserted after סטטוס, before פעולות (green ✓ with the card name as tooltip / amber "לא מקושר" badge) and the dialog section "כרטיס בפייפרלס" (PaperlessLinkSection) as its last section; the four paperless_* columns are in the save payload ONLY when the user changed the link in the dialog (`paperless_dirty`).**
 │   │   ├── Transactions.tsx            # Transaction table: filters, inline edit, export
 │   │   ├── AuditLog.tsx                # Repair 24: /audit-log (admin) — filters (date/user/entity/search), 50-row pages, Hebrew field diffs via get_audit_log()
 │   │   ├── Attendance.tsx              # Check-in/out + daily attendance report (report = admin/administration). V2: two-phase check-out with optional note (≤250); today's-log + report show check_in→check_out pairs (report = one TableRow per pair, name/date only on first); employee 'תיקון' edit-request form (insert into attendance_edit_requests); admin pencil direct-edit + 'בקשות תיקון ממתינות' approve/reject panel. Edit forms use toLocalInputValue() so datetime-local shows Israel local time. Repair 12: admin-only AdminDeleteButton (trash, two-step inline 'מחק? כן/ביטול') in the פעולות column deletes both pair entries; /attendance sidebar link now allows admin too (Layout.tsx).
@@ -221,6 +223,8 @@ App Dev/
 │   ├── functions/
 │   │   ├── impersonate-user/index.ts   # Edge function: admin generates one-time magiclink to log in AS a target user ("התחבר בתור"). ✅ DEPLOYED 2026-06-01 via the Supabase dashboard in-browser editor, back when `SUPABASE_ACCESS_TOKEN` was expired (verified: it now works, HTTP 200 — see the standing rule at the top of this file; deploy via CLI/Management API normally). verify_jwt=true.
 │   │   ├── delete-user/index.ts        # Edge function: delete auth user (admin only)
+│   │   ├── paperless-clients/index.ts  # Repair 43: POST {action:'sync'} → clients.search(sName:"") → upsert public.paperless_clients (+ delete rows no longer in Paperless). JWT + profiles.role admin|administration (else 403). Returns {ok,count,synced_at} or {ok:false,error(Hebrew by iCode),iCode}. Never returns/logs the key or aParams. Deploy: npm run sync:edge && npm run deploy:edge -- paperless-clients
+│   │   ├── _shared/paperless.ts        # Repair 43: THE Deno Paperless HTTP helper (PUT + X-API-KEY, PaperlessError, paperlessMessage(iCode): 5→"פייפרלס עמוסה כרגע — נסה שוב בעוד כמה דקות", 1/4→"מפתח ה-API של פייפרלס לא תקין", else "שגיאה מפייפרלס (קוד N)", searchAllClients()). Source of truth; sync:edge copies it to <fn>/lib/paperless.ts (generated — never edit). Phase 3 reuses it
 │   │   └── extract-agreement/          # Edge function: extract agreement fields from PDF via Claude
 │   │       ├── index.ts
 │   │       └── prompt.md               # Versioned system prompt for extraction
@@ -255,6 +259,7 @@ App Dev/
 │       ├── 20261022_repair35_picker_and_client_status.sql # Repair 35: picker always returns p_id; clients.status CHECK/NOT NULL/default
 │       ├── 20261023_repair36_invoice_sent.sql        # Repair 36: billing_events.invoice_sent / invoice_send_date / invoice_send_date_is_manual + trigger + save RPC INSERT list + backfill
 │       ├── 20261128_repair40_placement_status.sql    # Repair 40: transactions.placement_status/_date/_original_net (+CHECKs, guard trigger), billing_events.cancelled_reason, set_placement_status() RPC (+dry-run), my_deals returns the status
+│       ├── 20261204_repair43_paperless_client_links.sql # Repair 43: clients.paperless_client_id/_name/_linked_at/_link_source (+CHECK) + paperless_clients cache table (RLS select admin|administration, no client writes)
 │       └── 20261017_2_hours_deals_backfill.sql       # Repair 25: fill-only, idempotent backfill of hours deals (service type, kind, period, rate, net, close date, closing month/year); excludes recruitment-signal rows and probable duplicates of a paid deal
 │
 ├── scripts/
@@ -339,7 +344,16 @@ clients
   advance_amount numeric
   hourly_rate numeric
   time_log_enabled bool DEFAULT false
+  -- Paperless link (Repair 43, 20261204_repair43_paperless_client_links.sql) — admin/administration only (clients has no recruiter SELECT)
+  paperless_client_id text NULL          -- Paperless card sID (10-char lowercase alnum). No unique constraint: two console clients may share one card
+  paperless_client_name text NULL        -- snapshot of the card name at link time (tooltip of the ✓ in the Clients table)
+  paperless_linked_at timestamptz NULL
+  paperless_link_source text NULL CHECK IN ('auto_taxid','auto_latest_doc','manual')
   created_at timestamptz
+
+paperless_clients                  -- Repair 43: cache of the Paperless client list (business "אורן בנני" only)
+  sid text PK, name text, tax_digits text (digits of sNumber), email text, raw jsonb, synced_at timestamptz NOT NULL
+  -- RLS: SELECT admin + administration only (current_user_role()); NO client-side writes — only the paperless-clients edge function (service role) writes it.
 
 agreements
   ⚠️ DEPRECATED — DO NOT WRITE. verified 2026-10-06: table exists, 0 rows
@@ -521,6 +535,19 @@ billing_reports
   filter_include_service bool
   filter_include_time_period bool
 ```
+
+---
+
+## Paperless client linking (Repair 43, 2026-12-04)
+
+Every console client BHR invoices from Paperless points to exactly one Paperless card (`clients.paperless_client_id`), so Phase 3 knows whom to bill. **Phase 1 only reads Paperless** — it never writes to it, never creates a card, never issues a document. Facts about the API: `DOCS/PAPERLESS-API.md`. Plan + Oren's decisions: `plans/paperless-integration.md`.
+
+- **Business:** only "אורן בנני" (BANANI HR). שיבומי אסטרטגיה is billed from the other business → unlinked by design.
+- **Link rules (backfill, `scripts/r43/backfill.mjs`, backup `backups/R43-clients-before.json`):** D1 exact ח.פ match (`company_id`, then `tax_id`, digits only) → `auto_taxid`; D2 a ח.פ with two Paperless cards → the card of the most recent document (ONE documents.search, 2024-01-01 → today; ambiguous/rate-limited → left unlinked for Oren) → `auto_latest_doc`; D3 BSH → `ow2rm66y7d` (+ ח.פ 513102178 only if empty), האוניברסיטה הפתוחה → `ow2rm69z4z` → `manual`. Never overwrites an existing link. Everything else is unlinked on purpose (D4: clients without ח.פ incl. אלדר מגורים [Oren links it in the screen; likely card "אלדר שיווק- ליה/אנה" `p9zk0vsxdn`], דלויט, טנא הון צמיחה, פז, הפניקס בית השקעות — their ח.פ has no card in Paperless —, שיבומי). Paperless-only cards are not imported.
+- **Cache:** `paperless_clients` is refreshed ONLY by the button "רענן רשימה מפייפרלס" (edge function `paperless-clients`, one `clients.search` call). No polling, retries or background refresh anywhere (D6: the API allows ≈1 call / 7 min, iCode 5 → "פייפרלס עמוסה כרגע — נסה שוב בעוד כמה דקות").
+- **Dialog save:** a link changed in the dialog writes `paperless_client_id`, `paperless_client_name`, `paperless_linked_at = now`, `paperless_link_source = 'manual'`; "נקה קישור" nulls all four. A card whose ח.פ differs from the console ח.פ (both non-empty) shows the amber warning "הח.פ בפייפרלס שונה מהח.פ בקונסול".
+- **Write-path audit (verified 2026-12-04):** `Clients.tsx` update/insert payloads, the Excel-import insert/update, the status toggle, `AgreementUploader` patch and `lib/clients.ts upsertClient` all name their columns explicitly and never contain `paperless_*` (except the dialog payload when `paperless_dirty`) — an ordinary edit cannot overwrite or null a link. The audit trigger `bhr_audit_clients` diffs every column generically, so link changes are logged (labels in `auditLabels.ts`).
+- **Phase 3 note (not built):** an unlinked deal client will be offered an inline Paperless card creation from the console details (needs a ח.פ).
 
 ---
 

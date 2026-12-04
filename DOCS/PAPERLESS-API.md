@@ -64,3 +64,10 @@ Verified 2026-12-04: a temporary admin-only edge function (`paperless-probe`, JW
 4. Real-create response fields (`sDocumentID`, `sURL`, `sDownloadPageURL`) — first real issuance will confirm.
 5. Whether a real create adds the item to "פריטים" (preview does not).
 6. Questions for Paperless support: rate limit quota/window; `aInvoiceTypes`/`iDocType` semantics; client list cap; permanent idempotency options; webhooks availability for manually issued documents.
+
+## Verified in Repair 43 (2026-12-04)
+- **documents.search over a wide range works in ONE call:** `{ dtStart: "2024-01-01T00:00:00", dtEnd: "<today>T23:59:59" }` → 1649 documents (no cap observed at that size); 315 carry `sClientID` (invoices/receipts), the rest are expense documents without a client. `dt` looks like `"2026-10-18T00:00:00"`. Group client-side by `sClientID` to find the latest document per card (used for the 3 duplicate-ח.פ cards).
+- **Rate limit re-confirmed:** three data calls spaced ≥ 7 min apart (17:04, 17:12, 17:20 UTC) all succeeded; none was rejected with iCode 5.
+- **clients.search `sName:""` from the edge function:** 83 cards, 73 with a ח.פ (`sNumber`); the cache row maps `sBusinessName` → name, digits of `sNumber` → tax_digits.
+- **Duplicate ח.פ cards (3):** אקסלנס נשואה (`ow2rm69wmd` 2025-07 vs `pbxeoshlo4` 2026-10), גרואו פיימנטס (only `ow2rm6a62v` has documents), קבוצת גינדי חן ואיתי (only `ow2rm6a8oh` has documents).
+- **Edge function `paperless-clients`** (the first production Paperless caller) returns Paperless errors as HTTP 200 `{ ok:false, error:<Hebrew>, iCode }`, auth errors as 401/403.
