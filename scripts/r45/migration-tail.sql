@@ -1,0 +1,1 @@
+-- Grants of the two re-created functions are unchanged by CREATE OR REPLACE.
