@@ -553,7 +553,12 @@ export function reconcileFinalSalaryBillingEvents(params: {
     candidateName, serviceType, warrantyEndDate,
   } = params
 
-  const locked = existingEvents.filter((e) => e.status === 'billed' || e.status === 'paid')
+  // Repair 45: an event whose Paperless issue is in progress / unknown / done is as fixed as a billed one —
+  // its amount is never regenerated and its slot is never reused.
+  const locked = existingEvents.filter(
+    (e) => e.status === 'billed' || e.status === 'paid' ||
+      e.paperless_issue_status === 'issuing' || e.paperless_issue_status === 'unknown' || e.paperless_issue_status === 'issued',
+  )
   const lockedIndices = new Set(locked.map((e) => e.event_index))
   const lockedSum = locked.reduce((sum, e) => sum + e.amount, 0)
 

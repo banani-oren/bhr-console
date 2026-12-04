@@ -14,6 +14,8 @@ const fns = resolve(here, '../supabase/functions')
 const targets = {
   'my-bonus-overview': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'bonus', 'bonusBar', 'bonusOverview'],
   'recruiter-save-deal': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'dealEvents'],
+  // Repair 45: the Paperless issue flow reuses buildBillingEventPatch (status logic) + the shared bill rules.
+  'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
 }
 
 const rewrite = (src) =>
@@ -39,7 +41,7 @@ for (const [fn, files] of Object.entries(targets)) {
 }
 
 // Repair 43 — Deno-native shared modules (supabase/functions/_shared/*.ts) copied verbatim into the functions that import them.
-const sharedTargets = { 'paperless-clients': ['paperless'] }
+const sharedTargets = { 'paperless-clients': ['paperless'], 'paperless-invoice': ['paperless'] }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')
   mkdirSync(dir, { recursive: true })

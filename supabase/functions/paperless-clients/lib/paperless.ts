@@ -11,9 +11,15 @@ export const MSG_BAD_KEY = 'מפתח ה-API של פייפרלס לא תקין'
 
 export class PaperlessError extends Error {
   iCode: number | null
-  constructor(iCode: number | null, message: string) {
+  /** HTTP status of the response (null = no response: timeout / network failure → outcome is AMBIGUOUS). */
+  status: number | null
+  /** Paperless's own Hebrew sMessage (Repair 45). Never aParams. */
+  sMessage: string | null
+  constructor(iCode: number | null, message: string, status: number | null = null, sMessage: string | null = null) {
     super(message)
     this.iCode = iCode
+    this.status = status
+    this.sMessage = sMessage
   }
 }
 
@@ -23,6 +29,20 @@ export function paperlessMessage(iCode: number | null): string {
   if (iCode === 1 || iCode === 4) return MSG_BAD_KEY
   return `שגיאה מפייפרלס (קוד ${iCode ?? '?'})`
 }
+
+export const MSG_ALLOCATION = 'שגיאת מספר הקצאה — יש לחדש את החיבור לחשבונית ישראל בפייפרלס'
+
+/** Repair 45 — message for the issue flow: 5 busy, 11 allocation number, others carry Paperless's own sMessage (never aParams). */
+export function paperlessIssueMessage(e: PaperlessError): string {
+  if (e.iCode === 5) return MSG_BUSY
+  if (e.iCode === 11) return MSG_ALLOCATION
+  if (e.iCode === 1 || e.iCode === 4) return MSG_BAD_KEY
+  if (e.iCode == null) return e.message
+  return 'שגיאה מפייפרלס (קוד ' + e.iCode + ')' + (e.sMessage ? ': ' + e.sMessage : '')
+}
+
+/** A definite Paperless refusal (HTTP 200/400 carrying an iCode): the document was NOT created. Anything else is ambiguous. */
+export const isDefiniteRefusal = (e: PaperlessError) => e.iCode != null && (e.status === 400 || e.status === 200)
 
 /** PUT a JSON body to a Paperless endpoint. Throws PaperlessError (Hebrew message, no secrets). */
 export async function paperlessPut<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
@@ -44,7 +64,8 @@ export async function paperlessPut<T = Record<string, unknown>>(path: string, bo
   try { json = JSON.parse(text) } catch { /* not JSON */ }
   if (!res.ok || (json && typeof json.iCode === 'number' && json.iCode !== 0)) {
     const iCode = json && typeof json.iCode === 'number' ? (json.iCode as number) : null
-    throw new PaperlessError(iCode, paperlessMessage(iCode))
+    const sMessage = json && typeof json.sMessage === 'string' ? (json.sMessage as string) : null
+    throw new PaperlessError(iCode, paperlessMessage(iCode), res.status, sMessage)
   }
   return (json ?? {}) as T
 }

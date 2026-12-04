@@ -2,8 +2,11 @@ import { Fragment, useMemo, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { DateInput } from '@/components/ui/date-input'
 import { useQuery } from '@tanstack/react-query'
-import { FileText, Receipt, Search, X, Filter } from 'lucide-react'
+import { FileText, Receipt, Search, X, Filter, FilePlus, FileDown, SearchCheck } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
+import { useAuth } from '@/lib/auth'
+import { billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
+import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { loadBillingReport, openBillingReportWindow } from '@/lib/billingReport'
 import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
@@ -26,6 +29,7 @@ import type { ServiceType } from '@/lib/serviceTypes'
 import ClientPicker from '@/components/ClientPicker'
 import CollectionForecastDialog from '@/components/CollectionForecastDialog'
 import TransactionDialog from '@/components/TransactionDialog'
+import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -57,14 +61,23 @@ import {
 type EventWithTxn = BillingEvent & {
   transactions: Pick<
     Transaction,
-    'client_name' | 'client_id' | 'service_type' | 'service_type_id' | 'needs_approval' | 'approved_at'
+    'client_name' | 'client_id' | 'service_type' | 'service_type_id' | 'needs_approval' | 'approved_at' | 'custom_fields'
   >
 }
 
 // Repair 29: a deal with a positive net_invoice_amount − Σ non-cancelled events
 // has money that was contracted but never got a billing event. It shows as one
 // virtual "טרם חויב" row (not an event: not selectable, no documents).
-type DealWithEvents = Transaction & { billing_events: { amount: number | string; status: string }[] }
+type DealWithEvents = Transaction & { billing_events: { amount: number | string; status: string; advance_applied?: number | string | null }[] }
+
+// Repair 45: what a row needs to offer "הפק חשבון עסקה" (admin only; loaded only for an admin).
+type PaperlessClientLink = { id: string; name: string; company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
+type PaperlessRowCtx = {
+  isAdmin: boolean
+  link: PaperlessClientLink | null
+  siblings: { amount: number | string; status: string; advance_applied?: number | string | null }[]
+  serviceName: string | null
+}
 type RemainderRow = { id: string; deal: DealWithEvents; amountAgorot: number; description: string }
 type Row = { kind: 'event'; event: EventWithTxn } | { kind: 'remainder'; remainder: RemainderRow }
 
@@ -145,6 +158,8 @@ export default function BillingReports() {
   const [forecastOpen, setForecastOpen] = useState(false)
   const [openDeal, setOpenDeal] = useState<DealWithEvents | null>(null)
   const toggleSort = (key: string) => setSort((prev) => toggleSortKey(prev, key))
+  const { profile } = useAuth()
+  const isAdmin = profile?.role === 'admin'
 
   useEffect(() => {
     const t = setTimeout(() => setSearchDebounced(searchInput.trim().toLowerCase()), 200)
@@ -168,7 +183,7 @@ export default function BillingReports() {
     queryFn: async () => {
       let q = supabase
         .from('billing_events')
-        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at)')
+        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at, custom_fields)')
         .order('billing_date', { ascending: true })
       if (clientId) q = q.eq('transactions.client_id', clientId)
       if (!includeCancelled) q = q.neq('status', 'cancelled')
@@ -185,13 +200,33 @@ export default function BillingReports() {
   const { data: deals = [], refetch: refetchDeals, isLoading: dealsLoading, isError: dealsError } = useQuery<DealWithEvents[]>({
     queryKey: ['billing_reports_deals', clientId, serviceTypeFilter],
     queryFn: async () => {
-      let q = supabase.from('transactions').select('*, billing_events(amount, status)')
+      let q = supabase.from('transactions').select('*, billing_events(amount, status, advance_applied)')
       if (clientId) q = q.eq('client_id', clientId)
       if (serviceTypeFilter !== 'all') q = q.eq('service_type', serviceTypeFilter)
       const { data, error } = await q
       if (error) throw error
       return (data ?? []) as DealWithEvents[]
     },
+  })
+
+  // Repair 45: Paperless card per console client (admin only) — for the "הפק חשבון עסקה" eligibility.
+  const { data: clientLinks = [] } = useQuery<PaperlessClientLink[]>({
+    queryKey: ['clients_paperless_links'],
+    enabled: isAdmin,
+    queryFn: async () => {
+      const { data, error } = await supabase.from('clients').select('id, name, company_id, paperless_client_id, paperless_client_name')
+      if (error) throw error
+      return (data ?? []) as PaperlessClientLink[]
+    },
+  })
+  const linkByClient = useMemo(() => new Map(clientLinks.map((c) => [c.id, c])), [clientLinks])
+  const dealById = useMemo(() => new Map(deals.map((d) => [d.id, d])), [deals])
+  const serviceNameById = useMemo(() => new Map(serviceTypes.map((t) => [t.id, t.name])), [serviceTypes])
+  const paperlessCtx = (e: EventWithTxn): PaperlessRowCtx => ({
+    isAdmin,
+    link: e.transactions.client_id ? linkByClient.get(e.transactions.client_id) ?? null : null,
+    siblings: dealById.get(e.transaction_id)?.billing_events ?? [],
+    serviceName: e.transactions.service_type_id ? serviceNameById.get(e.transactions.service_type_id) ?? null : null,
   })
 
   // Repair 41: open the full deal from a billing-event row. The deal is normally
@@ -601,6 +636,7 @@ export default function BillingReports() {
                     selected={selectedIds.has(r.event.id)}
                     onToggleSelect={() => toggleSelect(r.event.id)}
                     onOpenDeal={() => openDealForEvent(r.event)}
+                    paperless={paperlessCtx(r.event)}
                   />
                 ) : (
                   <RemainderDashRow
@@ -710,6 +746,7 @@ function BillingEventDashRow({
   selected,
   onToggleSelect,
   onOpenDeal,
+  paperless,
 }: {
   event: EventWithTxn
   today: string
@@ -717,8 +754,12 @@ function BillingEventDashRow({
   selected: boolean
   onToggleSelect: () => void
   onOpenDeal: () => Promise<void>
+  paperless: PaperlessRowCtx
 }) {
   const [opening, setOpening] = useState(false)
+  const [pdOpen, setPdOpen] = useState(false)
+  const [pdMode, setPdMode] = useState<'issue' | 'reconcile'>('issue')
+  const [pdBusy, setPdBusy] = useState<string | null>(null)
   const [invoice, setInvoice] = useState(event.invoice_number ?? '')
   const [invoiceDate, setInvoiceDate] = useState(event.invoice_date ?? '')
   const [paymentDate, setPaymentDate] = useState(event.payment_date ?? '')
@@ -807,6 +848,45 @@ function BillingEventDashRow({
   const dueRed = isOverduePayment(event, today)
   const billingRed = isDueToInvoice(event, today)
 
+  // ── Repair 45: Paperless issue (admin only; no new column — it lives in the מספר חשבון עסקה cell) ──
+  const nonCancelledSiblings = paperless.siblings.filter((s) => s.status !== 'cancelled')
+  const chargeType = chargeTypeOf({ amount: event.amount, advance_applied: event.advance_applied }, nonCancelledSiblings)
+  const elig = billEligibility({
+    isAdmin: paperless.isAdmin,
+    event,
+    deal: event.transactions,
+    serviceName: paperless.serviceName,
+    clientPaperlessId: paperless.link?.paperless_client_id ?? null,
+    chargeType,
+  })
+  const issueStatus = event.paperless_issue_status ?? null
+  const cfNums = event.transactions.custom_fields ?? {}
+  const posNo = String(cfNums.position_number ?? '').trim()
+  const candNo = String(cfNums.candidate_number ?? '').trim()
+  const itemLineText = posNo && candNo ? buildItemLine(posNo, candNo, chargeType) : ''
+  const needsCheck = !hasInvoiceNumber && (issueStatus === 'unknown' || isStaleIssuing(issueStatus, event.paperless_issue_started_at))
+  const pdfMissing = hasInvoiceNumber && issueStatus === 'issued' && !event.paperless_pdf_path
+  const downloadPdf = async () => {
+    if (!event.paperless_pdf_path || !event.invoice_number) return
+    setPdBusy('download'); setRowError(null)
+    const err = await downloadStoredInvoice(event.paperless_pdf_path, event.invoice_number, event.transactions.client_name)
+    if (err) setRowError(err)
+    setPdBusy(null)
+  }
+  const fetchPdf = async () => {
+    setPdBusy('fetch'); setRowError(null)
+    const r = await callPaperlessInvoice({ action: 'fetch_pdf', event_id: event.id })
+    if (!r.ok) setRowError(r.error)
+    await onChanged()
+    setPdBusy(null)
+  }
+  const showIssue = paperless.isAdmin && !hasInvoiceNumber && event.status !== 'cancelled'
+  const issueTitle = elig.ok
+    ? 'הפק חשבון עסקה בפייפרלס'
+    : needsCheck
+      ? 'תוצאת ההפקה אינה ודאית — בדוק בפייפרלס'
+      : elig.reason + (issueStatus === 'failed' && event.paperless_issue_error ? ' · ניסיון אחרון: ' + event.paperless_issue_error : '')
+
   return (
     <Fragment>
     <TableRow className={`group hover:bg-purple-50/30 ${selected ? 'bg-purple-50/40' : ''}`}>
@@ -863,6 +943,41 @@ function BillingEventDashRow({
           title={awaitingApprovalTitle}
           placeholder={busy === 'invoice_number' ? 'שומר...' : ''}
         />
+        {showIssue && (
+          <div className="mt-1">
+            {needsCheck ? (
+              <Button type="button" size="sm" variant="outline" onClick={() => { setPdMode('reconcile'); setPdOpen(true) }} title={issueTitle} data-testid="paperless-reconcile-btn"
+                className="h-6 gap-1 px-1.5 text-[11px] border-amber-400 text-amber-800 hover:bg-amber-50">
+                <SearchCheck className="h-3 w-3" />בדוק בפייפרלס
+              </Button>
+            ) : (
+              <span title={issueTitle} className="inline-block">
+                <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setPdMode('issue'); setPdOpen(true) }} data-testid="paperless-issue-btn"
+                  className="h-6 gap-1 px-1.5 text-[11px] border-purple-300 text-purple-700 hover:bg-purple-50">
+                  <FilePlus className="h-3 w-3" />הפק
+                </Button>
+              </span>
+            )}
+          </div>
+        )}
+        {hasInvoiceNumber && event.paperless_pdf_path && (
+          <div className="mt-1">
+            <Button type="button" size="sm" variant="ghost" disabled={pdBusy !== null} onClick={() => void downloadPdf()}
+              title="הורד חשבון עסקה (PDF)" aria-label="הורד חשבון עסקה (PDF)" data-testid="paperless-pdf-btn"
+              className="h-6 gap-1 px-1.5 text-[11px] text-purple-700 hover:bg-purple-50">
+              <FileDown className="h-3.5 w-3.5" />PDF
+            </Button>
+          </div>
+        )}
+        {pdfMissing && paperless.isAdmin && (
+          <div className="mt-1">
+            <Button type="button" size="sm" variant="ghost" disabled={pdBusy !== null} onClick={() => void fetchPdf()}
+              title="ה-PDF לא נשמר בקונסול — הורד אותו מפייפרלס" data-testid="paperless-fetch-pdf-btn"
+              className="h-6 gap-1 px-1.5 text-[11px] text-amber-800 hover:bg-amber-50">
+              <FileDown className="h-3.5 w-3.5" />{pdBusy === 'fetch' ? 'מוריד…' : 'הורד PDF'}
+            </Button>
+          </div>
+        )}
       </TableCell>
       <TableCell className={CELL}>
         <DateInput
@@ -919,6 +1034,20 @@ function BillingEventDashRow({
         />
       </TableCell>
     </TableRow>
+    {pdOpen && paperless.isAdmin && (
+      <PaperlessIssueDialog
+        open={pdOpen}
+        onOpenChange={setPdOpen}
+        mode={pdMode}
+        event={event}
+        clientName={event.transactions.client_name}
+        cardName={paperless.link?.paperless_client_name ?? null}
+        taxId={paperless.link?.company_id ?? null}
+        itemLine={itemLineText}
+        amountAgorot={toAgorot(event.amount)}
+        onChanged={onChanged}
+      />
+    )}
     {rowError && (
       <TableRow className="hover:bg-transparent">
         <TableCell colSpan={13} className="py-1 text-[11px] text-destructive text-left" dir="rtl">

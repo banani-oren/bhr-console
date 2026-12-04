@@ -6,6 +6,8 @@
 import { supabase } from '@/lib/supabase'
 import { BRAND_LOGO_PNG } from '@/lib/brandLogoData'
 import { fromAgorot, isGiyus, toAgorot } from '@/lib/finance'
+// Repair 45: the charge-type derivation moved to paperlessBill.ts (shared with the Paperless item line).
+import { chargeTypeOf } from '@/lib/paperlessBill'
 
 export type ReportEventInput = {
   id: string
@@ -93,21 +95,6 @@ function moneyOrDash(v: unknown): string {
   if (s == null) return DASH
   const n = Number(s)
   return Number.isFinite(n) && n > 0 ? money(toAgorot(n)) : DASH
-}
-
-/**
- * סוג החיוב from structured data only (never the description text):
- *  - advance_applied > 0            → "מקדמה"
- *  - otherwise the event's share of the deal's non-advance events (they are generated as
- *    percentages of the remaining commission, so amount / Σ amounts = the split percent).
- */
-function chargeTypeOf(ev: ReportEventInput, siblings: SiblingEvent[]): string {
-  if (Number(ev.advance_applied) > 0) return 'מקדמה'
-  const splits = siblings.filter((s) => !(Number(s.advance_applied) > 0))
-  const sumAgorot = splits.reduce((a, s) => a + toAgorot(s.amount), 0)
-  if (sumAgorot <= 0) return DASH
-  const pct = Math.round((toAgorot(ev.amount) / sumAgorot) * 100)
-  return `${pct}%`
 }
 
 /** Fetch the full deals + client (+ sibling events, for the split percent) and build the report model. */

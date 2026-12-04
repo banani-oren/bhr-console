@@ -107,6 +107,12 @@ export type BillingEvent = {
   supplier_amount: number
   /** Repair 40: 'placement_not_completed' = cancelled by set_placement_status() (restored by its reversal); null = cancelled by hand. */
   cancelled_reason?: string | null
+  /** Repair 45 — Paperless issue state. Written ONLY by the claim RPC / paperless-invoice edge function (DB guard trigger). */
+  paperless_issue_status?: 'issuing' | 'issued' | 'failed' | 'unknown' | null
+  paperless_issue_started_at?: string | null
+  paperless_document_id?: string | null
+  paperless_pdf_path?: string | null
+  paperless_issue_error?: string | null
   created_at: string
   updated_at: string
 }
