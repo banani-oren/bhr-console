@@ -194,6 +194,36 @@ export default function BillingReports() {
     },
   })
 
+  // Repair 41: open the full deal from a billing-event row. The deal is normally
+  // already in `deals` (same client/service filters, no date filter); if not
+  // (still loading), fetch it by id. Throws a Hebrew message on failure — the
+  // row shows it inline.
+  const openDealForEvent = async (event: EventWithTxn) => {
+    const known = deals.find((d) => d.id === event.transaction_id)
+    if (known) {
+      setOpenDeal(known)
+      return
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new DOMException('timeout', 'AbortError')), 10000)
+    try {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('*, billing_events(amount, status)')
+        .eq('id', event.transaction_id)
+        .abortSignal(controller.signal)
+        .maybeSingle()
+      if (error) throw error
+      if (!data) throw new Error('not found')
+      setOpenDeal(data as DealWithEvents)
+    } catch (err) {
+      console.error('openDealForEvent error:', err)
+      throw new Error('לא ניתן לפתוח את העסקה — נסה שוב')
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   const today = jerusalemYearMonth().today
   const dateRangeActive = !!(dateFrom || dateTo)
 
@@ -564,6 +594,7 @@ export default function BillingReports() {
                     onChanged={() => refetch()}
                     selected={selectedIds.has(r.event.id)}
                     onToggleSelect={() => toggleSelect(r.event.id)}
+                    onOpenDeal={() => openDealForEvent(r.event)}
                   />
                 ) : (
                   <RemainderDashRow
@@ -612,7 +643,19 @@ export default function BillingReports() {
         onOpenChange={(o) => {
           if (!o) {
             setOpenDeal(null)
-            void refetch()
+            // Refetch, then drop selected ids whose event no longer exists
+            // (e.g. deleted inside the deal) so bulk actions never see a stale id.
+            void refetch().then((res) => {
+              const live = res.data
+              if (!live) return
+              const ids = new Set(live.map((e) => e.id))
+              setSelectedIds((prev) => {
+                let changed = false
+                const next = new Set<string>()
+                prev.forEach((id) => (ids.has(id) ? next.add(id) : (changed = true)))
+                return changed ? next : prev
+              })
+            })
             void refetchDeals()
           }
         }}
@@ -634,7 +677,7 @@ function RemainderDashRow({ row, onOpen }: { row: RemainderRow; onOpen: () => vo
     >
       <TableCell className={cn(CELL, STICKY_CHK, stickyBg(false))} />
       <TableCell className={cn(CELL, 'font-medium', STICKY_CLIENT, stickyBg(false))}>
-        <div className="line-clamp-2 break-words whitespace-normal leading-tight" title={deal.client_name}>{deal.client_name}</div>
+        <div className="line-clamp-2 break-words whitespace-normal leading-tight text-purple-700 group-hover:underline" title={deal.client_name}>{deal.client_name}</div>
       </TableCell>
       <TableCell className={cn(CELL, 'min-w-20 max-w-[5.5rem] whitespace-normal leading-tight')}>{deal.service_type || '—'}</TableCell>
       <TableCell className={cn(CELL, 'text-xs min-w-28 max-w-40 whitespace-normal leading-tight')}>
@@ -660,13 +703,16 @@ function BillingEventDashRow({
   onChanged,
   selected,
   onToggleSelect,
+  onOpenDeal,
 }: {
   event: EventWithTxn
   today: string
   onChanged: () => void | Promise<unknown>
   selected: boolean
   onToggleSelect: () => void
+  onOpenDeal: () => Promise<void>
 }) {
+  const [opening, setOpening] = useState(false)
   const [invoice, setInvoice] = useState(event.invoice_number ?? '')
   const [invoiceDate, setInvoiceDate] = useState(event.invoice_date ?? '')
   const [paymentDate, setPaymentDate] = useState(event.payment_date ?? '')
@@ -684,6 +730,20 @@ function BillingEventDashRow({
     setPaymentDate(event.payment_date ?? '')
     setReceipt(event.receipt_number ?? '')
   }, [event.id, event.invoice_number, event.invoice_date, event.payment_date, event.receipt_number])
+
+  const openDealClick = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (opening) return
+    setOpening(true)
+    setRowError(null)
+    try {
+      await onOpenDeal()
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : 'לא ניתן לפתוח את העסקה — נסה שוב')
+    } finally {
+      setOpening(false)
+    }
+  }
 
   const transactionApproved = !event.transactions.needs_approval || !!event.transactions.approved_at
   const awaitingApprovalTitle = transactionApproved ? undefined : 'העסקה ממתינה לאישור — לא ניתן להפיק מסמכים'
@@ -755,7 +815,21 @@ function BillingEventDashRow({
         />
       </TableCell>
       <TableCell className={cn(CELL, 'font-medium', STICKY_CLIENT, stickyBg(selected))}>
-        <div className="line-clamp-2 break-words whitespace-normal leading-tight" title={event.transactions.client_name}>{event.transactions.client_name}</div>
+        <button
+          type="button"
+          onClick={openDealClick}
+          disabled={opening}
+          title={event.transactions.client_name}
+          aria-label={`פתח את העסקה של ${event.transactions.client_name}`}
+          data-testid="open-deal-link"
+          className={cn(
+            'block w-full text-right font-medium text-purple-700 hover:underline cursor-pointer rounded-sm',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400',
+            opening && 'cursor-wait opacity-60',
+          )}
+        >
+          <span className="line-clamp-2 break-words whitespace-normal leading-tight">{event.transactions.client_name}</span>
+        </button>
       </TableCell>
       <TableCell className={cn(CELL, 'min-w-20 max-w-[5.5rem] whitespace-normal leading-tight')}>{event.transactions.service_type ?? '—'}</TableCell>
       <TableCell className={cn(CELL, 'text-xs min-w-28 max-w-40 whitespace-normal leading-tight')}>
