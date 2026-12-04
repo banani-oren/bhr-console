@@ -42,3 +42,4 @@ xlsx_b64.txt
 backups/
 scripts/paperless-probe/out/
 scripts/r43/.users.json
+scripts/r43/out/
