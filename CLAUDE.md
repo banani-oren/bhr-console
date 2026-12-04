@@ -271,6 +271,7 @@ App Dev/
 
 **Prompts directory** (sibling of App Dev, at `C:\Users\Oren\BHR Console\prompts\`):
 - Active Claude Code prompts follow the pattern `repair{N}-*.md` or `feature-*.md`
+- Paperless API verified facts (endpoints, shapes, **inverted notify flags**, rate limit, PDF URL): `DOCS/PAPERLESS-API.md` (Repair 42)
 - Completed prompts are deleted after the task is live (full history: `DOCS/PHASE-HISTORY.md`)
 - **`prompts/` is empty — this is the normal resting state** (verified: 2026-10-06). A prompt file that survives its own phase is a bug: delete it as the final step of every phase, right after it's live and verified. (`cleanup-d141e376-billing-event.md`, once listed here as a pending open item, was deleted 2026-10-06 — it encoded a destructive instruction derived from a stale reading of the d141e376 transaction; see Billing Events → event_index integrity below for what that transaction actually is.)
 

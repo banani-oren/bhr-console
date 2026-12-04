@@ -1,0 +1,66 @@
+# Paperless API — verified facts (Repair 42, Phase 0, 2026-12-04)
+
+Facts only. Everything below was verified live on 2026-12-04 against the business "אורן בנני" (BANANI HR). Nothing was written to Paperless except ONE preview call (`bIsPreview: true`). The API key is never shown here (stored as Supabase secret `PAPERLESS_API_KEY` and in git-ignored `.env.local`).
+
+## Base URL, auth, spec
+- **Base:** `https://api.paperless.tax` (fronts an Azure Functions app; the root returns an Azure placeholder page).
+- **Auth:** header `X-API-KEY: <key>`. Missing/wrong key → HTTP **400** `{"iCode":1,...,"sMessage":"מפתח לא תקין"}` (NOT 204; the "204 = no credentials" claim was not observed).
+- **Public OpenAPI spec (the "no public documentation" claim is FALSE):** Swagger UI at `https://api.paperless.tax/swagger/ui`, spec JSON at `https://pl-apis-prod-il.azurewebsites.net/swagger.json` (OpenAPI 3, 33 schemas). `/swagger.json` on api.paperless.tax is 404.
+- **HTTP verbs are PUT** for all search/create/update calls (`GET`/`POST` on them → 404). Only `test-connection` is GET. Bodies are JSON UTF-8.
+
+## Endpoints (all under `/api/...`)
+| Verb | Path | Result 2026-12-04 |
+|---|---|---|
+| GET | `/api/invoices/test-connection` | 200 `{"bOK":true}` with key; 400 iCode 1 without |
+| PUT | `/api/clients/search` | 200 ✅ |
+| PUT | `/api/documents/search` | 200 ✅ (heavily rate-limited, see below) |
+| PUT | `/api/products/search` | 200 ✅ |
+| PUT | `/api/invoices/create` | 200 ✅ preview only (see below); real issuance never called |
+| PUT | `/api/products/update`, `/api/reports/pl`, `/api/reports/balance`, `/api/clearing/getsalespagelink`, POST `/api/users/signupbu` | in spec, not called |
+
+Wrong guesses that returned 404: `/`-style paths `/api`, `/invoices/api`, `/clients/api/search`, GET/POST on `/api/clients/search`, `/swagger`, `/swagger/v1/swagger.json`, `/swagger/docs/v1`. The WordPress-plugin URL `/invoices/api/create` was not tested (the spec path made it unnecessary).
+
+## Request / response shapes
+- **clients.search** `{ aClientIDs?: string[], sName?: string }`. **`{ "sName": "" }` returns ALL clients** (83 on 2026-12-04, one call, no pagination parameter exists; whether a cap exists is unverified). Response `{ clients: [{ sID, sNumber (ח.פ/ע.מ — digits), sBusinessName, sContactName, sEmail, sAddress, sMobile, nDocs, fee, ... }] }`. Empty/omitted fields are omitted. Body `{}` (neither field) → error code 13 per spec. "קסטרו" → 1 client, `sID` is a 10-char lowercase alphanumeric string.
+- **documents.search** `{ iDocType?, sDocNumber?, dtStart?, dtEnd? (ISO date-time), iAmountStart?/iAmountEnd? (agorot), aInvoiceTypes?: int[], sClientID?, iStatus? }`. Response `{ documents: [{ sDocumentID, dt, sDocNumber, sURL, iAmount100, iVAT100, sTaxConfirm, sClientID, sClientName, sSupplierID, sSupplierName, bClosed, sTagName, sInvoiceType, sCurrency, iAmountCurrency }] }`.
+  - `iAmount100` = amount in agorot **before VAT**; `iVAT100` = VAT in agorot. Doc 10182: 1,260,000 + 226,800 = ₪14,868.00 ✅.
+  - `sInvoiceType` strings seen: `Bill`, `InvoiceReceipt`. Expense documents come back with only `sDocumentID, dt, sDocNumber, sURL, sTagName`.
+  - ⚠️ `aInvoiceTypes: [0]` did **not** restrict to Bills in a 01/11–04/12 query (also returned InvoiceReceipts and expense docs, 22 rows). A narrower window (01/12–05/12) returned 2 docs (Bill 10182 and InvoiceReceipt 30122). **Always filter client-side on `sInvoiceType === 'Bill'`.** Adding `iDocType: 2` returned 0 rows (meaning unclear, do not use).
+  - Bills seen in Nov–Dec: 10176, 10177, 10178 (closed), 10179, 10180, 10181, 10182 — matches the expected 10178–10182.
+- **products.search** `{ aProductIDs?, sName? }` → `{ products: [] }` for "TEST-R42".
+- **invoices.create** `{ type: { iType, bIsPreview, sUniqueID, sRemark, sExtraTitle, sCurrency, dCurrencyRate, sBasedOnDocID, iNotifyClientByEmail, iNotifyClientBySMS, iClearingType }, client: { sPaperlessID, sNumber, sName, sEmail, sMobile, sAddress, sExternalID, bIsFixed, bIsEng, bIsForeign }, items: [{ sProductID, sProductName, dCount, dPrice (pre-VAT), bVAT0 }], payments: [...] }`.
+
+## iType mapping (from spec, consistent with plugin InvoiceReceipt = 2)
+0 Bill (חשבון עסקה) · 1 Invoice · 2 InvoiceReceipt · 3 Receipt · 4 Refund · 5 Order · 6 Proposal · 7 Self · 8 Truma · 9 Deposit · 10 Shipping. **Bill = 0 confirmed** by preview (result number 10183 is in the Bill sequence).
+
+## ⚠️ Notify flags are INVERTED relative to the Repair 42 prompt
+Spec: `iNotifyClientByEmail` / `iNotifyClientBySMS`: **0 = Notify (the default!), 1 = Don't notify.** The decision "never email" therefore means **send `1`**, and omitting the field emails the client. All Phase 1+ code must send `iNotifyClientByEmail: 1, iNotifyClientBySMS: 1` explicitly. The probe sent 1/1.
+
+## Preview behaviour (one call, 2026-12-04)
+- Request: `iType 0, bIsPreview true, sUniqueID "BHR-R42-PREVIEW-001", notify 1/1`, client = קסטרו by `sPaperlessID`, one item `[TEST-R42] בדיקה` 1 × ₪1.
+- Response 200 in ~1.3 s: `{"invoices":[{"sURL":".../preview/<id>.jpg","sInvoiceNumber":"10183"}]}` — a **JPG preview image URL** (presigned S3, `preview/` prefix) and the **would-be number 10183** (the real next number). No `sDocumentID`, no PDF, no `sDownloadPageURL`, no `sTaxConfirm` in preview.
+- **Nothing was issued:** `documents.search` before and after: highest Bill 10182 both times, 0 documents containing "TEST-R42". The preview did **not** add the item to "פריטים" (`products.search` "TEST-R42" → 0).
+- Because the preview shows the *next real number*, it must never be shown to the user as a document number.
+
+## PDF retrieval
+`documents.search` → `sURL` is a presigned S3 URL (`ezradb.s3.eu-west-1.amazonaws.com/documents/<yymm>/...`), **`X-Amz-Expires=7200` (2 hours)**. A plain GET returns `200 application/pdf` (72,090 bytes for 10182, begins `%PDF-`). So: after issuance, download immediately and store the PDF in Supabase Storage; never store the URL. For a real create the response should carry `sURL`/`sDownloadPageURL`/`sDocumentID` (spec; unverified, never called).
+
+## Idempotency
+Spec: `sUniqueID` "prevents duplicates with the same id **within the next minute**" and error 14 `UniqueIDExists`. So it is a 60-second guard only, not permanent. Phase 3 needs its own DB-side guard (e.g. a unique event↔document link and a search by `sDocNumber`/remark before any retry). **Unverified** by test (not tested, by design).
+
+## Error format
+HTTP 400 with `{"iCode": <int>, "aParams": [...], "sMessage": "<Hebrew>"}` (the spec says `message`; the live field is `sMessage`). `aParams` can contain a partially masked key fragment — never log it. Codes (spec): -1 general · 1 invalid key · 2 key type mismatch · 3 user not found · 4 key not found · **5 too many requests** · 6 client not found · 7 client cannot be sender · 8 product id not found · 9 receipt without payments · 10 payment amount invalid · **11 allocation number (הקצאה) error — check tax-authority connection** · 12 automation package missing · 13 missing aClientIDs/sName · 14 UniqueID exists · 16 client name missing · 17 currency rate missing · 18 invoicing package missing · 19 clearing package missing.
+
+## Rate limiting (important)
+Observed: the limit is **per key and shared across endpoints**, and very tight. After one successful `documents.search`, the next call seconds later returned `iCode 5`; retrying every 15 s for ~2 minutes kept failing; a **~5–7 minute quiet period** cleared it, after which exactly one call succeeded. `test-connection` was not limited. Practical rule used in this phase: **one data call per ≥ 7 minutes.** Open question: exact quota/window (ask Paperless support). Implication for Phase 3: serialize calls, never loop searches; do not poll.
+
+## Edge function egress
+Verified 2026-12-04: a temporary admin-only edge function (`paperless-probe`, JWT + `profiles.role=admin`, secret `PAPERLESS_API_KEY` read from env) called `clients/search` from Supabase and got **HTTP 200, 1 client**. Supabase egress reaches api.paperless.tax. The function was deleted afterwards (API returns 404). Phase 3 can call Paperless from an edge function.
+
+## Open questions
+1. Exact rate-limit quota and window (observed ≈ 1 call / several minutes).
+2. Whether `clients/search` with empty `sName` is capped (83 returned) — ask support.
+3. Meaning of `iDocType` values (2 returned 0 rows); `aInvoiceTypes` not filtering.
+4. Real-create response fields (`sDocumentID`, `sURL`, `sDownloadPageURL`) — first real issuance will confirm.
+5. Whether a real create adds the item to "פריטים" (preview does not).
+6. Questions for Paperless support: rate limit quota/window; `aInvoiceTypes`/`iDocType` semantics; client list cap; permanent idempotency options; webhooks availability for manually issued documents.

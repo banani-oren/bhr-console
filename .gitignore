@@ -40,3 +40,4 @@ qa-screenshots/*.jpeg
 magiclink.json
 xlsx_b64.txt
 backups/
+scripts/paperless-probe/out/
