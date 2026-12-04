@@ -2,9 +2,9 @@ import { Fragment, useMemo, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { DateInput } from '@/components/ui/date-input'
 import { useQuery } from '@tanstack/react-query'
-import { FileText, FileDown, Receipt, Search, X, Filter } from 'lucide-react'
+import { FileText, Receipt, Search, X, Filter } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
-import { generatePerformaPDF } from '@/lib/pdf'
+import { loadBillingReport, openBillingReportWindow } from '@/lib/billingReport'
 import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { formatDate } from '@/lib/dates'
@@ -333,17 +333,21 @@ export default function BillingReports() {
     })
   }
 
-  const handleExportPerforma = () => {
-    if (selectedEvents.length === 0 || uniqueClients !== 1) return
-    const clientName = selectedEvents[0]?.transactions.client_name ?? 'לקוח'
-    generatePerformaPDF(
-      selectedEvents.map((ev) => ({
-        description: ev.description,
-        billing_date: ev.billing_date,
-        amount: Number(ev.amount) || 0,
-      })),
-      clientName,
-    )
+  // Repair 44: "דוח חיוב ללקוח" — fresh from the DB on every click, printed via the browser (Save as PDF).
+  const [reportBusy, setReportBusy] = useState(false)
+  const [reportError, setReportError] = useState<string | null>(null)
+  const handleBillingReport = async () => {
+    if (selectedEvents.length === 0 || uniqueClients !== 1 || reportBusy) return
+    setReportBusy(true)
+    setReportError(null)
+    try {
+      const data = await loadBillingReport(selectedEvents)
+      if (!openBillingReportWindow(data)) setReportError('הדפדפן חסם את חלון ההדפסה — אפשר חלונות קופצים ונסה שוב')
+    } catch {
+      setReportError('לא ניתן להפיק את דוח החיוב כרגע — נסה שוב')
+    } finally {
+      setReportBusy(false)
+    }
   }
 
   // Totals — three buckets that sum to the screen (§3.4), from the currently
@@ -499,17 +503,19 @@ export default function BillingReports() {
           </span>
           <Button
             size="sm"
-            disabled={uniqueClients > 1 || uniqueClients === 0}
-            onClick={handleExportPerforma}
+            disabled={uniqueClients > 1 || uniqueClients === 0 || reportBusy}
+            data-testid="billing-report-btn"
+            onClick={handleBillingReport}
             className="bg-purple-600 hover:bg-purple-700 text-white"
             title={uniqueClients > 1 ? 'ניתן לייצא ללקוח אחד בלבד' : ''}
           >
-            <FileDown className="w-4 h-4 ml-1" />
-            הפק חשבון עסקה
+            <FileText className="w-4 h-4 ml-1" />
+            דוח חיוב ללקוח
           </Button>
           {uniqueClients > 1 && (
             <span className="text-xs text-amber-700">ניתן לייצא ללקוח אחד בלבד</span>
           )}
+          {reportError && <span className="text-xs text-red-700" data-testid="billing-report-error">{reportError}</span>}
           <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
             נקה בחירה
           </Button>
