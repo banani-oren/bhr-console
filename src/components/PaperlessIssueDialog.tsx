@@ -253,7 +253,7 @@ export default function PaperlessIssueDialog({
         )}
 
         <DialogFooter className={cn('sm:justify-start gap-2')}>
-          {mode === 'issue' && (phase === 'ready' || phase === 'issuing' || phase === 'issue_error') && (
+          {mode === 'issue' && (phase === 'previewing' || phase === 'ready' || phase === 'issuing' || phase === 'issue_error') && (
             <Button
               disabled={phase !== 'ready' && phase !== 'issue_error'}
               onClick={() => void issue()}

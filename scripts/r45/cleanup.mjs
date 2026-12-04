@@ -8,7 +8,7 @@ const s = state()
 // 1. reset Paperless states so the delete guard lets the rows go (service role is allowed to).
 await sql(`update billing_events set paperless_issue_status = null where transaction_id in (select id from transactions where client_name like '${TAG}%')`)
 // 2. storage objects under the TEST client folders
-for (const cid of [s.clientId, s.unlinkedClientId].filter(Boolean)) {
+for (const cid of [s.clientId, s.unlinkedClientId, s.fakeClientId].filter(Boolean)) {
   const { data } = await svc.storage.from('paperless-invoices').list(cid, { limit: 1000 })
   if (data?.length) await svc.storage.from('paperless-invoices').remove(data.map((o) => `${cid}/${o.name}`))
 }

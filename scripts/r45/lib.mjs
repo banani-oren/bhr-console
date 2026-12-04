@@ -23,7 +23,7 @@ let seq = 0
 /** Create a TEST deal + events with the service role. opts: {linked, service, approved, positionNumber, candidateNumber, events:[{amount,advance,status}]} */
 export async function makeDeal(opts = {}) {
   const s = state()
-  const clientId = opts.linked === false ? s.unlinkedClientId : s.clientId
+  const clientId = opts.linked === false ? s.unlinkedClientId : opts.fake ? s.fakeClientId : s.clientId
   const tag = `${TAG} ${Date.now()}-${++seq}`
   const svcName = opts.service ?? 'גיוס'
   const { data: t, error } = await svc.from('transactions').insert({
@@ -37,7 +37,7 @@ export async function makeDeal(opts = {}) {
   if (error) throw new Error('makeDeal: ' + error.message)
   const evs = opts.events ?? [{ amount: 1000, advance: 1000, status: 'to_bill' }, { amount: 600, status: 'pending' }, { amount: 1400, status: 'pending' }]
   const rows = evs.map((e, i) => ({
-    transaction_id: t.id, event_index: i + 1, amount: e.amount, description: `${TAG} אירוע ${i + 1}`,
+    transaction_id: t.id, event_index: i + 1, amount: e.amount, description: `${TAG} ${opts.label ?? ''} אירוע ${i + 1}`,
     billing_date: '2026-12-01', status: e.status ?? 'pending', advance_applied: e.advance ?? 0, supplier_amount: 0,
   }))
   const { data: ev, error: e2 } = await svc.from('billing_events').insert(rows).select('*').order('event_index')
