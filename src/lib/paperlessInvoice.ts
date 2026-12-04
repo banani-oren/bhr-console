@@ -45,15 +45,27 @@ export async function callPaperlessInvoice<T = Record<string, unknown>>(
   return { ok: true, data: d as unknown as T }
 }
 
-/** Short-lived signed URL (admin read policy on the private bucket) → browser download with the proper name. */
+/**
+ * Short-lived signed URL (admin read policy on the private bucket) → the PDF is fetched and saved under the proper
+ * Hebrew name. (Storage's own `download` option percent-encodes the file name, so the bytes go through a blob link.)
+ */
 export async function downloadStoredInvoice(pdfPath: string, invoiceNumber: string, clientName: string): Promise<string | null> {
-  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(pdfPath, 120, { download: pdfDownloadName(invoiceNumber, clientName) })
-  if (error || !data?.signedUrl) return 'לא ניתן להוריד את הקובץ — נסה שוב'
-  const a = document.createElement('a')
-  a.href = data.signedUrl
-  a.download = pdfDownloadName(invoiceNumber, clientName)
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  return null
+  const failMsg = 'לא ניתן להוריד את הקובץ — נסה שוב'
+  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(pdfPath, 120)
+  if (error || !data?.signedUrl) return failMsg
+  try {
+    const res = await fetch(data.signedUrl)
+    if (!res.ok) return failMsg
+    const url = URL.createObjectURL(new Blob([await res.blob()], { type: 'application/pdf' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = pdfDownloadName(invoiceNumber, clientName)
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 15000)
+    return null
+  } catch {
+    return failMsg
+  }
 }
