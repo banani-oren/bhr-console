@@ -166,7 +166,9 @@ export default function PaperlessIssueDialog({
             {phase === 'previewing' && <p className="text-sm text-muted-foreground" data-testid="paperless-previewing">טוען תצוגה מקדימה מפייפרלס…</p>}
             {preview && (phase === 'ready' || phase === 'issuing' || phase === 'issue_error') && (
               <>
-                <img src={preview.preview_url} alt="תצוגה מקדימה של חשבון העסקה" className="w-full rounded border bg-white" data-testid="paperless-preview-img" />
+                <div className="max-h-[42vh] overflow-y-auto rounded border bg-white" data-testid="paperless-preview-frame">
+                  <img src={preview.preview_url} alt="תצוגה מקדימה של חשבון העסקה" className="w-full" data-testid="paperless-preview-img" />
+                </div>
                 <p className="text-xs text-muted-foreground" data-testid="paperless-expected-number">
                   מספר צפוי: {preview.expected_number ?? '—'} <span>(תצוגה בלבד — המספר הסופי יינתן בעת ההפקה)</span>
                 </p>
