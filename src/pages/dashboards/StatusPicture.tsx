@@ -53,7 +53,7 @@ async function load(month: number, year: number): Promise<Loaded> {
 }
 
 function Metric({
-  label, value, sub, onClick, testid, tone = 'default', disabled = false,
+  label, value, sub, onClick, testid, tone = 'default', disabled = false, compact = false,
 }: {
   label: string
   value: string
@@ -62,6 +62,7 @@ function Metric({
   testid: string
   tone?: 'default' | 'good' | 'warn' | 'bad'
   disabled?: boolean
+  compact?: boolean
 }) {
   const color = tone === 'good' ? 'text-emerald-700' : tone === 'warn' ? 'text-amber-700' : tone === 'bad' ? 'text-red-600' : 'text-foreground'
   return (
@@ -71,13 +72,13 @@ function Metric({
       disabled={disabled || !onClick}
       data-testid={testid}
       className={cn(
-        'flex min-w-[9.5rem] flex-1 flex-col items-start gap-0.5 rounded-lg border border-border bg-background px-3 py-2 text-right transition-colors',
+        'flex min-w-[9.5rem] max-w-[22rem] flex-1 flex-col items-start gap-0.5 rounded-lg border border-border bg-background px-3 py-2 text-right transition-colors',
         onClick && !disabled ? 'cursor-pointer hover:border-purple-300 hover:bg-purple-50/50' : 'cursor-default',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400',
       )}
     >
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className={cn('text-xl font-bold leading-tight', color)} data-testid={testid + '-value'}>{value}</span>
+      <span className={cn(compact ? 'text-base' : 'text-xl', 'font-bold leading-tight', color)} data-testid={testid + '-value'}>{value}</span>
       {sub && <span className="text-[11px] leading-tight text-muted-foreground">{sub}</span>}
     </button>
   )
@@ -246,7 +247,7 @@ export default function StatusPicture() {
       case 'nodue': return { id: key, title: 'ללא תאריך פירעון', subtitle: 'חויב, אך תנאי התשלום של הלקוח לא מוגדרים', columns: COLS.open, items: r.row5.noDueItems }
       case 'open': return { id: key, title: 'השמות גיוס פתוחות', columns: COLS.deals, items: r.row6.open }
       case 'closed': return { id: key, title: `השמות שנסגרו ב${mDash(month)}`, columns: COLS.deals, items: r.row6.closedMonth }
-      case 'fallen': return { id: key, title: `השמות שלא הושלמו ב־${year}`, columns: COLS.fallen, items: r.row6.fallen }
+      case 'fallen': return { id: key, title: `השמות שלא הושלמו בשנת ${year}`, columns: COLS.fallen, items: r.row6.fallen }
       case 'hours': return { id: key, title: `שעות שלא חויבו — ${mDash(month)} ${year}`, subtitle: 'שירות משאבי אנוש', columns: COLS.hours, items: r.row7.items }
       default: return null
     }
@@ -290,7 +291,7 @@ export default function StatusPicture() {
                   label="מתוך מה שהיה אמור להיכנס החודש"
                   value={pic.row1.T > 0 ? `${money(pic.row1.C)} מתוך ${money(pic.row1.T)}` : '—'}
                   sub={pic.row1.pct != null ? `${pic.row1.pct}% נגבו · כולל פיגורים מחודשים קודמים` : 'אין יעד גבייה החודש'}
-                  onClick={drill('t')} testid="m-t"
+                  onClick={drill('t')} testid="m-t" compact
                 />
               </Row>
 
@@ -322,7 +323,7 @@ export default function StatusPicture() {
               <Row title="מצב העסקאות" hint="השמות גיוס" testid="row-deals">
                 <Metric label="פתוחות" value={String(pic.row6.open.length)} sub="ללא תאריך סגירה" onClick={drill('open')} testid="m-open" />
                 <Metric label={`נסגרו ב${HE_MONTH[month - 1]}`} value={String(pic.row6.closedMonth.length)} sub="תאריך סגירה החודש" tone="good" onClick={drill('closed')} testid="m-closed" />
-                <Metric label={`לא הושלמו ב־${year}`} value={String(pic.row6.fallen.length)} sub="חויב מול בוטל — לחיצה לפירוט" tone={pic.row6.fallen.length > 0 ? 'bad' : 'default'} onClick={drill('fallen')} testid="m-fallen" />
+                <Metric label="לא הושלמו השנה" value={String(pic.row6.fallen.length)} sub="חויב מול בוטל — לחיצה לפירוט" tone={pic.row6.fallen.length > 0 ? 'bad' : 'default'} onClick={drill('fallen')} testid="m-fallen" />
               </Row>
 
               <Row title="בונוסים" hint="החודש · לפרטים — עמוד בונוסים" testid="row-bonus">
