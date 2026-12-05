@@ -2,11 +2,9 @@ import { Fragment, useMemo, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { DateInput } from '@/components/ui/date-input'
 import { useQuery } from '@tanstack/react-query'
-import { FileText, Receipt, Search, X, Filter, FilePlus, FileDown, SearchCheck } from 'lucide-react'
+import { FileText, Receipt, Search, X, Filter } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
-import { billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
-import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { loadBillingReport, openBillingReportWindow } from '@/lib/billingReport'
 import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
@@ -29,7 +27,7 @@ import type { ServiceType } from '@/lib/serviceTypes'
 import ClientPicker from '@/components/ClientPicker'
 import CollectionForecastDialog from '@/components/CollectionForecastDialog'
 import TransactionDialog from '@/components/TransactionDialog'
-import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
+import PaperlessEventActions from '@/components/PaperlessEventActions'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -757,9 +755,6 @@ function BillingEventDashRow({
   paperless: PaperlessRowCtx
 }) {
   const [opening, setOpening] = useState(false)
-  const [pdOpen, setPdOpen] = useState(false)
-  const [pdMode, setPdMode] = useState<'issue' | 'reconcile'>('issue')
-  const [pdBusy, setPdBusy] = useState<string | null>(null)
   const [invoice, setInvoice] = useState(event.invoice_number ?? '')
   const [invoiceDate, setInvoiceDate] = useState(event.invoice_date ?? '')
   const [paymentDate, setPaymentDate] = useState(event.payment_date ?? '')
@@ -848,44 +843,7 @@ function BillingEventDashRow({
   const dueRed = isOverduePayment(event, today)
   const billingRed = isDueToInvoice(event, today)
 
-  // ── Repair 45: Paperless issue (admin only; no new column — it lives in the מספר חשבון עסקה cell) ──
-  const nonCancelledSiblings = paperless.siblings.filter((s) => s.status !== 'cancelled')
-  const chargeType = chargeTypeOf({ amount: event.amount, advance_applied: event.advance_applied }, nonCancelledSiblings)
-  const elig = billEligibility({
-    isAdmin: paperless.isAdmin,
-    event,
-    deal: event.transactions,
-    serviceName: paperless.serviceName,
-    clientPaperlessId: paperless.link?.paperless_client_id ?? null,
-    chargeType,
-  })
-  const issueStatus = event.paperless_issue_status ?? null
-  const cfNums = event.transactions.custom_fields ?? {}
-  const posNo = String(cfNums.position_number ?? '').trim()
-  const candNo = String(cfNums.candidate_number ?? '').trim()
-  const itemLineText = posNo && candNo ? buildItemLine(posNo, candNo, chargeType) : ''
-  const needsCheck = !hasInvoiceNumber && (issueStatus === 'unknown' || isStaleIssuing(issueStatus, event.paperless_issue_started_at))
-  const pdfMissing = hasInvoiceNumber && issueStatus === 'issued' && !event.paperless_pdf_path
-  const downloadPdf = async () => {
-    if (!event.paperless_pdf_path || !event.invoice_number) return
-    setPdBusy('download'); setRowError(null)
-    const err = await downloadStoredInvoice(event.paperless_pdf_path, event.invoice_number, event.transactions.client_name)
-    if (err) setRowError(err)
-    setPdBusy(null)
-  }
-  const fetchPdf = async () => {
-    setPdBusy('fetch'); setRowError(null)
-    const r = await callPaperlessInvoice({ action: 'fetch_pdf', event_id: event.id })
-    if (!r.ok) setRowError(r.error)
-    await onChanged()
-    setPdBusy(null)
-  }
-  const showIssue = paperless.isAdmin && !hasInvoiceNumber && event.status !== 'cancelled'
-  const issueTitle = elig.ok
-    ? 'הפק חשבון עסקה בפייפרלס'
-    : needsCheck
-      ? 'תוצאת ההפקה אינה ודאית — בדוק בפייפרלס'
-      : elig.reason + (issueStatus === 'failed' && event.paperless_issue_error ? ' · ניסיון אחרון: ' + event.paperless_issue_error : '')
+  // Repair 45/46: the Paperless actions (הפק / בדוק / PDF / שלח ללקוח / בטל הפקה) are ONE shared component — PaperlessEventActions.
 
   return (
     <Fragment>
@@ -943,41 +901,16 @@ function BillingEventDashRow({
           title={awaitingApprovalTitle}
           placeholder={busy === 'invoice_number' ? 'שומר...' : ''}
         />
-        {showIssue && (
-          <div className="mt-1">
-            {needsCheck ? (
-              <Button type="button" size="sm" variant="outline" onClick={() => { setPdMode('reconcile'); setPdOpen(true) }} title={issueTitle} aria-label="בדוק בפייפרלס" data-testid="paperless-reconcile-btn"
-                className="h-6 gap-1 px-1.5 text-[11px] border-amber-400 text-amber-800 hover:bg-amber-50">
-                <SearchCheck className="h-3 w-3" />בדוק
-              </Button>
-            ) : (
-              <span title={issueTitle} className="inline-block">
-                <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setPdMode('issue'); setPdOpen(true) }} data-testid="paperless-issue-btn"
-                  className="h-6 gap-1 px-1.5 text-[11px] border-purple-300 text-purple-700 hover:bg-purple-50">
-                  <FilePlus className="h-3 w-3" />הפק
-                </Button>
-              </span>
-            )}
-          </div>
-        )}
-        {paperless.isAdmin && hasInvoiceNumber && event.paperless_pdf_path && (
-          <div className="mt-1">
-            <Button type="button" size="sm" variant="ghost" disabled={pdBusy !== null} onClick={() => void downloadPdf()}
-              title="הורד חשבון עסקה (PDF)" aria-label="הורד חשבון עסקה (PDF)" data-testid="paperless-pdf-btn"
-              className="h-6 gap-1 px-1.5 text-[11px] text-purple-700 hover:bg-purple-50">
-              <FileDown className="h-3.5 w-3.5" />PDF
-            </Button>
-          </div>
-        )}
-        {pdfMissing && paperless.isAdmin && (
-          <div className="mt-1">
-            <Button type="button" size="sm" variant="ghost" disabled={pdBusy !== null} onClick={() => void fetchPdf()}
-              title="הורד PDF מפייפרלס — הקובץ לא נשמר בקונסול" aria-label="הורד PDF מפייפרלס" data-testid="paperless-fetch-pdf-btn"
-              className="h-6 gap-1 px-1.5 text-[11px] text-amber-800 hover:bg-amber-50">
-              <FileDown className="h-3.5 w-3.5" />{pdBusy === 'fetch' ? '…' : 'הורד'}
-            </Button>
-          </div>
-        )}
+        <PaperlessEventActions
+          isAdmin={paperless.isAdmin}
+          event={event}
+          deal={event.transactions}
+          link={paperless.link}
+          siblings={paperless.siblings}
+          serviceName={paperless.serviceName}
+          onChanged={onChanged}
+          onError={setRowError}
+        />
       </TableCell>
       <TableCell className={CELL}>
         <DateInput
@@ -1034,20 +967,6 @@ function BillingEventDashRow({
         />
       </TableCell>
     </TableRow>
-    {pdOpen && paperless.isAdmin && (
-      <PaperlessIssueDialog
-        open={pdOpen}
-        onOpenChange={setPdOpen}
-        mode={pdMode}
-        event={event}
-        clientName={event.transactions.client_name}
-        cardName={paperless.link?.paperless_client_name ?? null}
-        taxId={paperless.link?.company_id ?? null}
-        itemLine={itemLineText}
-        amountAgorot={toAgorot(event.amount)}
-        onChanged={onChanged}
-      />
-    )}
     {rowError && (
       <TableRow className="hover:bg-transparent">
         <TableCell colSpan={13} className="py-1 text-[11px] text-destructive text-left" dir="rtl">

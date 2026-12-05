@@ -2,6 +2,7 @@ import { useAuth } from '@/lib/auth'
 import type { UserRole } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import ProfileEditor from '@/components/ProfileEditor'
+import OutlookConnectionSection from '@/components/OutlookConnectionSection'
 
 const ROLE_LABELS_HE: Record<UserRole, string> = {
   admin: 'מנהל',
@@ -29,6 +30,7 @@ export default function Profile() {
         </Badge>
       </div>
       <ProfileEditor variant="desktop" />
+      {profile.role === 'admin' && <OutlookConnectionSection />}
     </div>
   )
 }

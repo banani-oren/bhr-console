@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw, Trash2 } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
+import PaperlessEventActions, { type PaperlessLink } from '@/components/PaperlessEventActions'
 import { useSaveWatchdog } from '@/hooks/useSaveWatchdog'
 import type {
   BillingEvent,
@@ -1226,6 +1227,7 @@ export default function TransactionDialog({
                 transaction={editing}
                 selectedClient={selectedClient}
                 placementDate={placement.status === 'not_completed' ? placement.date : null}
+                serviceName={selectedServiceType?.name ?? null}
               />
             </>
           )}
@@ -1271,6 +1273,7 @@ function BillingEventsPanel({
   transaction,
   selectedClient,
   placementDate,
+  serviceName,
 }: {
   events: BillingEvent[]
   approved: boolean
@@ -1279,6 +1282,8 @@ function BillingEventsPanel({
   selectedClient: Client | null
   /** Repair 40: set (dd) when the placement is לא הושלמה — banner + no auto-generation (D6). */
   placementDate: string | null
+  /** Repair 46: resolved service type name (for the Paperless eligibility rule). */
+  serviceName: string | null
 }) {
   const { profile } = useAuth()
   // Billing-event management is the back-office function: both admin and
@@ -1325,6 +1330,15 @@ function BillingEventsPanel({
               transactionApproved={approved}
               onSaved={onChange}
               onDeleted={onChange}
+              paperless={{
+                isAdmin: profile?.role === 'admin',
+                deal: transaction,
+                link: selectedClient
+                  ? { paperless_client_id: selectedClient.paperless_client_id ?? null, paperless_client_name: selectedClient.paperless_client_name ?? null, company_id: selectedClient.company_id ?? null }
+                  : null,
+                siblings: events,
+                serviceName,
+              }}
             />
           ))}
         </div>
@@ -1581,6 +1595,7 @@ function BillingEventRow({
   transactionApproved,
   onSaved,
   onDeleted,
+  paperless,
 }: {
   event: BillingEvent
   paymentTermsSpec: PaymentTermSpec | null
@@ -1588,6 +1603,14 @@ function BillingEventRow({
   transactionApproved: boolean
   onSaved: () => void
   onDeleted: () => void
+  /** Repair 46: the same Paperless actions as דוחות חיוב (admin only; one shared component). */
+  paperless: {
+    isAdmin: boolean
+    deal: Transaction
+    link: PaperlessLink
+    siblings: BillingEvent[]
+    serviceName: string | null
+  }
 }) {
   const [invoiceNumber, setInvoiceNumber] = useState(event.invoice_number ?? '')
   const [invoiceDateInput, setInvoiceDateInput] = useState(event.invoice_date ?? '')
@@ -1761,6 +1784,17 @@ function BillingEventRow({
                   }
                 }}
                 placeholder={savingField === 'invoice_number' ? 'שומר...' : 'מספר חשבון'}
+              />
+              <PaperlessEventActions
+                showLabels
+                isAdmin={paperless.isAdmin}
+                event={event}
+                deal={paperless.deal}
+                link={paperless.link}
+                siblings={paperless.siblings}
+                serviceName={paperless.serviceName}
+                onChanged={onSaved}
+                onError={setRowError}
               />
             </div>
             <div className="space-y-1">

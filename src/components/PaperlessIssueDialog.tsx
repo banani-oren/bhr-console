@@ -35,7 +35,7 @@ type Phase =
   | 'rec_idle' | 'rec_searching' | 'rec_results' | 'rec_error'
 
 export default function PaperlessIssueDialog({
-  open, onOpenChange, mode, event, clientName, cardName, taxId, itemLine, amountAgorot, onChanged,
+  open, onOpenChange, mode, event, clientName, cardName, taxId, itemLine, amountAgorot, onChanged, onSendToClient,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
@@ -47,6 +47,8 @@ export default function PaperlessIssueDialog({
   itemLine: string
   amountAgorot: number
   onChanged: () => void | Promise<unknown>
+  /** Repair 46: after a successful issue, "שלח ללקוח" opens the e-mail dialog (needs the stored PDF). */
+  onSendToClient?: (invoiceNumber: string) => void
 }) {
   const [phase, setPhase] = useState<Phase>(mode === 'issue' ? 'previewing' : 'rec_idle')
   const [preview, setPreview] = useState<PreviewData | null>(null)
@@ -249,6 +251,11 @@ export default function PaperlessIssueDialog({
               <Button size="sm" variant="outline" disabled={busyAction !== null} onClick={() => void report()} data-testid="paperless-report-btn">
                 {busyAction === 'report' ? 'מכין…' : 'דוח חיוב ללקוח'}
               </Button>
+              {onSendToClient && done.pdf_path && (
+                <Button size="sm" disabled={busyAction !== null} onClick={() => onSendToClient(done.invoice_number)} data-testid="paperless-send-to-client" className="bg-purple-600 hover:bg-purple-700 text-white">
+                  שלח ללקוח
+                </Button>
+              )}
             </div>
             {actionMsg && <p className="text-sm text-red-700" role="alert" data-testid="paperless-action-error">{actionMsg}</p>}
           </div>
