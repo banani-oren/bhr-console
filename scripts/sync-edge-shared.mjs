@@ -16,6 +16,8 @@ const targets = {
   'recruiter-save-deal': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'dealEvents'],
   // Repair 45: the Paperless issue flow reuses buildBillingEventPatch (status logic) + the shared bill rules.
   'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
+  // Repair 46: the send flow marks the row with the same patch builder and shares the e-mail rules.
+  'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail'],
 }
 
 const rewrite = (src) =>
@@ -41,7 +43,12 @@ for (const [fn, files] of Object.entries(targets)) {
 }
 
 // Repair 43 — Deno-native shared modules (supabase/functions/_shared/*.ts) copied verbatim into the functions that import them.
-const sharedTargets = { 'paperless-clients': ['paperless'], 'paperless-invoice': ['paperless'] }
+const sharedTargets = {
+  'paperless-clients': ['paperless'], 'paperless-invoice': ['paperless'],
+  // Repair 46
+  'ms-oauth-start': ['tokenCrypto', 'msGraph', 'msOauth'], 'ms-oauth-callback': ['tokenCrypto', 'msGraph', 'msOauth'],
+  'send-billing-email': ['tokenCrypto', 'msGraph'],
+}
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')
   mkdirSync(dir, { recursive: true })
