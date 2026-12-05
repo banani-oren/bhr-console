@@ -134,6 +134,7 @@ App Dev/
 │   │   ├── finance.ts                  # Money definitions — single source of truth (Repair 21): agorot math, event/tx invoice·supplier·income, isGiyus/isGiyusName, dealDate, paidEventsInRange (by payment_date), jerusalemYearMonth, and (Repair 28) `collectionMonth()` + `paidLastMonths()` for the collections dashboard, (Repair 38) `computeHoursInvoiceAmount(hours, rate)` = THE hours × rate function (agorot, null when hours or rate missing/≤0), and (Repair 29) `ungeneratedRemainderAgorot()`/`ungeneratedRemainder()` = net_invoice_amount − Σ non-cancelled events (floored at 0). See "Money terminology" and "Collections dashboard math (Repair 28)".
 │   │   ├── auditLabels.ts              # Repair 24: Hebrew field-label map + value formatting + Jerusalem timestamp/boundary helpers for the audit log
 │   │   ├── bonus.ts                    # Bonus engine — single source of truth for every bonus surface (Repair 16). fetchBonusEvents() → buildBonusDeals() → buildLedgerFromDeals(): a DEAL counts only when fully collected, at full value, in the month of its last payment (Repair 27); paymentIncomeByMonth() = per-payment INCOME (not bonus). See "Bonus Engine".
+│   │   ├── statusPicture.ts            # Repair 49: buildPicture() — every number + list of the "תמונת מצב" section from the same arrays (agorot), on finance.ts / collectionMonth / isPlannedNotBilledBy
 │   │   ├── billingBuckets.ts           # Repair 29: BILL_BUCKETS (טרם חויב · לחיוב עכשיו · ממתין לתשלום · באיחור · שולם · מבוטל) with `match(event, today)` — the ONE definition shared by Transactions (חיובים popover) and BillingReports (סטטוס popover)
 │   │   ├── placement.ts                # Repair 40: PlacementResult types, PLACEMENT_LABEL, fmtIsoDate (dd/MM/yyyy by string slice), placementErrorMessage (RPC codes → Hebrew)
 │   │   ├── paperless.ts                # Repair 43: browser side of the Paperless client link — PaperlessCard type, fetchPaperlessCache() (reads public.paperless_clients), syncPaperlessClients() (ONE call to the paperless-clients edge function, on click only; Hebrew errors), fmtSyncTime() (dd/MM/yyyy HH:mm Asia/Jerusalem), normHe() Hebrew search normaliser, MSG_PAPERLESS_BUSY
@@ -169,6 +170,7 @@ App Dev/
 │   │   ├── DeleteTransactionDialog.tsx # Repair 26: deliberate deal delete — shows what is deleted with the deal (billed/paid warning), forces release/move choice for linked hours, calls delete_transaction RPC, inline Hebrew errors, 10s abort
 │   │   ├── UnsentInvoicesDialog.tsx    # Repair 36: popup of חשבונות עסקה that should already have gone to the client (isUnsentInvoiceDue), once per full load for admin + administration; mounted in Layout.tsx
 │   │   ├── AgreementUploader.tsx       # PDF upload + extract-agreement edge function
+│   │   ├── DrillDownDialog.tsx         # Repair 49: THE reusable drill-down (sortable, totals row, group by client, deal/client links, empty/loading/error)
 │   │   ├── PaperlessEventActions.tsx   # Repair 46: THE shared admin-only row/deal-dialog actions (הפק/בדוק/PDF/הורד/שלח ללקוח/בטל הפקה). Also new: ReleaseIssueDialog, SendBillingEmailDialog, OutlookConnectionSection; lib: billingEmail.ts (rules, shared with the edge fn), billingReportPdf.ts + bidi.ts + billingReportShared.ts (real PDF), outlookMail.ts (callers); public/fonts/ (Noto Sans Hebrew, OFL)
 │   │   ├── PaperlessIssueDialog.tsx    # Repair 45 (Repair 46: success step gains "שלח ללקוח"): "הפקת חשבון עסקה בפייפרלס" (admin only). mode 'issue': console summary (card + ח.פ, item line, before VAT, 18% VAT, total, "המסמך יופק בפייפרלס ולא יישלח ללקוח") → Paperless PREVIEW requested once on open (image + "מספר צפוי: N", never shown as the real number; "הפק חשבון עסקה" disabled until it loads; iCode 5 → message + manual "נסה שוב") → issue → success (הורד חשבון עסקה · דוח חיוב ללקוח · "הורד PDF מפייפרלס" when no PDF). mode 'reconcile' (status unknown): "בדוק בפייפרלס" → matches → "זה המסמך" / "לא הופק מסמך — אפשר הפקה חוזרת"
 │   │   ├── PaperlessLinkSection.tsx    # Repair 43: "כרטיס בפייפרלס" section of the Clients dialog (admin + administration only): searchable picker over the cached Paperless clients (name + ח.פ), "נקה קישור", "רענן רשימה מפייפרלס" + last-sync time, amber ח.פ-mismatch warning. Edits form state only — the link is saved by the dialog's normal save
@@ -203,6 +205,7 @@ App Dev/
 │   │   │
 │   │   ├── dashboards/
 │   │   │   ├── AdminDashboard.tsx          # Admin-only. Section order: PendingApprovalsCard · 4 KPI cards · YtdKpiRow (מתחילת השנה) · לוח תשלומים צפוי · monthly הכנסה chart + חיובים קרובים · ServiceTypeBreakdown · lead card (הכנסה + deals per lead) · BonusWidget · חיובים אחרונים
+│   │   │   ├── StatusPicture.tsx           # Repair 49: "תמונת מצב" — the admin dashboard's top section (rows, tiles, drill-down state, deal round-trip, shared הפק action, BonusLine); admin only
 │   │   │   ├── YtdFinance.tsx              # Repair 22: YtdKpiRow + ServiceTypeBreakdown (own queries, per-section loading/error states)
 │   │   │   ├── AdministrationDashboard.tsx # דשבורד גבייה (administration role + admin's גבייה tab). Repair 28: every number from finance.ts `collectionMonth()` on due_date / isOverduePayment (hero = C÷T, KPIs O · R_late · P · W, aging by days past due_date, top-10 late); selects invoice_date + due_date
 │   │   │   └── RecruiterDashboard.tsx
@@ -1192,6 +1195,27 @@ Trigger: the dashboard showed "גבייה החודש 100% — ₪62,198 מתוך
 - ⚠️ Known edge: `save_transaction_with_events` writes the transaction row before it deletes/re-inserts events; for a fallen deal the dialog omits net from the payload and the trigger resyncs on every event row it touches, so the rule holds after a save.
 - QA tooling: `scripts/r48/` ([TEST-R48] only); backup of the two deals before the fix: `backups/R48-fallen-deals-before.json` (gitignored).
 
+## Admin dashboard "תמונת מצב" (Repair 49, Oren 2026-12-05)
+
+Oren: *"אני רוצה תמונה ברורה… אני צריך לדעת מה קורה."* New card at the TOP of AdminDashboard (admin only; `StatusPicture.tsx`), above PendingApprovalsCard; all existing sections unchanged and in order. **Every number is a button → `DrillDownDialog`** (one reusable RTL dialog: sortable columns, totals row, optional group-by-client with count + oldest days late, client name → `/clients?q=<name>`, "פתח עסקה" → the deal opens in place in TransactionDialog and the drill reopens when it closes, empty "אין פריטים", loading, error). One batch of five selects (billing_events, transactions, service_types, clients, hours_log) — no per-row queries. Figures come from `src/lib/statusPicture.ts` (agorot) on top of `finance.ts`; headline and list are built from the same arrays.
+
+| Row | Definition |
+|---|---|
+| 1 מה נכנס | P נגבה החודש = paid by `payment_date` in the Jerusalem month · YTD · "מתוך מה שהיה אמור להיכנס" = C of T from `collectionMonth()` (T includes overdue carry-over) |
+| 2 נותר לגבות החודש | R_upcoming: billed, invoiced, `today ≤ due_date ≤ month end` — grouped by client |
+| 3 באיחור | R_late = `isOverduePayment` (billed, invoiced, due < today) — grouped by client (amount, count, oldest days late); link "פתח בדוחות חיוב" → `/billing-reports?bill=overdue` |
+| 4 לחייב עכשיו | status `to_bill`, deal approved, no invoice number, deal NOT fallen; each row carries the shared `PaperlessEventActions` ("הפק", same eligibility + Hebrew reasons, admin only). Second tile: deals with a remainder and no event yet (`ungeneratedRemainderAgorot`, ₪71,351.70 on 2026-12-05) |
+| 5 צפי 3 חודשים | per month: billed by `due_date` + planned-not-invoiced by `isPlannedNotBilledBy` (the דוח צפי גבייה §4 rule, now shared), made INCREMENTAL (month 1 = planned after today up to its end, month k after the previous end) so the months add up; approved deals only, fallen deals excluded from the planned part (their billed money stays). "ללא תאריך פירעון" tile only when non-zero |
+| 6 מצב העסקאות | open גיוס (not fallen, no close_date) · closed this month (close_date in month) · fallen this year (placement_status_date in the year; billed Σ non-cancelled vs cancelled with reason `placement_not_completed`) |
+| extra: שעות שלא חויבו | hours_log of the month with no `billed_transaction_id`, per client; amount = `computeHoursInvoiceAmount`; "תעריף לא מוגדר" instead of a guess |
+| extra: בונוסים | one tile per employee (actual + תחזית) from the same bonus.ts engine and query keys as BonusWidget; click → /bonuses |
+
+**Identities (verified live 2026-12-05):** C + R_upcoming + R_late = T · R_upcoming + R_late + no-due + billed in later months = O (Σ billed) · row 3 = דוחות חיוב "באיחור" · row 4 + remainder = דוחות חיוב "טרם חויב" (except surviving to_bill events of FALLEN deals, which the bucket counts and the dashboard deliberately does not) · every drill's totals row = its headline.
+
+**"טרם חויב" KPI card (existing) — finding + fix:** it counted only existing pending/to_bill events (0 on 2026-12-05) while דוחות חיוב's "טרם חויב" also includes the virtual remainder rows (6 deals with net_invoice_amount but no billing event: ₪71,351.70). Not two concepts — a card bug. The card (count + sum + the "טרם חויב" line under "ממתין לתשלום") now adds the remainders via `ungeneratedRemainderAgorot` (fallen deals never, Repair 47) and equals דוחות חיוב. Label unchanged.
+
+`collectionMonth()` additionally returns `paidInTEvents / upcomingEvents / paidMonthEvents / noDueEvents` (collected in the same loop as the sums). `Clients.tsx` search is pre-filled from `?q=`. QA tooling: `scripts/r49/` ([TEST-R49] only).
+
 ## Phase History
 
 Full detail for every phase (diagnosis, QA evidence, commits) lives in
@@ -1241,6 +1265,7 @@ broken.
 | Repair 46: Issue from the deal dialog, בטל הפקה, Outlook send | Shared `PaperlessEventActions` in דוחות חיוב + the deal dialog; "בטל הפקה" (RPC + PDF moved to released/); Microsoft Graph delegated connection for oren@banani-hr.com (Profile card); "שלח ללקוח" with two PDFs (real jsPDF דוח חיוב), 3 body variants, 60-day upsell rule; `ms_mail_connections` + `billing_event_emails`; 4 edge functions |
 | Repair 47: Fallen deals never produce a remainder | `isFallenDeal()` (finance.ts); remainder = 0 for placement_status='not_completed'; BillingReports toggle "עסקאות שנפלו" (`fallen=1`); SW reload on update; no migration |
 | Repair 48: Fallen deal net = Σ live events | Trigger `trg_billing_events_sync_fallen_net` keeps a not_completed deal's net in sync on event delete/cancel/insert/amount; same-date re-apply resyncs a stale net; the 2 stale real deals fixed (₪17,100 → ₪3,900); delete confirmation in TransactionDialog; migration `20261205_2_repair48_fallen_net_sync.sql` |
+| Repair 49: Admin dashboard "תמונת מצב" | New top section with six rows + hours + bonus lines, every number opens its list (DrillDownDialog); "טרם חויב" card fixed to include no-event remainders (was ₪0 vs ₪71,352); collectionMonth returns its event lists; isPlannedNotBilledBy shared with the forecast dialog; no migration |
 | Repair 37: Unsent Popup Width | Unsent-invoices popup widened to 1100px with fixed column widths, sticky header and a 70vh scrolling body; no migration |
 | Repair 36: Invoice-Sent Tracking | billing_events gains נשלח ללקוח + תאריך שליחה (auto = תאריך הפקה, manual override); TransactionDialog fields, דוחות חיוב column (13 fit at 1440) + "טרם נשלחו" toggle, system-open popup for admin/administration; `isUnsentInvoiceDue` |
 | Repair 35: Clients Table + Recruiter Picker Fix | Clients table gains ימי אחריות + סוג הסכם, explicit status filter, inline active/inactive Switch; `search_clients_for_picker` always returns the selected id (root cause of the recruiter losing the client); `clients.status` CHECK + default |
