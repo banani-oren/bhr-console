@@ -1174,6 +1174,15 @@ Trigger: the dashboard showed "גבייה החודש 100% — ₪62,198 מתוך
 - **D6:** no event is generated or re-amounted while `not_completed` (work-start entered later, final-salary reconcile, צור אירועי חיוב button — disabled with a Hebrew tooltip, `recruiter-save-deal`). Manual "+ הוסף אירוע" stays available.
 - **UI:** TransactionDialog תאריכים section (גיוס, existing deals) → סטטוס השמה Select + תאריך סטטוס; every change opens the dry-run confirmation (stay / cancelled / restored / warnings / value old → new); red banner "ההשמה לא הושלמה · dd/MM/yyyy — חיובים עתידיים בוטלו" in the billing section; cancelled rows show "בוטל — ההשמה לא הושלמה". Transactions: chip in the משרה / מועמד cell + the `ps` filter. `my_deals` returns the status (never the original net).
 
+## Fallen deals never produce a remainder (Repair 47, Oren 2026-12-05)
+
+- **Rule:** a deal with `placement_status = 'not_completed'` has NO "expected but not yet billed" money. `isFallenDeal(t)` (`finance.ts`) is the one predicate; `ungeneratedRemainderAgorot` returns 0 for fallen deals, so the virtual "טרם חויב" row, the טרם חויב / סה"כ footer never include a phantom. Real money stays: non-cancelled events (billed/paid, and survivors up to the fall date). It is the only net − events derivation in the code (grep-verified 2026-12-05); dashboards, annual report, forecast and bonus read events or contracted net, not a remainder.
+- **Root cause of the Oren report (audit_log):** after the fall, the surviving event was hand-deleted; `net_invoice_amount` (= Σ survivors at fall time, correct) does not shrink on a manual event delete → net − 0 events = phantom. `set_placement_status` and the release RPC are correct.
+- **Filter:** דוחות חיוב button "עסקאות שנפלו" next to "טרם נשלחו ללקוח" (`fallen=1`, `data-testid=fallen-filter`): only events of fallen deals incl. cancelled ones, chip "לא הושלמה · dd/MM/yy" (`fallen-chip`), extra footer "חויב / נגבה" + "בוטל בעקבות נפילה" (`cancelled_reason='placement_not_completed'`); combines with client/date/service/search. Transactions keeps its `ps` filter.
+- **Known (dated 2026-12-05):** a fallen deal whose surviving events were hand-deleted keeps a stale net (2 real deals, ₪17,100) — it no longer inflates טרם חויב but still counts in contracted-value KPIs; decision is Oren's.
+- **Service worker:** `main.tsx` reloads once when a new worker takes control (immediately if the page opened <15s ago, else on next foreground) and calls `registration.update()` on focus. Verified by build only; the first real proof is the deploy after this one.
+- QA tooling: `scripts/r47/` ([TEST-R47] only).
+
 ## Phase History
 
 Full detail for every phase (diagnosis, QA evidence, commits) lives in
@@ -1221,6 +1230,7 @@ broken.
 | Repair 44: דוח חיוב ללקוח | Selection-bar performa button replaced by a print-ready RTL "דוח חיוב ללקוח" with full placement details (billingReport.ts); `generatePerformaPDF` and the private email it printed removed; not stored; no migration |
 | Repair 45: Paperless Phase 3 — issue חשבון עסקה | New `paperless-invoice` edge function + dialog + row action in דוחות חיוב (admin only, גיוס only, Paperless preview first, claim-based duplicate guard, unknown/reconcile, PDF stored in private bucket `paperless-invoices`); migration `20261204_2_repair45_paperless_issue.sql`; first real issuance is done by Oren |
 | Repair 46: Issue from the deal dialog, בטל הפקה, Outlook send | Shared `PaperlessEventActions` in דוחות חיוב + the deal dialog; "בטל הפקה" (RPC + PDF moved to released/); Microsoft Graph delegated connection for oren@banani-hr.com (Profile card); "שלח ללקוח" with two PDFs (real jsPDF דוח חיוב), 3 body variants, 60-day upsell rule; `ms_mail_connections` + `billing_event_emails`; 4 edge functions |
+| Repair 47: Fallen deals never produce a remainder | `isFallenDeal()` (finance.ts); remainder = 0 for placement_status='not_completed'; BillingReports toggle "עסקאות שנפלו" (`fallen=1`); SW reload on update; no migration |
 | Repair 37: Unsent Popup Width | Unsent-invoices popup widened to 1100px with fixed column widths, sticky header and a 70vh scrolling body; no migration |
 | Repair 36: Invoice-Sent Tracking | billing_events gains נשלח ללקוח + תאריך שליחה (auto = תאריך הפקה, manual override); TransactionDialog fields, דוחות חיוב column (13 fit at 1440) + "טרם נשלחו" toggle, system-open popup for admin/administration; `isUnsentInvoiceDue` |
 | Repair 35: Clients Table + Recruiter Picker Fix | Clients table gains ימי אחריות + סוג הסכם, explicit status filter, inline active/inactive Switch; `search_clients_for_picker` always returns the selected id (root cause of the recruiter losing the client); `clients.status` CHECK + default |
