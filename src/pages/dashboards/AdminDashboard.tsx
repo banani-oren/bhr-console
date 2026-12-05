@@ -28,6 +28,8 @@ import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { groupPaidEvents, jerusalemYearMonth, paidEventsInRange, sumEventIncome, sumEventInvoice, toAgorot, yearBounds } from '@/lib/finance'
 import { normalizeLead } from '@/lib/bonus'
 import { YtdKpiRow, ServiceTypeBreakdown } from './YtdFinance'
+import StatusPicture from './StatusPicture'
+import { ungeneratedRemainderAgorot, fromAgorot } from '@/lib/finance'
 import {
   BarChart,
   Bar,
@@ -489,6 +491,28 @@ export default function AdminDashboard() {
     },
   })
 
+  // Repair 49 — "טרם חויב" must equal דוחות חיוב's: events not yet invoiced PLUS the contracted money that has no billing
+  // event yet (net_invoice_amount − Σ non-cancelled events, the virtual remainder row there; fallen deals never — Repair 47).
+  // Before this the card counted only existing pending/to_bill events and showed ₪0 next to דוחות חיוב's ₪71,352.
+  const { data: dealRows, isError: dealsError } = useQuery({
+    queryKey: ['admin-dashboard-deal-remainders'],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('id, net_invoice_amount, placement_status, billing_events(amount, status)')
+      if (error) throw error
+      return (data ?? []) as unknown as { id: string; net_invoice_amount: number | string | null; placement_status: string | null; billing_events: { amount: number | string; status: string }[] }[]
+    },
+  })
+  const remainder = useMemo(() => {
+    let agorot = 0, count = 0
+    for (const d of dealRows ?? []) {
+      const a = ungeneratedRemainderAgorot(d, d.billing_events ?? [])
+      if (a > 0) { agorot += a; count += 1 }
+    }
+    return { sum: fromAgorot(agorot), count }
+  }, [dealRows])
+
   const stats = useMemo(() => {
     const { year: curYear, month: curMonth } = jerusalemYearMonth()
     const curMonthKey = `${curYear}-${String(curMonth).padStart(2, '0')}`
@@ -500,8 +524,8 @@ export default function AdminDashboard() {
     // dashboard and the report never disagree.
     const notBilled = billingEvents.filter((ev) => ev.status === 'pending' || ev.status === 'to_bill')
     const awaiting = billingEvents.filter((ev) => ev.status === 'billed')
-    const notBilledCount = notBilled.length
-    const notBilledSum = sumEventInvoice(notBilled)
+    const notBilledCount = notBilled.length + remainder.count
+    const notBilledSum = (toAgorot(sumEventInvoice(notBilled)) + toAgorot(remainder.sum)) / 100
     const awaitingPaymentSum = sumEventInvoice(awaiting)
     const awaitingPaymentCount = awaiting.length
     // Receipts = money actually received = paid events only, by payment_date
@@ -510,7 +534,7 @@ export default function AdminDashboard() {
     const collectedYTD = sumEventInvoice(paidEventsInRange(billingEvents, `${curYear}-01-01`, `${curYear}-12-31`))
     const collectedThisMonth = sumEventInvoice(paidEventsInRange(billingEvents, `${curMonthKey}-01`, `${curMonthKey}-31`))
     return { notBilledCount, notBilledSum, awaitingPaymentSum, awaitingPaymentCount, collectedThisMonth, collectedYTD }
-  }, [billingEvents])
+  }, [billingEvents, remainder])
 
   const monthlyRevenue = useMemo(() => buildMonthlyRevenue(billingEvents), [billingEvents])
   const leadRevenue = useMemo(() => buildLeadRevenue(billingEvents), [billingEvents])
@@ -535,7 +559,7 @@ export default function AdminDashboard() {
       value: NUM.format(stats.notBilledCount),
       icon: <FileText size={20} className="text-amber-600" />,
       iconBg: 'bg-amber-50',
-      sub: ILS.format(stats.notBilledSum),
+      sub: ILS.format(stats.notBilledSum) + (dealsError ? ' (חלקי — טעינת היתרות נכשלה)' : ''),
     },
     {
       title: 'ממתין לתשלום',
@@ -574,6 +598,8 @@ export default function AdminDashboard() {
   return (
     <div className="p-6 space-y-6" dir="rtl">
       <h1 className="text-2xl font-bold tracking-tight text-foreground">דשבורד</h1>
+
+      <StatusPicture />
 
       <PendingApprovalsCard />
 

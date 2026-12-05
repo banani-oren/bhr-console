@@ -292,7 +292,8 @@ export default function Clients() {
   // Repair 43: the פייפרלס column + dialog section are for admin / administration only.
   const showPaperless = profile?.role === 'admin' || profile?.role === 'administration'
 
-  const [search, setSearch] = useState('')
+  // Repair 49: ?q=<name> pre-fills the search (the dashboard's client links).
+  const [search, setSearch] = useState(() => new URLSearchParams(window.location.search).get('q') ?? '')
   // Repair 35: the status filter lives in the URL (?status=active|inactive); default = all.
   const [searchParams, setSearchParams] = useSearchParams()
   const filterStatus = ((s) => (s === 'active' || s === 'inactive' ? s : 'all'))(searchParams.get('status'))

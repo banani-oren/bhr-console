@@ -1,0 +1,5 @@
+import { sql } from '../paperless-probe/_env.mjs'
+const q = async (s) => { const r = await sql(s); console.log(r.status, JSON.stringify(r.body).slice(0, 3000)); }
+await q(`select status, count(*), sum(amount) from billing_events group by 1 order by 1`)
+await q(`select count(*) deals, sum(greatest(0, t.net_invoice_amount - coalesce(e.s,0))) rem from transactions t left join lateral (select sum(amount) s from billing_events b where b.transaction_id=t.id and b.status<>'cancelled') e on true where coalesce(t.placement_status,'active')<>'not_completed' and t.net_invoice_amount>0 and t.net_invoice_amount - coalesce(e.s,0) > 0`)
+await q(`select t.id, t.client_name, t.service_type, t.net_invoice_amount, e.s, t.needs_approval, t.approved_at is not null appr from transactions t left join lateral (select sum(amount) s from billing_events b where b.transaction_id=t.id and b.status<>'cancelled') e on true where coalesce(t.placement_status,'active')<>'not_completed' and t.net_invoice_amount>0 and t.net_invoice_amount - coalesce(e.s,0) > 0 order by 4 desc`)

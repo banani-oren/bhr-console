@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Printer, FileDown } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { exportSheetsToExcel } from '@/lib/excelExport'
-import { collectionBucket } from '@/lib/billingEvents'
+import { collectionBucket, isPlannedNotBilledBy } from '@/lib/billingEvents'
 import { formatDate } from '@/lib/dates'
 import type { BillingEventStatus } from '@/lib/types'
 import {
@@ -120,9 +120,7 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
       (r) => collectionBucket(r.status) === 'awaiting_payment' && !!r.invoice_date && r.due_date && r.due_date < monthStart,
     )
     // Section 4 — טרם חויב, צפוי לחיוב: open, planned billing_date in or before the month.
-    const section4Rows = rows.filter(
-      (r) => collectionBucket(r.status) === 'not_billed' && r.billing_date && r.billing_date <= monthEnd,
-    )
+    const section4Rows = rows.filter((r) => isPlannedNotBilledBy(r, monthEnd))
     // Section 5 — לא ניתן לשייך לחודש: billed (invoiced), awaiting payment,
     // but no due_date (missing/unparseable payment terms — see Repair 18;
     // a billed row always has invoice_date, so this never overlaps with

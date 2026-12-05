@@ -157,6 +157,18 @@ export function collectionBucket(status: BillingEvent['status']): CollectionBuck
 }
 
 /**
+ * Repair 49 — THE "planned but not yet invoiced" rule of דוח צפי גבייה (section 4): open (pending / to_bill),
+ * planned billing_date on or before the month end. Shared by CollectionForecastDialog and the admin
+ * dashboard's 3-month forecast so the two can never drift.
+ */
+export function isPlannedNotBilledBy(
+  e: { status: BillingEvent['status']; billing_date: string | null },
+  monthEnd: string,
+): boolean {
+  return collectionBucket(e.status) === 'not_billed' && !!e.billing_date && e.billing_date <= monthEnd
+}
+
+/**
  * The client is late paying an issued invoice — תאריך תשלום צפוי renders red.
  * Part B3.2 (Repair 19, 2026-10-06): פיגור requires a חשבון עסקה to have
  * actually been issued (invoice_date present) — explicit, not just inferred
