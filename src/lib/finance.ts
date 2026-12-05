@@ -456,15 +456,25 @@ export function paidLastMonths(events: FinanceEvent[], today: string, n = 6) {
 }
 
 /**
+ * Repair 47 (Oren 2026-12-05) — a deal whose placement did not complete. The ONE
+ * predicate: a fallen deal never produces an "expected but not yet billed"
+ * remainder; only its real (non-cancelled) events count in any total.
+ */
+export const isFallenDeal = (t: { placement_status?: string | null } | null | undefined): boolean =>
+  t?.placement_status === 'not_completed'
+
+/**
  * Repair 29 — the part of a deal's סכום חשבונית that has no (non-cancelled)
  * billing event yet: net_invoice_amount − Σ non-cancelled event amounts, in
  * integer agorot, floored at 0. Null/0 net → 0 (nothing was contracted).
  * BillingReports shows a positive remainder as a virtual "טרם חויב" row.
  */
 export function ungeneratedRemainderAgorot(
-  transaction: Pick<FinanceTransaction, 'net_invoice_amount'>,
+  transaction: Pick<FinanceTransaction, 'net_invoice_amount'> & { placement_status?: string | null },
   events: { amount: Numish; status?: string | null }[],
 ): number {
+  // Repair 47: a fallen deal (placement_status = 'not_completed') never has a remainder.
+  if (isFallenDeal(transaction)) return 0
   const net = txInvoiceAgorot(transaction)
   if (net <= 0) return 0
   let billed = 0
@@ -473,6 +483,6 @@ export function ungeneratedRemainderAgorot(
 }
 
 export const ungeneratedRemainder = (
-  transaction: Pick<FinanceTransaction, 'net_invoice_amount'>,
+  transaction: Pick<FinanceTransaction, 'net_invoice_amount'> & { placement_status?: string | null },
   events: { amount: Numish; status?: string | null }[],
 ) => fromAgorot(ungeneratedRemainderAgorot(transaction, events))

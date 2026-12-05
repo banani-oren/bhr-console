@@ -10,7 +10,7 @@ import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { formatDate } from '@/lib/dates'
 import { cn } from '@/lib/utils'
-import { jerusalemYearMonth, toAgorot, fromAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
+import { jerusalemYearMonth, toAgorot, fromAgorot, ungeneratedRemainderAgorot, isFallenDeal } from '@/lib/finance'
 import {
   buildBillingEventPatch,
   isDueToInvoice,
@@ -59,7 +59,7 @@ import {
 type EventWithTxn = BillingEvent & {
   transactions: Pick<
     Transaction,
-    'client_name' | 'client_id' | 'service_type' | 'service_type_id' | 'needs_approval' | 'approved_at' | 'custom_fields'
+    'client_name' | 'client_id' | 'service_type' | 'service_type_id' | 'needs_approval' | 'approved_at' | 'custom_fields' | 'placement_status' | 'placement_status_date'
   >
 }
 
@@ -138,6 +138,8 @@ export default function BillingReports() {
   const clientId = param('client') || null
   // Repair 36: "טרם נשלחו ללקוח" — invoices that should already have gone out (isUnsentInvoiceDue).
   const unsentOnly = param('unsent') === '1'
+  // Repair 47: "עסקאות שנפלו" — only events of deals with placement_status = 'not_completed', cancelled ones included.
+  const fallenOnly = param('fallen') === '1'
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const billBuckets = useMemo(() => new Set(param('bill').split(',').filter(Boolean)), [searchParams])
   const toggleBucket = (b: string) => {
@@ -175,19 +177,20 @@ export default function BillingReports() {
 
   // The status condition lives client-side (BILL_BUCKETS, shared with
   // Transactions); the server only skips cancelled events unless מבוטל is selected.
-  const includeCancelled = billBuckets.has('cancelled')
+  const includeCancelled = billBuckets.has('cancelled') || fallenOnly
   const { data: rawEvents = [], refetch, isLoading: eventsLoading, isError: eventsError } = useQuery<EventWithTxn[]>({
-    queryKey: ['billing_events_dashboard', clientId, includeCancelled, dateFilterColumn, dateFrom, dateTo, serviceTypeFilter],
+    queryKey: ['billing_events_dashboard', clientId, includeCancelled, fallenOnly, dateFilterColumn, dateFrom, dateTo, serviceTypeFilter],
     queryFn: async () => {
       let q = supabase
         .from('billing_events')
-        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at, custom_fields)')
+        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at, custom_fields, placement_status, placement_status_date)')
         .order('billing_date', { ascending: true })
       if (clientId) q = q.eq('transactions.client_id', clientId)
       if (!includeCancelled) q = q.neq('status', 'cancelled')
       if (dateFrom) q = q.gte(dateFilterColumn, dateFrom)
       if (dateTo) q = q.lte(dateFilterColumn, dateTo)
       if (serviceTypeFilter !== 'all') q = q.eq('transactions.service_type', serviceTypeFilter)
+      if (fallenOnly) q = q.eq('transactions.placement_status', 'not_completed')
       const { data, error } = await q
       if (error) throw error
       return (data ?? []) as EventWithTxn[]
@@ -263,9 +266,9 @@ export default function BillingReports() {
   const eventRows = useMemo(() => {
     const byBucket = (e: EventWithTxn) =>
       billBuckets.size === 0
-        ? e.status !== 'cancelled'
+        ? fallenOnly || e.status !== 'cancelled'
         : BILL_BUCKETS.some((b) => billBuckets.has(b.key) && b.match(e, today))
-    const rows = rawEvents.filter(byBucket).filter((e) => !unsentOnly || isUnsentInvoiceDue(e, today))
+    const rows = rawEvents.filter((e) => !fallenOnly || isFallenDeal(e.transactions)).filter(byBucket).filter((e) => !unsentOnly || isUnsentInvoiceDue(e, today))
     if (!searchDebounced) return rows
     return rows.filter((e) => {
       const haystack = [
@@ -279,12 +282,13 @@ export default function BillingReports() {
         .map((s) => String(s).toLowerCase())
       return haystack.some((s) => s.includes(searchDebounced))
     })
-  }, [rawEvents, billBuckets, today, searchDebounced, unsentOnly])
+  }, [rawEvents, billBuckets, today, searchDebounced, unsentOnly, fallenOnly])
 
   const remainderRows = useMemo<RemainderRow[]>(() => {
     // A virtual row has no dates, so it can never satisfy a date-range filter,
     // and it only belongs to the טרם חויב bucket.
     if (dateRangeActive) return []
+    if (fallenOnly) return [] // Repair 47: a fallen deal never has a remainder
     if (unsentOnly) return [] // a remainder has no invoice, so it can never be an unsent one
     if (billBuckets.size > 0 && !billBuckets.has('not_billed')) return []
     const rows: RemainderRow[] = []
@@ -302,7 +306,7 @@ export default function BillingReports() {
         .filter(Boolean)
         .some((s) => String(s).toLowerCase().includes(searchDebounced)),
     )
-  }, [deals, dateRangeActive, billBuckets, searchDebounced, unsentOnly])
+  }, [deals, dateRangeActive, billBuckets, searchDebounced, unsentOnly, fallenOnly])
 
   const getRowSortValue = (r: Row, key: string): unknown => {
     if (r.kind === 'remainder') {
@@ -407,6 +411,17 @@ export default function BillingReports() {
       total: fromAgorot(notBilled + awaitingPayment + paid),
     }
   }, [eventRows, remainderRows, today])
+
+  // Repair 47 (fallen mode only): what was billed / collected vs. what the fall cancelled.
+  const fallenTotals = useMemo(() => {
+    let billed = 0, lost = 0
+    for (const e of eventRows) {
+      const a = toAgorot(e.amount)
+      if (e.status !== 'cancelled') billed += a
+      else if (e.cancelled_reason === 'placement_not_completed') lost += a
+    }
+    return { billed: fromAgorot(billed), lost: fromAgorot(lost) }
+  }, [eventRows])
 
   const rowCount = sortedRows.length
   const loading = eventsLoading || dealsLoading
@@ -525,6 +540,19 @@ export default function BillingReports() {
             className={cn('shrink-0 h-8', unsentOnly ? 'bg-purple-600 hover:bg-purple-700 text-white' : 'border-purple-300 text-purple-700 hover:bg-purple-50')}
           >
             טרם נשלחו ללקוח
+          </Button>
+
+          {/* Repair 47: deals whose placement did not complete (with their cancelled events) */}
+          <Button
+            type="button"
+            variant={fallenOnly ? 'default' : 'outline'}
+            size="sm"
+            aria-pressed={fallenOnly}
+            data-testid="fallen-filter"
+            onClick={() => setParam('fallen', fallenOnly ? null : '1')}
+            className={cn('shrink-0 h-8', fallenOnly ? 'bg-purple-600 hover:bg-purple-700 text-white' : 'border-purple-300 text-purple-700 hover:bg-purple-50')}
+          >
+            עסקאות שנפלו
           </Button>
         </div>
       </Card>
@@ -670,6 +698,18 @@ export default function BillingReports() {
             <div className="flex items-center gap-4 border-r pr-4">
               <span className="text-muted-foreground">סה&quot;כ:</span>
               <span className="font-bold" data-testid="total-all">{formatCurrency(totals.total)}</span>
+            </div>
+          </div>
+        )}
+        {!failed && !loading && rowCount > 0 && fallenOnly && (
+          <div className="flex items-center gap-8 flex-wrap px-4 py-3 border-t bg-red-50/40 text-sm" data-testid="fallen-totals">
+            <div className="flex items-center gap-4">
+              <span className="text-gray-600">חויב / נגבה:</span>
+              <span className="font-semibold" data-testid="fallen-billed">{formatCurrency(fallenTotals.billed)}</span>
+            </div>
+            <div className="flex items-center gap-4">
+              <span className="text-red-700">בוטל בעקבות נפילה:</span>
+              <span className="font-semibold text-red-700" data-testid="fallen-lost">{formatCurrency(fallenTotals.lost)}</span>
             </div>
           </div>
         )}
@@ -878,6 +918,11 @@ function BillingEventDashRow({
       <TableCell className={cn(CELL, 'min-w-20 max-w-[5.5rem] whitespace-normal leading-tight')}>{event.transactions.service_type ?? '—'}</TableCell>
       <TableCell className={cn(CELL, 'text-xs min-w-28 max-w-40 whitespace-normal leading-tight')}>
         <div className="line-clamp-2" title={event.description ?? undefined}>{event.description ?? '—'}</div>
+        {isFallenDeal(event.transactions) && (
+          <span className="mt-0.5 inline-block rounded bg-red-50 px-1 text-[10px] leading-4 text-red-700 whitespace-nowrap" data-testid="fallen-chip">
+            לא הושלמה{event.transactions.placement_status_date ? ' · ' + event.transactions.placement_status_date.split('-').reverse().map((x, i) => (i === 2 ? x.slice(2) : x)).join('/') : ''}
+          </span>
+        )}
       </TableCell>
       <TableCell className={cn(CELL, 'whitespace-nowrap')}>{formatCurrency(event.amount)}</TableCell>
       <TableCell className={CELL}>
