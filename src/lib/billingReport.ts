@@ -5,7 +5,9 @@
 // current DB data — nothing is stored.
 import { supabase } from '@/lib/supabase'
 import { BRAND_LOGO_PNG } from '@/lib/brandLogoData'
-import { fromAgorot, isGiyus, toAgorot } from '@/lib/finance'
+import { isGiyus, toAgorot } from '@/lib/finance'
+import { DASH, blockRows, isoToDmy, money, todayJerusalem, type BillingReportData, type ReportBlock } from '@/lib/billingReportShared'
+export type { BillingReportData, ReportBlock } from '@/lib/billingReportShared'
 // Repair 45: the charge-type derivation moved to paperlessBill.ts (shared with the Paperless item line).
 import { chargeTypeOf } from '@/lib/paperlessBill'
 
@@ -34,36 +36,7 @@ type DealRow = {
 
 type SiblingEvent = { transaction_id: string; event_index: number; amount: number | string; advance_applied: number | string | null }
 
-export type ReportBlock = {
-  isGiyus: boolean
-  dealId: string
-  eventIndex: number
-  positionNumber: string
-  positionName: string
-  candidateName: string
-  workStartDate: string
-  salaryLabel: string
-  salary: string
-  commissionPercent: string
-  chargeType: string
-  description: string
-  amountAgorot: number
-  invoiceNumber: string
-}
-
-export type BillingReportData = {
-  clientName: string
-  businessNumber: string | null
-  blocks: ReportBlock[]
-  totalAgorot: number
-  fileTitle: string
-}
-
-const DASH = '—'
 const FETCH_TIMEOUT_MS = 10000
-
-const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS' })
-const money = (agorot: number) => ILS.format(fromAgorot(agorot))
 
 export const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -72,22 +45,6 @@ const nonEmpty = (v: unknown): string | null => {
   if (v == null) return null
   const s = String(v).trim()
   return s === '' ? null : s
-}
-
-/** "YYYY-MM-DD…" → "dd/MM/yyyy" (pure string reformat — no timezone drift). */
-function isoToDmy(iso: string | null | undefined): string {
-  const m = iso ? /^(\d{4})-(\d{2})-(\d{2})/.exec(iso) : null
-  return m ? `${m[3]}/${m[2]}/${m[1]}` : DASH
-}
-
-/** Today in Asia/Jerusalem as { dmy: dd/MM/yyyy, dashed: dd-MM-yyyy }. */
-function todayJerusalem(): { dmy: string; dashed: string } {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Asia/Jerusalem',
-  }).formatToParts(new Date())
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? ''
-  const d = get('day'), mo = get('month'), y = get('year')
-  return { dmy: `${d}/${mo}/${y}`, dashed: `${d}-${mo}-${y}` }
 }
 
 function moneyOrDash(v: unknown): string {
@@ -181,23 +138,7 @@ export async function loadBillingReport(events: ReportEventInput[]): Promise<Bil
 }
 
 function blockHtml(b: ReportBlock): string {
-  const rows: Array<[string, string, boolean?]> = b.isGiyus
-    ? [
-        ['מספר משרה', b.positionNumber],
-        ['שם המשרה', b.positionName],
-        ['שם המועמד', b.candidateName],
-        ['תאריך תחילת עבודה', b.workStartDate],
-        [b.salaryLabel, b.salary],
-        ['אחוז עמלה', b.commissionPercent],
-        ['סוג החיוב', b.chargeType],
-        ['סכום החיוב לפני מע"מ', money(b.amountAgorot), true],
-        ['מספר חשבון עסקה', b.invoiceNumber],
-      ]
-    : [
-        ['תיאור', b.description],
-        ['סכום החיוב לפני מע"מ', money(b.amountAgorot), true],
-        ['מספר חשבון עסקה', b.invoiceNumber],
-      ]
+  const rows = blockRows(b)
   return `<section class="block">${rows
     .map(([k, v, strong]) => `<div class="row"><span class="k">${escapeHtml(k)}</span><span class="v${strong ? ' strong' : ''}">${escapeHtml(v)}</span></div>`)
     .join('')}</section>`
