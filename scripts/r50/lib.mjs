@@ -31,7 +31,7 @@ export async function makeLate(o = {}) {
   const clientId = o.clientId ?? s.clientId
   const tag = `${TAG} ${Date.now()}-${++seq}`
   const { data: t, error } = await svc.from('transactions').insert({
-    kind: 'service', client_id: clientId, client_name: o.clientName ?? TAG + ' לקוח', service_type: 'גיוס', service_type_id: GIYUS_ID, service_lead: TAG,
+    kind: 'service', client_id: clientId, client_name: o.clientName ?? TAG + ' לקוח א', service_type: 'גיוס', service_type_id: GIYUS_ID, service_lead: TAG,
     position_name: `${tag} משרה`, candidate_name: `${tag} מועמד`, salary: 20000, commission_percent: 15, net_invoice_amount: o.amount ?? 3000, entry_date: '2026-11-01',
     needs_approval: false, approved_at: new Date().toISOString(), custom_fields: { position_number: 'R50001', candidate_number: 'C50001' },
   }).select('id').single()

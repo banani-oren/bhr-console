@@ -86,6 +86,6 @@ Environment variables must be set in the **Vercel project settings** as well.
 
 - See `CLAUDE.md` for the full codebase map, patterns, and architectural decisions.
 - `agreements` has a **1:1 relationship** with `clients` — upserted on `client_id` conflict.
-- **Mobile** (`/m/*`) is scoped to hours entry only — no admin surfaces.
+- **Mobile** (`/m/*`) is hours/attendance/profile for every role; admin additionally gets a read-only `/m/dashboard` (Repair 50). No other admin surface on mobile.
 - Transaction form fields are **fully dynamic**, driven by `service_types.fields` from the database.
 - Money is stored as Postgres `numeric` — no floating-point arithmetic anywhere.
