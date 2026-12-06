@@ -31,8 +31,6 @@ export default function MonthBonusSection({ result, viewer }: { result: MonthBon
   return shell(
     <>
       <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
-        <span>נספר לבונוס: <b data-testid="month-bonus-total">{ILS.format(data.counted_total)}</b></span>
-        <span>מדרגה: <b data-testid="month-bonus-tier">{data.tier_min != null ? `${ILS.format(data.tier_min)} ומעלה` : 'מתחת למדרגה הראשונה'}</b></span>
         <span>בונוס: <b className="text-purple-900" data-testid="month-bonus-amount">{ILS.format(data.bonus)}</b></span>
       </div>
       {data.deals.length === 0 ? (

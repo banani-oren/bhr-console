@@ -224,8 +224,7 @@ export function buildAttendanceReportPdf(data: AttendancePdfData, fonts: PdfFont
     textR(doc, `בונוס החודש (לידיעה)${b.is_current ? ' · עד כה' : ''}`, RIGHT, y)
     y += 6
     doc.setFont(FONT, 'normal'); doc.setFontSize(9); doc.setTextColor(...INK)
-    const tier = b.tier_min != null ? `${ILS.format(b.tier_min)} ומעלה` : 'מתחת למדרגה הראשונה'
-    textR(doc, `נספר לבונוס: ${ILS.format(b.counted_total)}   ·   מדרגה: ${tier}   ·   בונוס: ${ILS.format(b.bonus)}`, RIGHT, y)
+    textR(doc, `בונוס: ${ILS.format(b.bonus)}`, RIGHT, y)
     y += 5.5
     if (b.deals.length === 0) {
       doc.setTextColor(...MUTED)

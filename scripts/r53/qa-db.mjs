@@ -40,10 +40,10 @@ for (const [month, ex] of Object.entries(expect)) {
   const page = bonusesPage(s.users.ui.name, TIERS, month)
   const local = B.buildMonthBonus(allEvents.filter((e) => B.normalizeLead(e.service_lead) === B.normalizeLead(s.users.ui.name)), TIERS, true, month, todayKey)
   check(`[${month}] edge 200 + month_bonus`, r.status === 200 && !!mb, r.status)
-  check(`[${month}] section = expected (total ${ex.total}, bonus ${ex.bonus}, tier ${ex.tier}, deals ${ex.deals.length})`,
-    mb && mb.counted_total === ex.total && mb.bonus === ex.bonus && mb.tier_min === ex.tier && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(ex.deals.sort()), mb)
-  check(`[${month}] section == /bonuses (revenue ${page.actualRevenue}, bonus ${page.actualBonus})`,
-    mb && mb.counted_total === page.actualRevenue && mb.bonus === page.actualBonus && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(page.deals), { mb, page })
+  check(`[${month}] section = expected (bonus ${ex.bonus}, deals ${ex.deals.length}; no total / tier keys)`,
+    mb && !('counted_total' in mb) && !('tier_min' in mb) && Object.keys(mb).sort().join() === 'bonus,deals,has_model,is_current,month' && mb.bonus === ex.bonus && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(ex.deals.sort()), mb)
+  check(`[${month}] section == /bonuses (bonus ${page.actualBonus}, same deals)`,
+    mb && mb.bonus === page.actualBonus && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(page.deals), { mb, page })
   check(`[${month}] edge payload == browser builder (admin side)`, JSON.stringify(mb) === JSON.stringify(local), { mb, local })
   check(`[${month}] is_current ${month === todayKey}`, mb?.is_current === (month === todayKey))
 }
@@ -53,7 +53,7 @@ check('partly-paid deal B counts in no month', [ '2026-10', '2026-11', todayKey 
   const mbTxt = JSON.stringify(r.json.month_bonus)
   check('month_bonus deal keys are identification only', r.json.month_bonus.deals.every((d) => Object.keys(d).sort().join() === 'candidate_name,client_name,deal_id,position_name,position_number'), r.json.month_bonus.deals[0])
   check('month_bonus has no amount / invoice / payment date / supplier / income field', !/amount|invoice|payment|supplier|income|due_date|billing/i.test(mbTxt), mbTxt)
-  check('month_bonus values: no per-deal ₪ (6000 / 14000 / 20000 only as the total)', !mbTxt.includes('6000') && !mbTxt.includes('14000') && (mbTxt.match(/20000/g) ?? []).length === 1, mbTxt)
+  check('month_bonus values: no ₪ figure but the bonus (no 6000 / 14000 / 20000 / 10000)', !/6000|14000|20000|10000/.test(mbTxt), mbTxt)
   const r0 = await fn(ui.token, {})
   check('no month → overview unchanged (no month_bonus key)', r0.status === 200 && !('month_bonus' in r0.json) && 'upcoming' in r0.json)
   const rb = await fn(ui.token, { month: '2026-13' })
@@ -89,8 +89,8 @@ for (const t of ['billing_events', 'transactions', 'clients', 'paperless_clients
     const r = await fn(env.SUPABASE_SERVICE_ROLE_KEY, { lead_name: noa.full_name, month })
     const mb = r.json?.month_bonus
     const page = bonusesPage(noa.full_name, noa.bonus_model?.tiers ?? [], month)
-    check(`Noa ${month}: section == /bonuses`, mb && mb.counted_total === page.actualRevenue && mb.bonus === page.actualBonus && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(page.deals), { mb, page })
-    console.log(`   Noa ${month}: has_model=${mb?.has_model} counted_total=₪${mb?.counted_total} tier_min=${mb?.tier_min} bonus=₪${mb?.bonus} deals=${mb?.deals.length}`)
+    check(`Noa ${month}: section == /bonuses`, mb && mb.bonus === page.actualBonus && JSON.stringify(mb.deals.map((d) => d.deal_id).sort()) === JSON.stringify(page.deals), { mb, page })
+    console.log(`   Noa ${month}: has_model=${mb?.has_model} bonus=₪${mb?.bonus} deals=${mb?.deals.length} (/bonuses: bonus ₪${page.actualBonus})`)
     for (const d of mb?.deals ?? []) console.log(`     · ${B.monthBonusDealLine(d)}`)
   }
 }

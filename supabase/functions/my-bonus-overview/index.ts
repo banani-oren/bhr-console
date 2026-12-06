@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
     let bonusModel: { tiers?: { min: number; bonus: number }[] } | null
     let today = jerusalemToday()
     // Repair 53: optional { month: 'YYYY-MM' } → the response also carries month_bonus (the monthly attendance
-    // report's "בונוס החודש (לידיעה)": bonus, counted total, tier reached, the deals that counted — no deal amounts).
+    // report's "בונוס החודש (לידיעה)": the bonus + the deals that counted — no total, no tier threshold, no deal amounts).
     const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
     const month = typeof body?.month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(body.month) ? body.month : null
 

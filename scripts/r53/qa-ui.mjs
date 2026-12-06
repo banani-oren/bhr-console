@@ -40,7 +40,7 @@ const setDates = async (p, from, to) => {
 }
 const run = async (p) => { await p.clickText('הפק דוח'); await p.sleep(4500) }
 const blocks = (p) => p.ev(`JSON.stringify([...document.querySelectorAll('[data-testid=admin-month-view]')].map(b=>({title:b.querySelector('[data-testid=approval-strip] .font-semibold')?.innerText.trim(),rows:[...b.querySelectorAll('[data-testid=day-row]')].map(r=>({d:r.dataset.date,s:r.dataset.status,t:r.dataset.type,st:r.cells[1].innerText.trim()})),range:b.querySelector('[data-testid=range-note]')?.innerText.trim()??null,missing:b.querySelector('[data-testid=tot-missing]')?.innerText})))`).then(JSON.parse)
-const bonusOf = (p, scope = 'document') => p.ev(`(()=>{const b=${scope}.querySelector('[data-testid=month-bonus]');if(!b)return null;const t=(id)=>b.querySelector('[data-testid='+id+']')?.innerText.trim()??null;return JSON.stringify({text:b.innerText,total:t('month-bonus-total'),tier:t('month-bonus-tier'),bonus:t('month-bonus-amount'),sofar:!!b.querySelector('[data-testid=month-bonus-sofar]'),empty:t('month-bonus-empty'),nomodel:t('month-bonus-no-model'),asof:t('month-bonus-asof'),deals:[...b.querySelectorAll('[data-testid=month-bonus-deal]')].map(x=>x.innerText.trim())})})()`).then((x) => (x ? JSON.parse(x) : null))
+const bonusOf = (p, scope = 'document') => p.ev(`(()=>{const b=${scope}.querySelector('[data-testid=month-bonus]');if(!b)return null;const t=(id)=>b.querySelector('[data-testid='+id+']')?.innerText.trim()??null;return JSON.stringify({text:b.innerText,total:t('month-bonus-total'),tier:t('month-bonus-tier'),ids:[...b.querySelectorAll('[data-testid]')].map(e=>e.dataset.testid).join(),bonus:t('month-bonus-amount'),sofar:!!b.querySelector('[data-testid=month-bonus-sofar]'),empty:t('month-bonus-empty'),nomodel:t('month-bonus-no-model'),asof:t('month-bonus-asof'),deals:[...b.querySelectorAll('[data-testid=month-bonus-deal]')].map(x=>x.innerText.trim())})})()`).then((x) => (x ? JSON.parse(x) : null))
 const ils = (n) => new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(n)
 const dealLine = (tag, num) => `[TEST-R53] לקוח ${tag} · משרה ${num} משרת בדיקה ${tag} · מועמד ${tag}`
 const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=report-filters] .grid');const els=[...f.children].map(c=>c.querySelector('[role=combobox],input,button')??c);const r=els.map(e=>e.getBoundingClientRect());const bad=[];for(let i=0;i<r.length;i++)for(let j=i+1;j<r.length;j++){const a=r[i],b=r[j];if(a.left<b.right-0.5&&b.left<a.right-0.5&&a.top<b.bottom-0.5&&b.top<a.bottom-0.5)bad.push([i,j])}const cell=[...f.children].map((c,i)=>{const e=els[i].getBoundingClientRect(),cr=c.getBoundingClientRect();return e.left>=cr.left-0.5&&e.right<=cr.right+0.5});return JSON.stringify({bad,inside:cell.every(Boolean),cell})})()`).then(JSON.parse)
@@ -79,7 +79,7 @@ const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=
   check('…with tooltip "ניתן לשלוח לאישור רק חודש שהסתיים"', (await p.ev(`document.querySelector('[data-testid=request-approval-wrap]')?.title`)) === 'ניתן לשלוח לאישור רק חודש שהסתיים')
   let bo = await bonusOf(p)
   check('current month bonus: "בונוס החודש (לידיעה)" + "עד כה"', bo?.text.includes('בונוס החודש (לידיעה)') && bo.sofar, bo)
-  check(`current month bonus: total ${ils(5000)}, below first tier, bonus ${ils(0)}, deal D`, bo?.total === ils(5000) && bo.tier === 'מתחת למדרגה הראשונה' && bo.bonus === ils(0) && bo.deals.length === 1 && bo.deals[0] === dealLine('D', '5304'), bo)
+  check(`current month bonus: no total / tier, bonus ${ils(0)}, deal D`, bo?.total === null && bo.tier === null && bo.bonus === ils(0) && bo.deals.length === 1 && bo.deals[0] === dealLine('D', '5304'), bo)
   await p.shot('02-admin-default-month-1440')
 
   // November (ended): bonus = /bonuses, missing 15 + 19 with the mandatory text, request enabled
@@ -90,7 +90,7 @@ const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=
   check('November: 15/11 + 19/11 → "אין דיווח — יש לבחור סיבה"', ['2026-11-15', '2026-11-19'].every((d) => { const r = b[0].rows.find((x) => x.d === d); return r.s === 'missing' && r.st === 'אין דיווח — יש לבחור סיבה' }))
   check('November: Fri/Sat rows greyed and present', b[0].rows.filter((r) => r.t === 'weekend').length === 8)
   bo = await bonusOf(p)
-  check(`November bonus: total ${ils(20000)}, tier "${ils(10000)} ומעלה", bonus ${ils(1000)}, only deal A, no "עד כה"`, bo?.total === ils(20000) && bo.tier === `${ils(10000)} ומעלה` && bo.bonus === ils(1000) && bo.deals.length === 1 && bo.deals[0] === dealLine('A', '5301') && !bo.sofar, bo)
+  check(`November bonus: bonus ${ils(1000)}, only deal A, no "עד כה"; no נספר לבונוס / מדרגה`, bo?.total === null && bo.tier === null && !/נספר לבונוס|מדרגה|20,000|10,000/.test(bo.text) && bo.ids === 'month-bonus-amount,month-bonus-deals,month-bonus-deal,month-bonus-asof' && bo.bonus === ils(1000) && bo.deals.length === 1 && bo.deals[0] === dealLine('A', '5301') && !bo.sofar, bo)
   check('bonus block: "חושב נכון ל-" + not part of the approval', /חושב נכון ל-\d\d\/\d\d\/\d{4} \d\d:\d\d/.test(bo?.asof ?? ''))
   check('bonus block: no per-deal amount (₪6,000 / ₪14,000 / ₪4,500 absent)', !/6,000|14,000|4,500|10,500/.test(bo?.text ?? ''), bo?.text)
   check('approval button ENABLED for an ended month', (await p.ev(`document.querySelector('[data-testid=request-approval-btn]')?.disabled`)) === false && (await p.ev(`document.querySelector('[data-testid=request-approval-wrap]')?.title`)) === '')
@@ -124,7 +124,7 @@ const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=
   check('holiday 27/10 appears as a greyed row with its name', hol?.t === 'holiday' && hol.st.startsWith('חג'), hol)
   check('two-month: each block has its own strip + totals + bonus', (await p.count('[data-testid=approval-strip]')) === 2 && (await p.count('[data-testid=admin-month-totals]')) === 2 && (await p.count('[data-testid=month-bonus]')) === 2)
   const octBonus = await bonusOf(p, `document.querySelectorAll('[data-testid=admin-month-view]')[0]`)
-  check(`October bonus: ${ils(8000)}, below the first tier, ${ils(0)}, deal C`, octBonus?.total === ils(8000) && octBonus.bonus === ils(0) && octBonus.deals[0] === dealLine('C', '5303'), octBonus)
+  check(`October bonus: ${ils(0)}, deal C, no total`, octBonus?.total === null && !/8,000|מדרגה/.test(octBonus.text) && octBonus.bonus === ils(0) && octBonus.deals[0] === dealLine('C', '5303'), octBonus)
   check('[1440] two-month: no horizontal scroll', await p.hscroll())
   await p.shot('05-admin-two-months-1440')
 
@@ -194,7 +194,7 @@ const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=
   const p = await launch('ui', 1440)
   await p.nav('https://app.banani-hr.com/attendance?month=2026-11', 7000)
   const bo = await bonusOf(p)
-  check(`recruiter November: same section (${ils(20000)} / ${ils(10000)} ומעלה / ${ils(1000)} / deal A)`, bo?.total === ils(20000) && bo.tier === `${ils(10000)} ומעלה` && bo.bonus === ils(1000) && bo.deals.length === 1 && bo.deals[0] === dealLine('A', '5301'), bo)
+  check(`recruiter November: same section (${ils(1000)} / deal A, no total / tier)`, bo?.total === null && bo.tier === null && !/נספר לבונוס|מדרגה|20,000|10,000/.test(bo.text) && bo.bonus === ils(1000) && bo.deals.length === 1 && bo.deals[0] === dealLine('A', '5301'), bo)
   const rest = JSON.parse(await p.ev('JSON.stringify(window.__r52.rest)'))
   check('recruiter: no REST read of billing_events / transactions / clients', !rest.some((u) => /\/rest\/v1\/(billing_events|transactions|clients)\b/.test(u)), rest.filter((u) => /billing|transactions|clients/.test(u)))
   const page = await p.ev('document.body.innerText')
@@ -219,7 +219,7 @@ const overlap = (p) => p.ev(`(()=>{const f=document.querySelector('[data-testid=
   // current month: "עד כה"
   await p.nav('https://app.banani-hr.com/attendance', 6000)
   const cb = await bonusOf(p)
-  check('recruiter current month: "עד כה", 1 deal (D)', cb?.sofar && cb.deals.length === 1 && cb.total === ils(5000), cb)
+  check('recruiter current month: "עד כה", 1 deal (D), no total', cb?.sofar && cb.deals.length === 1 && cb.total === null && !/5,000/.test(cb.text), cb)
   p.close()
 }
 {
