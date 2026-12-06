@@ -14,6 +14,8 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import AttendanceMonthTable from '@/components/attendance/AttendanceMonthTable'
 import AttendanceReportDialog, { type ReportDialogState } from '@/components/attendance/AttendanceReportDialog'
+import MonthBonusSection from '@/components/attendance/MonthBonusSection'
+import { useMyMonthBonus } from '@/components/attendance/useMonthBonus'
 
 // Repair 32 (Part D) — an employee's own attendance, organised by month (default: the current month), one row per
 // calendar day so gaps are visible. Repair 52: the same month model as the admin report (absences, open pairs, every
@@ -68,6 +70,7 @@ export default function RecruiterAttendanceMonth() {
     queryFn: () => fetchMonthApproval(profile!.id, month),
   })
   const approval = approvalQ.data ?? null
+  const monthBonus = useMyMonthBonus(profile?.id, month)
   const editable = !approvalQ.isLoading && employeeMonthOpen(month, currentMonth, approval)
 
   const days = useMemo(() => buildMonthDays(month, entriesQ.data ?? [], today, absencesQ.data ?? []), [entriesQ.data, absencesQ.data, month, today])
@@ -146,6 +149,9 @@ export default function RecruiterAttendanceMonth() {
         ימי עבודה בחודש: {totals.workdays} · שעות צפויות: {formatHours(totals.expectedHours)} · חופש: {totals.vacation} · מחלה: {totals.sick} · היעדרות ללא אישור: {totals.unexcused}
         {totals.openPairs > 0 && <span className="font-semibold text-red-700"> · כניסות ללא יציאה: {totals.openPairs}</span>}
       </p>
+
+      {/* Repair 53: the month's bonus, information only (hidden when she has no bonus model) */}
+      <MonthBonusSection result={monthBonus} viewer="employee" />
 
       <ApprovalPanel month={month} approval={approval} blockers={blockers} onJump={jumpTo} onApproved={refresh} today={today} />
 

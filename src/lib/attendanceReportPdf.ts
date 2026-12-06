@@ -1,7 +1,8 @@
 // Repair 52 — "דוח נוכחות" of one employee for one month as a real PDF (jsPDF + the embedded Noto Sans Hebrew of
 // Repair 46 + bidi.ts). The SAME day model as the screen (attendanceMonth.ts → buildMonthDays / monthTotals): every
 // calendar day ascending, pairs stacked inside their day, weekends / holidays / absences / missing / open pairs named,
-// totals, and the approval line. No shekel figure anywhere. Pure of the browser except generateAttendanceReportPdf.
+// totals, and the approval line. Repair 53: + "בונוס החודש (לידיעה)" after them (the only shekel figures; no
+// per-deal amount). Pure of the browser except generateAttendanceReportPdf.
 import { jsPDF } from 'jspdf'
 import { BRAND_LOGO_ASPECT, BRAND_LOGO_PNG } from './brandLogoData'
 import { toVisualRtl } from './bidi'
@@ -9,6 +10,7 @@ import { COMPANY, todayJerusalem } from './billingReportShared'
 import { loadPdfFonts, type PdfFonts } from './billingReportPdf'
 import { formatHours, formatTime } from './attendance'
 import { ABSENCE_LABEL, HE_DAYS, monthLabel, type MonthDay, type MonthTotals } from './attendanceMonth'
+import { monthBonusDealLine, type MonthBonus } from './bonusMonth'
 
 export type AttendancePdfData = {
   employeeName: string
@@ -18,7 +20,13 @@ export type AttendancePdfData = {
   /** "אושר על ידי {name} בתאריך dd/MM/yyyy HH:mm" — null = "טרם אושר" */
   approvedLine: string | null
   changedAfterApproval: boolean
+  /** Repair 53: "בונוס החודש (לידיעה)" — information only, not covered by the approval. null / no model = no block. */
+  bonus?: MonthBonus | null
+  /** "dd/MM/yyyy HH:mm" for "חושב נכון ל-" */
+  bonusAsOf?: string | null
 }
+
+const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 0, maximumFractionDigits: 2 })
 
 const PAGE_W = 210
 const PAGE_H = 297
@@ -203,6 +211,38 @@ export function buildAttendanceReportPdf(data: AttendancePdfData, fonts: PdfFont
   y += 7
   doc.setFont(FONT, 'normal'); doc.setFontSize(8); doc.setTextColor(...MUTED)
   textR(doc, `הופק: ${todayJerusalem().dmy}`, RIGHT, y)
+
+  // ── Repair 53: the month's bonus — information only, printed after the totals and the approval line ──
+  const b = data.bonus
+  if (b && b.has_model) {
+    const need = 32 + Math.max(1, b.deals.length) * LINE_H
+    if (y + need > PAGE_H - M) { doc.addPage(); y = drawHeader(doc, data) }
+    y += 8
+    doc.setDrawColor(...PURPLE); doc.setLineWidth(0.3); doc.line(LEFT, y, RIGHT, y)
+    y += 6
+    doc.setFont(FONT, 'bold'); doc.setFontSize(10.5); doc.setTextColor(...TITLE)
+    textR(doc, `בונוס החודש (לידיעה)${b.is_current ? ' · עד כה' : ''}`, RIGHT, y)
+    y += 6
+    doc.setFont(FONT, 'normal'); doc.setFontSize(9); doc.setTextColor(...INK)
+    const tier = b.tier_min != null ? `${ILS.format(b.tier_min)} ומעלה` : 'מתחת למדרגה הראשונה'
+    textR(doc, `נספר לבונוס: ${ILS.format(b.counted_total)}   ·   מדרגה: ${tier}   ·   בונוס: ${ILS.format(b.bonus)}`, RIGHT, y)
+    y += 5.5
+    if (b.deals.length === 0) {
+      doc.setTextColor(...MUTED)
+      textR(doc, 'לא נסגרו עסקאות לבונוס בחודש זה', RIGHT, y); y += LINE_H
+    } else {
+      doc.setFontSize(8.5)
+      for (const d of b.deals) {
+        if (y + LINE_H > PAGE_H - M) { doc.addPage(); y = drawHeader(doc, data) + 2 }
+        textR(doc, fit(doc, `• ${monthBonusDealLine(d)}`, RIGHT - LEFT), RIGHT, y); y += LINE_H
+      }
+    }
+    if (data.bonusAsOf) {
+      y += 1.5
+      doc.setFontSize(8); doc.setTextColor(...MUTED)
+      textR(doc, `חושב נכון ל-${data.bonusAsOf} · הבונוס אינו חלק מאישור הנוכחות`, RIGHT, y)
+    }
+  }
   return doc
 }
 

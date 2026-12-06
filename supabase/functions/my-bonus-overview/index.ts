@@ -10,6 +10,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { fetchBonusEvents } from './lib/bonus.ts'
 import { buildBonusOverview } from './lib/bonusOverview.ts'
+import { buildMonthBonus } from './lib/bonusMonth.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -44,9 +45,12 @@ Deno.serve(async (req) => {
     let leadName: string
     let bonusModel: { tiers?: { min: number; bonus: number }[] } | null
     let today = jerusalemToday()
+    // Repair 53: optional { month: 'YYYY-MM' } → the response also carries month_bonus (the monthly attendance
+    // report's "בונוס החודש (לידיעה)": bonus, counted total, tier reached, the deals that counted — no deal amounts).
+    const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
+    const month = typeof body?.month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(body.month) ? body.month : null
 
     if (isServiceRoleJwt(token)) {
-      const body = await req.json().catch(() => ({}))
       leadName = String(body?.lead_name ?? '')
       if (!leadName) return json({ error: 'lead_name required' }, 400)
       if (typeof body?.today === 'string') today = body.today
@@ -64,6 +68,9 @@ Deno.serve(async (req) => {
 
     const events = await fetchBonusEvents(admin as never, { leadName })
     const overview = buildBonusOverview(events, bonusModel?.tiers ?? [], today)
+    if (month) {
+      return json({ ...overview, month_bonus: buildMonthBonus(events, bonusModel?.tiers ?? [], bonusModel != null, month, today.slice(0, 7)) })
+    }
     return json(overview)
   } catch (e) {
     console.error('my-bonus-overview error:', e)

@@ -19,7 +19,9 @@ import RecruiterAttendanceMonth from '@/components/RecruiterAttendanceMonth'
 import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
 import AttendanceMonthTable from '@/components/attendance/AttendanceMonthTable'
 import AttendanceReportDialog, { type ReportDialogState } from '@/components/attendance/AttendanceReportDialog'
-import { buildMonthDays, monthBounds, monthLabel, monthTotals } from '@/lib/attendanceMonth'
+import { buildMonthDays, monthBounds, monthLabel, monthTotals, shiftMonthKey } from '@/lib/attendanceMonth'
+import MonthBonusSection from '@/components/attendance/MonthBonusSection'
+import { useAdminMonthBonus } from '@/components/attendance/useMonthBonus'
 import {
   approvalStatusText, fetchMonthAbsences, fetchMonthApproval, fetchMonthEntries, fmtDateTimeIL, reopenMonth, requestApproval, type MonthApproval,
 } from '@/lib/attendanceApproval'
@@ -647,7 +649,8 @@ function AttendanceReport({ today }: { today: string }) {
   // re-run). Names are resolved reactively below via a plain useMemo instead.
   const { data: reportRowsRaw = [], isFetching } = useQuery<Omit<ReportRow, 'name'>[]>({
     queryKey: ['attendance_report', submitted],
-    enabled: submitted !== null,
+    // Repair 53 (C2): the pair table is only for "כל העובדים"; one employee always gets the day-by-day month view.
+    enabled: submitted !== null && submitted.employeeId === ALL,
     queryFn: async () => {
       let q = supabase
         .from('attendance_log')
@@ -682,13 +685,40 @@ function AttendanceReport({ today }: { today: string }) {
     },
   })
 
-  // Repair 52: one employee + one calendar month (from = the 1st, to inside the same month) → the day-by-day month view.
-  const monthView = useMemo(() => {
-    if (!submitted || submitted.employeeId === ALL || !submitted.from || !submitted.to) return null
-    const mk = submitted.from.slice(0, 7)
-    if (!submitted.from.endsWith('-01') || submitted.to.slice(0, 7) !== mk || mk > currentMonthKey) return null
-    return { profileId: submitted.employeeId, monthKey: mk }
-  }, [submitted, currentMonthKey])
+  // Repair 53 (C2, Oren 2026-12-06): whenever exactly ONE employee is chosen → the day-by-day month view (Repair 52's
+  // AttendanceMonthTable) for every calendar day of the range, one block per calendar month, ascending. A range that
+  // starts / ends mid-month shows only those days; the block's totals, approval strip and PDF stay the whole month.
+  // No "from" (month = הכל) → from her first report month; no "to" → today. Months after the current one are skipped.
+  const single = submitted !== null && submitted.employeeId !== ALL
+  const firstMonthQ = useQuery<string | null>({
+    queryKey: ['attendance-first-month-admin', submitted?.employeeId],
+    enabled: single && !submitted?.from,
+    queryFn: async () => {
+      const { data, error } = await supabase.from('attendance_log').select('work_date').eq('profile_id', submitted!.employeeId)
+        .order('work_date', { ascending: true }).limit(1)
+      if (error) throw error
+      return (data?.[0] as { work_date: string } | undefined)?.work_date ?? null
+    },
+  })
+  const monthViews = useMemo(() => {
+    if (!submitted || submitted.employeeId === ALL) return null
+    if (!submitted.from && firstMonthQ.isLoading) return { loading: true as const, blocks: [], capped: false }
+    const lo = submitted.from || (firstMonthQ.data ? `${firstMonthQ.data.slice(0, 7)}-01` : `${currentMonthKey}-01`)
+    const hi = submitted.to || today
+    const blocks: { monthKey: string; rangeFrom: string | null; rangeTo: string | null }[] = []
+    if (hi >= lo) {
+      const lastKey = hi.slice(0, 7) < currentMonthKey ? hi.slice(0, 7) : currentMonthKey
+      for (let mk = lo.slice(0, 7); mk <= lastKey; mk = shiftMonthKey(mk, 1)) {
+        const { first, last } = monthBounds(mk)
+        const from = lo > first ? lo : null
+        // a range that reaches today (or later) shows the rest of the current month too (future days read "עתיד")
+        const to = hi < last && hi < today ? hi : null
+        blocks.push({ monthKey: mk, rangeFrom: from, rangeTo: to })
+      }
+    }
+    const MAX = 24
+    return { loading: false as const, blocks: blocks.slice(-MAX), capped: blocks.length > MAX }
+  }, [submitted, currentMonthKey, today, firstMonthQ.isLoading, firstMonthQ.data])
 
   const reportRows = useMemo(() => {
     const withNames: ReportRow[] = reportRowsRaw.map((r) => ({
@@ -712,12 +742,12 @@ function AttendanceReport({ today }: { today: string }) {
       </div>
 
       <Card className="p-4" data-testid="report-filters">
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end [&>*]:min-w-0">
           <div className="space-y-1">
             <Label className="text-xs text-purple-700">עובד</Label>
             <Select value={employeeId} onValueChange={(v) => setEmployeeId(v || ALL)}>
-              <SelectTrigger>
-                <span className="truncate text-sm">
+              <SelectTrigger className="w-full min-w-0" title={employeeId === ALL ? 'כל העובדים' : nameById.get(employeeId) ?? undefined} data-testid="report-employee-trigger">
+                <span className="min-w-0 flex-1 truncate text-right text-sm">
                   {employeeId === ALL ? 'כל העובדים' : nameById.get(employeeId) ?? '—'}
                 </span>
               </SelectTrigger>
@@ -734,8 +764,8 @@ function AttendanceReport({ today }: { today: string }) {
           <div className="space-y-1">
             <Label className="text-xs text-purple-700">בחר חודש</Label>
             <Select value={monthKey} onValueChange={handleMonthChange}>
-              <SelectTrigger>
-                <span className="truncate text-sm">
+              <SelectTrigger className="w-full min-w-0" data-testid="report-month-trigger">
+                <span className="min-w-0 flex-1 truncate text-right text-sm">
                   {monthKey === MONTH_ALL
                     ? 'הכל'
                     : monthOptions.find((o) => o.value === monthKey)?.label ?? monthKey}
@@ -768,16 +798,31 @@ function AttendanceReport({ today }: { today: string }) {
         </div>
       </Card>
 
-      {monthView ? (
-        <AdminMonthView
-          key={`${monthView.profileId}-${monthView.monthKey}`}
-          profileId={monthView.profileId}
-          monthKey={monthView.monthKey}
-          employeeName={nameById.get(monthView.profileId) ?? '—'}
-          today={today}
-          isAdmin={isAdmin}
-          onChanged={() => queryClient.invalidateQueries({ queryKey: ['attendance_report'] })}
-        />
+      {monthViews ? (
+        <div className="space-y-6" data-testid="admin-month-views">
+          {monthViews.loading ? (
+            <Card className="p-6 text-center text-sm text-muted-foreground">טוען...</Card>
+          ) : monthViews.blocks.length === 0 ? (
+            <Card className="p-6 text-center text-sm text-muted-foreground" data-testid="admin-month-views-empty">אין ימים להצגה בטווח שנבחר.</Card>
+          ) : (
+            <>
+              {monthViews.capped && <p className="text-xs text-muted-foreground">מוצגים 24 החודשים האחרונים בטווח.</p>}
+              {monthViews.blocks.map((b) => (
+                <AdminMonthView
+                  key={`${submitted!.employeeId}-${b.monthKey}-${b.rangeFrom ?? ''}-${b.rangeTo ?? ''}`}
+                  profileId={submitted!.employeeId}
+                  monthKey={b.monthKey}
+                  rangeFrom={b.rangeFrom}
+                  rangeTo={b.rangeTo}
+                  employeeName={nameById.get(submitted!.employeeId) ?? '—'}
+                  today={today}
+                  isAdmin={isAdmin}
+                  onChanged={() => queryClient.invalidateQueries({ queryKey: ['attendance_report'] })}
+                />
+              ))}
+            </>
+          )}
+        </div>
       ) : submitted && (
         <Card className="p-0 overflow-hidden" data-testid="pair-report">
           {isFetching ? (
@@ -956,10 +1001,13 @@ function PendingEditRequests() {
 
 // ── Repair 52: admin / מנהלה month view of ONE employee (every day, ascending) + approval strip + PDF ─────
 function AdminMonthView({
-  profileId, monthKey, employeeName, today, isAdmin, onChanged,
+  profileId, monthKey, rangeFrom = null, rangeTo = null, employeeName, today, isAdmin, onChanged,
 }: {
   profileId: string
   monthKey: string
+  /** Repair 53: show only the days from / up to this date (the strip, totals and PDF stay the whole month) */
+  rangeFrom?: string | null
+  rangeTo?: string | null
   employeeName: string
   today: string
   isAdmin: boolean
@@ -973,7 +1021,13 @@ function AdminMonthView({
 
   const days = useMemo(() => buildMonthDays(monthKey, entriesQ.data ?? [], today, absencesQ.data ?? []), [entriesQ.data, absencesQ.data, monthKey, today])
   const totals = useMemo(() => monthTotals(days), [days])
+  const shownDays = useMemo(() => days.filter((d) => (!rangeFrom || d.date >= rangeFrom) && (!rangeTo || d.date <= rangeTo)), [days, rangeFrom, rangeTo])
   const { first, last } = monthBounds(monthKey)
+  // Repair 53 (Decision 3): approval requests only for months that have ENDED (the RPC refuses the others too)
+  const monthEnded = monthKey < today.slice(0, 7)
+  // Repair 53 (Part A): the month's bonus, information only — admin only (/bonuses is an admin surface)
+  const bonus = useAdminMonthBonus(profileId, employeeName, monthKey, isAdmin)
+  const dmShort = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`
 
   const [dlg, setDlg] = useState<ReportDialogState>({ open: false, date: first, pair: null })
   const [busy, setBusy] = useState<null | 'request' | 'reopen' | 'pdf'>(null)
@@ -1003,6 +1057,8 @@ function AdminMonthView({
         employeeName, monthKey, days, totals,
         approvedLine: approval?.status === 'approved' && approval.approved_at ? `אושר על ידי ${approvedName} בתאריך ${fmtDateTimeIL(approval.approved_at)}` : null,
         changedAfterApproval: approval?.status === 'approved' && approval.changed_after_approval,
+        bonus: isAdmin ? bonus.data : null,
+        bonusAsOf: isAdmin && bonus.computedAt ? fmtDateTimeIL(bonus.computedAt) : null,
       })
       saveBlob(bytes, attendancePdfFileName(employeeName, monthKey))
     } catch (e) {
@@ -1037,16 +1093,18 @@ function AdminMonthView({
         </div>
         <div className="mr-auto flex flex-wrap items-center gap-2">
           {isAdmin && !approval && !approvalQ.isLoading && (
-            <Button size="sm" className="bg-purple-600 hover:bg-purple-700 text-white" disabled={busy !== null} onClick={() => void act('request')} data-testid="request-approval-btn">
-              <Send className="h-4 w-4 ml-1" /> {busy === 'request' ? 'שולח...' : 'שלח לעובד/ת לתיקון ואישור'}
-            </Button>
+            <span title={monthEnded ? undefined : 'ניתן לשלוח לאישור רק חודש שהסתיים'} data-testid="request-approval-wrap" className="inline-flex">
+              <Button size="sm" className="bg-purple-600 hover:bg-purple-700 text-white" disabled={busy !== null || !monthEnded} onClick={() => void act('request')} data-testid="request-approval-btn">
+                <Send className="h-4 w-4 ml-1" /> {busy === 'request' ? 'שולח...' : 'שלח לעובד/ת לתיקון ואישור'}
+              </Button>
+            </span>
           )}
           {isAdmin && approval?.status === 'approved' && (
             <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void act('reopen')} data-testid="reopen-btn">
               <RotateCcw className="h-4 w-4 ml-1" /> {busy === 'reopen' ? 'פותח...' : 'פתח מחדש לתיקון'}
             </Button>
           )}
-          <Button size="sm" variant="outline" disabled={busy !== null || loading || isError} onClick={() => void downloadPdf()} data-testid="attendance-pdf-btn">
+          <Button size="sm" variant="outline" disabled={busy !== null || loading || isError || (isAdmin && bonus.loading)} onClick={() => void downloadPdf()} data-testid="attendance-pdf-btn">
             <Download className="h-4 w-4 ml-1" /> {busy === 'pdf' ? 'מפיק...' : 'הורד PDF'}
           </Button>
         </div>
@@ -1066,11 +1124,19 @@ function AdminMonthView({
         {tile('כניסות ללא יציאה', totals.openPairs, totals.openPairs > 0 ? 'red' : '', 'tot-open')}
       </div>
 
+      {isAdmin && <MonthBonusSection result={bonus} viewer="admin" />}
+
+      {(rangeFrom || rangeTo) && (
+        <p className="text-xs text-purple-800" data-testid="range-note">
+          מוצגים הימים {dmShort(rangeFrom ?? first)}–{dmShort(rangeTo ?? last)} · הסיכומים, האישור וה-PDF מתייחסים לחודש כולו
+        </p>
+      )}
+
       {isError ? (
         <Card className="p-6 text-center text-sm text-destructive" data-testid="admin-month-error">שגיאה בטעינת הדוח — נסה שוב.</Card>
       ) : (
         <AttendanceMonthTable
-          days={days}
+          days={shownDays}
           profileId={profileId}
           loading={loading}
           canEdit={isAdmin}

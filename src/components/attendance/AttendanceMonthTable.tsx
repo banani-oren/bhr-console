@@ -22,7 +22,7 @@ const ABSENCE_BADGE: Record<AbsenceKind, string> = {
 export type MonthTableLabels = { hours: string; note: string; actions: string }
 const EMPLOYEE_LABELS: MonthTableLabels = { hours: 'סה״כ', note: 'הערה', actions: 'פעולה' }
 
-export function StatusBadge({ d }: { d: MonthDay }) {
+export function StatusBadge({ d, needReason = false }: { d: MonthDay; needReason?: boolean }) {
   if (d.status === 'open_pair') {
     return <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-800" data-testid="status-open">פתוח — חסרה יציאה</span>
   }
@@ -34,7 +34,7 @@ export function StatusBadge({ d }: { d: MonthDay }) {
   if (d.status.startsWith('absence:') && d.absence) {
     return <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${ABSENCE_BADGE[d.absence.kind]}`} data-testid="status-absence" data-kind={d.absence.kind}>{ABSENCE_LABEL[d.absence.kind]}</span>
   }
-  if (d.status === 'missing') return <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900" data-testid="status-missing">אין דיווח</span>
+  if (d.status === 'missing') return <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900" data-testid="status-missing">{needReason ? 'אין דיווח — יש לבחור סיבה' : 'אין דיווח'}</span>
   if (d.status === 'holiday') return <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700" data-testid="status-holiday">חג{d.holidayName ? ` · ${d.holidayName}` : ''}</span>
   if (d.status === 'weekend') return <span className="text-xs font-medium text-slate-500" data-testid="status-weekend">{DAY_NAME_SHORT[d.weekday]}</span>
   if (d.erev) return <span className="inline-flex rounded-full bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-800">ערב חג{d.isToday ? ' · היום' : ''} · {EREV_HOLIDAY_HOURS} שעות צפויות</span>
@@ -123,7 +123,7 @@ function DayRow({
       <TableCell className="text-right whitespace-nowrap font-medium">
         <div className={LINE}><span>{HE_DAYS[d.weekday]}</span>&nbsp;<span dir="ltr">{formatWorkDate(d.date).slice(0, 5)}</span></div>
       </TableCell>
-      <TableCell className="text-right"><div className={LINE}><StatusBadge d={d} /></div></TableCell>
+      <TableCell className="text-right"><div className={LINE}><StatusBadge d={d} needReason={canMarkAbsence} /></div></TableCell>
       <TableCell className="text-right">
         {pairs.length === 0 ? <div className={LINE}>{dash}</div> : pairs.map((p) => (
           <div key={p.inEntry.id} className={LINE} dir="ltr"><span className="block w-full text-right">{formatTime(p.inEntry.logged_at)}</span></div>

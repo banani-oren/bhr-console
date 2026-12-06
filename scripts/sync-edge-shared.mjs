@@ -12,7 +12,7 @@ const lib = resolve(here, '../src/lib')
 const fns = resolve(here, '../supabase/functions')
 
 const targets = {
-  'my-bonus-overview': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'bonus', 'bonusBar', 'bonusOverview'],
+  'my-bonus-overview': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'bonus', 'bonusBar', 'bonusOverview', 'bonusMonth'],
   'recruiter-save-deal': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'dealEvents'],
   // Repair 45: the Paperless issue flow reuses buildBillingEventPatch (status logic) + the shared bill rules.
   'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
