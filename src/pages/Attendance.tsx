@@ -711,7 +711,7 @@ function AttendanceReport({ today }: { today: string }) {
         <h2 className="text-lg font-bold text-purple-900">דוח נוכחות</h2>
       </div>
 
-      <Card className="p-4">
+      <Card className="p-4" data-testid="report-filters">
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end">
           <div className="space-y-1">
             <Label className="text-xs text-purple-700">עובד</Label>
