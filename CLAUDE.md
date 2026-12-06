@@ -143,7 +143,9 @@ App Dev/
 │   │   ├── ilCalendar.ts               # Repair 32: THE Israeli working-day calendar — IL_NON_WORKING_DAYS (19 days, 2026–2027), isWorkday / isNonWorkingDay / isErevHoliday / addBusinessDays / workdaysBetween / expectedHours / workdaysLeftInMonth. Matched pair with il_non_working_days + bhr_is_workday + bhr_add_business_days; `npm run test:calendar` fails on any drift
 │   │   ├── workHours.ts                # Repair 32 (D6): STANDARD_WORKDAY_HOURS = 8.4, EREV_HOLIDAY_HOURS = 7 — Oren to confirm
 │   │   ├── bonusBar.ts                 # Repair 33: barGeometry() — counted / expected / estimate fractions of an upcoming-month bar (pure; runs in my-bonus-overview; npm run test:bonus-bar)
-│   │   ├── attendanceMonth.ts          # Repair 32: buildMonthDays()/monthTotals() — one month of attendance day by day (present/missing/holiday/erev/future/weekend); shared by the dashboard cards and the recruiter /attendance table
+│   │   ├── attendanceMonth.ts          # Repair 32, extended Repair 52: THE monthly attendance model — buildMonthDays(month, entries, today, absences) = every calendar day ascending with type (workday|weekend|holiday|erev|future), pairs (open flagged), hours, absence, status (present|absence:<kind>|missing|open_pair|weekend|holiday|future); monthTotals() (hours, presentDays, presentWorkdays, workdays, workdaysToDate, expectedHours, vacation/sick/unexcused, missingDays, openPairs; identity presentWorkdays + absences + missing = workdaysToDate); approvalBlockers(); ABSENCE_LABEL; monthLabel. Feeds the dashboard card, the employee view, the admin month view and the PDF. `npm run test:attendance-month`
+│   │   ├── attendanceApproval.ts       # Repair 52: data layer of the monthly approval — fetchMonthEntries/Absences/Approval, fetchMyPendingApprovals, RPC wrappers requestApproval/approveMonth/reopenMonth (Hebrew DB message passed through, 10s abort), saveAbsence/clearAbsence, employeeMonthOpen (UI mirror of bhr_attendance_month_open), approvalStatusText, fmtDateTimeIL
+│   │   ├── attendanceReportPdf.ts      # Repair 52: "דוח נוכחות" PDF (jsPDF + Noto Sans Hebrew + bidi.ts, same model as the screen): header, every day, totals, "אושר על ידי {name} בתאריך dd/MM/yyyy HH:mm" / "טרם אושר"; file `דוח נוכחות - <name> - <MM-yyyy>.pdf`; no shekel figure. Fonts via `loadPdfFonts()` (billingReportPdf.ts)
 │   │   ├── billingEvents.ts            # Billing event helpers — generation, status, שוטף+X calculation, (Repair 36) isUnsentInvoiceDue() + the send-state rules of buildBillingEventPatch
 │   │   ├── attendance.ts               # Attendance helpers — Israel-tz today/time, status, pair-matching hours (dayHours), dayPairs() (check_in→check_out AttendancePair[]), toLocalInputValue() (UTC→browser-local for datetime-local inputs)
 │   │   ├── hoursService.ts             # Repair 25: HOURS_SERVICE_NAME ('שירות משאבי אנוש'), resolveHoursServiceTypeId/findHoursServiceTypeId, hoursCloseFields() (close_date = end of period_end's month + closing month/year). Both hours paths (MyHoursView, HoursReportDialog→TransactionDialog) use it. Repair 38: re-exports `computeHoursInvoiceAmount` (defined in finance.ts); used by the TransactionDialog דיווח שעות block (live, derived from hours_total × hourly_rate_used, shown with agorot), its save payload, and `generateTimePeriodBillingEvent` — no other place multiplies hours by rate. Missing rate → amber "תעריף לא מוגדר" + save blocked.
@@ -183,7 +185,10 @@ App Dev/
 │   │   ├── ClientPicker.tsx            # Autocomplete client selector. Repair 31: for role recruiter it searches through the `search_clients_for_picker` RPC (clients has no recruiter SELECT). Repair 29: arrow-key/Enter navigation (Esc closes), optional `popoverClassName` (BillingReports passes `min-w-[16rem] max-h-72`); defaults unchanged — TransactionDialog still doesn't auto-open
 │   │   ├── SortableHead.tsx            # Shared sortable <TableHead> + SortState/toggleSortKey/compareBySort (Repair 8). Repair 30: label + indicator sit at the RIGHT edge (`justify-start` in RTL; indicator aligned with the label's last line) on every table that uses it
 │   │   ├── BrandLogo.tsx               # Repair 30: THE React placement of the company logo — `<BrandLogo variant="navy|white" size={px height} />` (navy on light, white on dark). Never draw/inline the mark any other way
-│   │   ├── RecruiterAttendanceMonth.tsx # Repair 32: recruiter's own attendance by month (default current, earlier months read-only, `?month=YYYY-MM&missing=1`), add/edit/delete only inside the current month (RLS-enforced)
+│   │   ├── RecruiterAttendanceMonth.tsx # Repair 32 (Repair 52): an EMPLOYEE's own attendance by month — recruiter AND מנהלה (`?month=YYYY-MM&missing=1`); editable in the current month or a past month sent for approval until she approves it (RLS-enforced); approval panel (blockers that jump to their row, confirmation, "אושר ב-…")
+│   │   ├── attendance/AttendanceMonthTable.tsx   # Repair 52: THE month view table (one row per day, date + weekday on every row, pairs stacked in their day, weekend/holiday/absence/missing/open styling, absence picker חופש/מחלה/היעדרות ללא אישור, "הוסף דיווח"); used by the employee view and the admin month view
+│   │   ├── attendance/AttendanceReportDialog.tsx # Repair 52: the add/edit pair dialog (moved out of RecruiterAttendanceMonth; also the admin "הוסף דיווח" for an employee) + israelToIso()
+│   │   ├── attendance/AttendanceApprovalBanner.tsx # Repair 52: "דוח הנוכחות של {חודש} ממתין לאישורך" — desktop (link to the month) on the recruiter dashboard, מנהלה dashboard, /attendance; mobile (text + "היכנס/י מהמחשב כדי להשלים ולאשר") on /m and /m/attendance
 │   │   ├── recruiter/UpcomingBonusPanel.tsx # Repair 33: the recruiter's forward-looking bonus panel (month cards, deal list, CTA, legend) — reads only the my-bonus-overview payload
 │   │   ├── LabeledToggle.tsx           # Labeled switch/toggle
 │   │   ├── MobileAutoRoute.tsx         # Mobile hard lock: redirects any mobile device to /m on every navigation (re-evaluates via useIsMobileDevice, no one-shot guard, no bhr_force_desktop opt-out — Batch 8 Phase 1)
@@ -282,12 +287,15 @@ App Dev/
 │       ├── 20261204_repair43_paperless_client_links.sql # Repair 43: clients.paperless_client_id/_name/_linked_at/_link_source (+CHECK) + paperless_clients cache table (RLS select admin|administration, no client writes)
 │       ├── 20261205_2_repair48_fallen_net_sync.sql # Repair 48: bhr_sync_fallen_net + trigger trg_billing_events_sync_fallen_net; bhr_apply_placement_status same-date resync
 │       ├── 20261205_repair46_release_and_outlook.sql # Repair 46: ms_mail_connections (no client access), billing_event_emails (admin SELECT), get_my_mail_connection(), bhr_release_paperless_issue()
+│       ├── 20261206_2_repair52_attendance_month_approval.sql # Repair 52: attendance_absences + attendance_month_approvals (+CHECKs, guard/flag/clear triggers), bhr_attendance_month_open (edit window, replaces D5 in RLS), bhr_attendance_month_check (internal), RPCs request/approve/reopen, audit_log CHECK + bhr_audit_row branches
 │       ├── 20261206_repair50_payment_reminders.sql # Repair 50: billing_event_emails.kind ('invoice'|'reminder', default 'invoice') + reminder_level (1|2), CHECKs (level required for a reminder and forbidden for an invoice; a reminder can never carry an upsell_key), index (client_id, kind, sent_at)
 │       └── 20261017_2_hours_deals_backfill.sql       # Repair 25: fill-only, idempotent backfill of hours deals (service type, kind, period, rate, net, close date, closing month/year); excludes recruitment-signal rows and probable duplicates of a paid deal
 │
 ├── scripts/
 │   ├── generate-icons.mjs              # PWA icon generation
 │   ├── test-reminder.mjs               # Repair 50: `npm run test:reminder` — eligibility (Thursday → Tuesday, Rosh Hashana / Yom Kippur / Pesach cases, not-eligible cases), level default, the exact fixed texts, content rules, SQL `bhr_add_business_days` == TS
+│   ├── test-attendance-month.mjs       # Repair 52: `npm run test:attendance-month` — November 2026 (30 rows, ascending, Fri/Sat), a holiday month vs the LIVE il_non_working_days, two pairs + open pair, absences, totals identity, current-month cutoff
+│   ├── r52/                            # Repair 52 QA: seed / seed-ui / qa-db (RLS matrix by REST with real JWTs, SQL check == TS model) / qa-ui (live headless Chrome: admin, recruiter, מנהלה, /m 375; PDF rasterized) / noa-november (READ-ONLY) / checksums / cleanup — [TEST-R52] only
 │   └── r50/                            # Repair 50 QA: seed / seed-ui / qa-edge (real handler + real DB + MOCK Microsoft) / qa-ui-desktop / qa-ui-mobile (headless Chrome over CDP, fetch-guarded) / checksums / cleanup — [TEST-R50] only
 │
 ├── public/                             # Static assets + PWA icons
@@ -315,7 +323,7 @@ App Dev/
 | `/clients` | Clients | admin, administration |
 | `/transactions` | Transactions | admin, administration, recruiter |
 | `/hours` | Hours | admin, administration, recruiter |
-| `/attendance` | Attendance (check-in/out + report; recruiters: own reports by month) | admin, administration, recruiter (report section: admin, administration only; month table: recruiter only) |
+| `/attendance` | Attendance (check-in/out + report; employees: own reports by month + approval) | admin, administration, recruiter (report section: admin, administration only; "הדיווחים שלי לפי חודש": recruiter + administration since Repair 52) |
 | `/billing-reports` | Billing Reports | admin, administration |
 | `/reports` | Reports (דוח גיוסים) | admin |
 | `/bonuses` | Bonuses | admin |
@@ -475,7 +483,25 @@ attendance_log                     -- Employee check-in/out log (Feature: Attend
   notes text
   created_at timestamptz
   -- RLS: insert own (profile_id = auth.uid()); select own OR admin/administration (current_user_role());
-  --      update/delete admin only — PLUS (Repair 32) recruiter own-row insert/update/delete restricted to the CURRENT calendar month (Asia/Jerusalem) via bhr_in_current_month_il(work_date) in policies attendance_insert_own / attendance_recruiter_update / attendance_recruiter_delete (insert/update also refuse logged_at in the future). Report names come from SECURITY DEFINER public.list_profiles_for_attendance().
+  --      update/delete admin (attendance_admin_update/delete) — PLUS (Repair 52, replaces Repair 32's D5 policies attendance_recruiter_update/delete):
+  --      attendance_insert_own (own row; admin any date, others only inside bhr_attendance_month_open(auth.uid(), work_date) and logged_at ≤ now()+5min),
+  --      attendance_admin_insert (admin inserts for any employee), attendance_employee_update / attendance_employee_delete (recruiter + administration, own rows, inside the window).
+  --      Triggers (Repair 52): trg_attendance_log_clears_absence (a report on an absence day deletes the absence), trg_attendance_log_flag_changed (change in an approved month → changed_after_approval).
+  --      Report names come from SECURITY DEFINER public.list_profiles_for_attendance(). bhr_in_current_month_il() still exists but no policy uses it.
+
+attendance_absences                -- Repair 52: חופש / מחלה / היעדרות ללא אישור on a workday with no report
+  id uuid PK, profile_id → profiles (cascade), work_date date, kind text CHECK IN ('vacation','sick','unexcused'), note text (≤250),
+  created_by/created_at/updated_by/updated_at (stamped by the trigger), UNIQUE (profile_id, work_date)
+  -- trg_attendance_absences_guard (SECURITY DEFINER): refuses a non-workday (bhr_is_workday: Fri/Sat/il_non_working_days) and a day that has attendance_log rows — Hebrew messages
+  -- RLS: SELECT own OR admin/administration; admin ALL; recruiter/administration insert/update/delete own rows inside bhr_attendance_month_open; anon nothing (privileges revoked)
+
+attendance_month_approvals         -- Repair 52: one row per employee × month once admin sends the month for approval
+  id uuid PK, profile_id → profiles (cascade), month date (1st of month, CHECK), status IN ('requested','approved'), requested_by, requested_at,
+  approved_at (NOT NULL ⇔ approved), approved_snapshot jsonb (bhr_attendance_month_check totals + approved_by_name), changed_after_approval bool, changed_at, updated_at; UNIQUE (profile_id, month)
+  -- RLS: SELECT own OR admin/administration; admin ALL; employees write ONLY via approve_attendance_month(); anon nothing
+  -- RPCs (SECURITY DEFINER, audited through the table trigger): request_attendance_approval(p_profile_id, p_month) admin, month ≤ current, refuses an approved month;
+  --   approve_attendance_month(p_month) caller's own month, needs a 'requested' row, refused with the dates unless every workday up to month end (current month: yesterday) has a complete pair or an absence and no open pair;
+  --   reopen_attendance_month(p_profile_id, p_month) admin, approved → requested (approval cleared)
 
 attendance_edit_requests           -- Employee-submitted correction requests (Feature: Attendance V2)
   id uuid PK
@@ -1174,7 +1200,8 @@ Trigger: the dashboard showed "גבייה החודש 100% — ₪62,198 מתוך
 ## Recruiter attendance (Repair 32, 2026-10-19)
 
 - `/attendance` for a recruiter = the check-in/out card (no edit-request button) + **"הדיווחים שלי לפי חודש"**: month stepper (default current month, earliest = her first report month), totals (שעות · ימים מדווחים · ימים חסרים), one row per calendar day: תאריך (weekday) · סטטוס (נוכח / חסר / חג / ערב חג · 7 שעות צפויות / היום / עתיד; Fri/Sat show no status) · כניסה · יציאה · סה"כ · הערה · פעולה. `?missing=1` filters to exactly the missing dates.
-- **Edit window (D5):** add / edit / delete only for dates in the current month; earlier months are read-only (missing days there read "החודש נסגר — לא ניתן לדווח"). Enforced by RLS (see schema); verified over REST: insert into an earlier month → 403, update/delete of an earlier-month row → 0 rows affected, current-month insert/update/delete → OK. `attendance_edit_requests` UI is hidden for recruiters; admin/administration flow unchanged.
+- ⚠️ **D5 below was REPLACED by Repair 52 (2026-12-06)** — the edit window is now: the current month, or a past month that admin sent for approval, until the employee approves it; for recruiter AND מנהלה employees. See "Monthly attendance approval (Repair 52)".
+- **Edit window (D5, historical):** add / edit / delete only for dates in the current month; earlier months are read-only (missing days there read "החודש נסגר — לא ניתן לדווח"). Enforced by RLS (see schema); verified over REST: insert into an earlier month → 403, update/delete of an earlier-month row → 0 rows affected, current-month insert/update/delete → OK. `attendance_edit_requests` UI is hidden for recruiters; admin/administration flow unchanged.
 - A "missing" workday = before today, no COMPLETE check-in→check-out pair (an open check-in counts as missing, shown "חסר — חסרה יציאה"). Dashboard card and page use the same `buildMonthDays()`.
 
 ---
@@ -1260,6 +1287,20 @@ Oren: send payment reminders to clients on WhatsApp by attaching the דוח חי
 - **Reconciliation, ₪27,710 (דוח צפי גבייה, Dec 2026) vs ₪39,910 (תמונת מצב row 3) — report only, no logic changed:** the two screens use different cut-offs. The dialog's באיחור = billed, invoiced, `due_date < first day of the SELECTED month` (so a past/current month stays reproducible); the dashboard's = `isOverduePayment`: `due_date < today`. Difference = 39,910 − 27,710 = **₪12,200 = קסטרו invoice 10071** (invoice_date and due_date 01/12/2026): overdue on 06/12 for the dashboard, but not "< 01/12" for the dialog (it sits in the dialog's "צפוי להיגבות" instead). Verified on 2026-12-06 against the DB: billed with due < 07/12 = 10172 ₪12,600 + 10181 ₪5,000 (due 30/11) + 10071 ₪12,200 (due 01/12). Each screen is consistent with its own intent (calendar-month view vs live collections). Not a bug. **RESOLVED (Oren, 2026-12-06):** for the CURRENT month the dialog's באיחור now cuts off at today (`cutoff` in `CollectionForecastDialog`; overdue = `due_date < today`, "צפוי להיגבות" = `today ≤ due_date ≤ month end`, aging from today); past and future months keep the first day of the selected month. Verified live: dialog ₪29,800 = dashboard definition via SQL (2026-12-06).
 - **QA tooling:** `scripts/r51/` (qa-report: row/multi/print/error/roles/iOS+Android; qa-forecast; seed/seed-ev/cleanup/checksums, [TEST-R51] only). PDF rendered to an image and inspected (RTL Hebrew, both dates, no overdue/supplier text).
 
+## Monthly attendance approval (Repair 52, Oren 2026-12-06)
+
+Oren sends an employee her month; she completes the gaps and approves it in the console; he downloads the PDF with the approval line. **Attendance only** — hours (`/hours`, `MyHoursView`, client work log) and attendance (presence) are separate; `/hours` is unchanged.
+- **Decisions (Oren):** (1) approval happens in the console; (2) absence types on a workday with no report: **חופש · מחלה · היעדרות ללא אישור** (no sick-note upload); (3) a past month stays open to the employee **until she approves it**, then it is locked to her; only admin reopens ("פתח מחדש לתיקון"), which clears the approval; (4) the employee marks the absence type, admin can change it.
+- **Edit window (replaces D5, recruiter AND מנהלה):** `bhr_attendance_month_open(profile, date)` = date ≤ today (Asia/Jerusalem) AND the month is not approved AND (current month OR a 'requested' row exists). The UI mirrors it (`employeeMonthOpen`) — the DB is the control. Admin: any month; an admin change in an approved month sets `changed_after_approval` (UI: amber "שונה אחרי אישור"; PDF: "הדוח שונה על ידי המנהל לאחר האישור").
+- **One model:** `buildMonthDays()` / `monthTotals()` (TS) and `bhr_attendance_month_check()` (SQL, used by the approve RPC) count the same way (FIFO pairing = `dayPairs`); QA compared them on the same data (equal). A day is "checked" before today; an open pair on a checked day blocks approval; a pair on a weekend/holiday shows and counts (hours, ימי נוכחות) but is never missing.
+- **Admin report (`/attendance`, admin + מנהלה):** one employee + one calendar month (from = the 1st, to inside the month) → the month view: approval strip (טרם נשלח לאישור / ממתין לאישור {name} מ-dd/MM / אושר ב-dd/MM/yyyy HH:mm / שונה אחרי אישור; admin: "שלח לעובד/ת לתיקון ואישור", "פתח מחדש לתיקון"; both: "הורד PDF"), totals bar (9 tiles), the day table (admin: absence picker, "הוסף דיווח" for the employee, the existing pencil + trash per pair). מנהלה sees it read-only. Otherwise (כל העובדים / free range) the existing pair table, now ascending with the date + name on every row (the second pair shows "(2)").
+- **Employee (`/attendance` "הדיווחים שלי לפי חודש", recruiter + מנהלה):** same table; a missing day offers "הוסף דיווח" + the absence picker; an open pair reads "פתוח — חסרה יציאה" (red) with the edit pencil; approval panel with the exact blockers (each date jumps to its row), "אני מאשר/ת את דוח הנוכחות של {חודש}" disabled until nothing is missing, confirmation "לאחר האישור לא ניתן יהיה לשנות את החודש", then "אושר ב-…" and read-only. Banner "דוח הנוכחות של {חודש} ממתין לאישורך" on her dashboard and /attendance (link), on /m and /m/attendance (text + "היכנס/י מהמחשב כדי להשלים ולאשר"; no approval on mobile — Repair 50 rule unchanged). The dashboard "ימי נוכחות חסרים" card no longer counts a day marked as an absence.
+- **Absences:** workday only, never on a day with reports (DB trigger, Hebrew refusal); a report entered on an absence day removes the absence (so a check-in on a day marked חופש works).
+- **Audit:** `attendance_absences` and `attendance_month_approvals` joined `audit_log` (CHECK + `bhr_audit_row` branches with Hebrew labels "{name} · היעדרות · dd/MM/yyyy" / "{name} · אישור דוח נוכחות · MM/yyyy"); request = insert, approve = requested→approved, reopen = approved→requested, flag = changed_after_approval. `/audit-log` gained the two entity options.
+- **Known edge (dated 2026-12-06):** if admin requests and the employee approves the CURRENT month, the rest of that month is locked to her too (check-in included) until admin reopens it — this is the literal rule ("never in an approved month"); normally only past months are sent.
+- **Pre-existing, not changed (2026-12-06):** at 1024px the report filter row (עובד · בחר חודש · מתאריך · עד תאריך · הפק דוח, a 5-column grid) is cramped and a long employee name overlaps the month select; no horizontal page scroll.
+- **QA tooling:** `scripts/r52/` + `npm run test:attendance-month`.
+
 ## Phase History
 
 Full detail for every phase (diagnosis, QA evidence, commits) lives in
@@ -1272,6 +1313,7 @@ broken.
 | Phase | One-line summary |
 |---|---|
 | Baseline → Phase 3 | Roles/RLS, service_types, suppliers, billing_reports, client financial fields, billing_events table, approval workflow, bonus engine v1 |
+| Repair 52: Monthly attendance report + employee approval | Admin month view (every day ascending, weekends/holidays, missing amber, open pair red, totals), חופש/מחלה/היעדרות ללא אישור, request → employee completes + approves → PDF with the approval line, reopen; edit window replaces D5 (current month or a requested past month, recruiter + מנהלה); pair table ascending with date + name on every row; migration `20261206_2_repair52_attendance_month_approval.sql`. See "Monthly attendance approval (Repair 52)" |
 | Repair 51: הורד דוח PDF + forecast client filter | Row/multi-select/mobile-drill one-click PDF of the דוח חיוב (jsPDF), report gains תאריך הפקה + תאריך תשלום צפוי, דוח צפי גבייה gains a לקוח filter, ₪27,710 vs ₪39,910 explained (cut-off date, ₪12,200 = invoice 10071); no migration. See "הורד דוח PDF + forecast client filter (Repair 51)" |
 | Repair 50: Mobile dashboard + payment reminders | Admin-only read-only `/m/dashboard` (same StatusPicture, one tile per row, drills as full-height sheets, "דשבורד" first tab); "שלח תזכורת" to late clients (eligible = overdue + 3 Israeli business days, one reminder per client, sent on Oren's click from his Outlook with stored PDFs, level 1/2 texts), edge function `send-payment-reminder`, `billing_event_emails.kind/reminder_level`. See "Mobile dashboard + payment reminders (Repair 50)" above |
 | `billing_percent` column | Added (later dropped — Repair 19, dead code) |
