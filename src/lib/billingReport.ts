@@ -95,6 +95,15 @@ export async function loadBillingReport(events: ReportEventInput[]): Promise<Bil
       businessNumber = nonEmpty(client?.company_id)
     }
 
+    // Repair 51: תאריך הפקה + תאריך תשלום צפוי — read fresh from the rows (callers pass only the fields they hold).
+    const { data: dates, error: dtErr } = await supabase
+      .from('billing_events')
+      .select('id, invoice_date, due_date')
+      .in('id', events.map((e) => e.id))
+      .abortSignal(controller.signal)
+    if (dtErr) throw dtErr
+    const dateById = new Map(((dates ?? []) as { id: string; invoice_date: string | null; due_date: string | null }[]).map((r) => [r.id, r]))
+
     const dealById = new Map(dealList.map((d) => [d.id, d]))
     const ordered = [...events].sort((a, b) =>
       a.transaction_id === b.transaction_id
@@ -124,6 +133,8 @@ export async function loadBillingReport(events: ReportEventInput[]): Promise<Bil
         description: nonEmpty(ev.description) ?? DASH,
         amountAgorot: toAgorot(ev.amount),
         invoiceNumber: nonEmpty(ev.invoice_number) ?? DASH,
+        invoiceDate: isoToDmy(dateById.get(ev.id)?.invoice_date),
+        dueDate: isoToDmy(dateById.get(ev.id)?.due_date),
       }
     })
 

@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
+import ClientPicker from '@/components/ClientPicker'
 import {
   Select, SelectContent, SelectItem, SelectTrigger,
 } from '@/components/ui/select'
@@ -40,6 +41,7 @@ type ReportRow = {
   payment_date: string | null
   invoice_number: string | null
   client_name: string | null
+  client_id: string | null
 }
 
 type RawRow = {
@@ -52,7 +54,7 @@ type RawRow = {
   due_date: string | null
   payment_date: string | null
   invoice_number: string | null
-  transactions: { client_name: string | null; needs_approval: boolean; approved_at: string | null } | null
+  transactions: { client_id: string | null; client_name: string | null; needs_approval: boolean; approved_at: string | null } | null
 }
 
 export type CollectionForecastDialogProps = {
@@ -67,8 +69,11 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
   const now = new Date()
   const [month, setMonth] = useState(now.getMonth() + 1)
   const [year, setYear] = useState(now.getFullYear())
+  // Repair 51: client filter ("כל הלקוחות" by default; deliberately not stored anywhere)
+  const [clientId, setClientId] = useState<string | null>(null)
+  const [clientName, setClientName] = useState<string | null>(null)
 
-  const { data: rows = [], isLoading } = useQuery<ReportRow[]>({
+  const { data: allRows = [], isLoading } = useQuery<ReportRow[]>({
     queryKey: ['collection-forecast-rows'],
     enabled: open,
     queryFn: async () => {
@@ -76,7 +81,7 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
         .from('billing_events')
         .select(`
           id, amount, description, status, billing_date, invoice_date, due_date, payment_date, invoice_number,
-          transactions!inner ( client_name, needs_approval, approved_at )
+          transactions!inner ( client_id, client_name, needs_approval, approved_at )
         `)
         .neq('status', 'cancelled')
       if (error) throw error
@@ -94,9 +99,12 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
           payment_date: r.payment_date,
           invoice_number: r.invoice_number,
           client_name: r.transactions?.client_name ?? null,
+          client_id: r.transactions?.client_id ?? null,
         }))
     },
   })
+
+  const rows = useMemo(() => (clientId ? allRows.filter((r) => r.client_id === clientId) : allRows), [allRows, clientId])
 
   const monthStart = `${year}-${pad2(month)}-01`
   const lastDay = new Date(year, month, 0).getDate()
@@ -222,7 +230,7 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
   <header>${BHR_LOGO_SVG}<h1>דוח צפי גבייה</h1></header>
   <div class="meta">
     <span>תקופה: <strong>${escapeHtml(monthLabel)}</strong></span>&nbsp;&nbsp;
-    <span>תאריך הפקה: ${escapeHtml(formatDate(generatedOn))}</span>
+    ${clientName ? `<span>לקוח: <strong>${escapeHtml(clientName)}</strong></span>&nbsp;&nbsp;` : ''}<span>תאריך הפקה: ${escapeHtml(formatDate(generatedOn))}</span>
   </div>
 
   <h2>צפוי להיגבות בחודש זה</h2>
@@ -326,8 +334,9 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
         { name: 'תנאי תשלום חסרים', rows: rowsFor(report.section5.rows) },
         { name: 'טרם חויב', rows: rowsFor(report.section4.rows) },
         { name: 'שולם בפועל', rows: rowsFor(report.section6.rows) },
+        { name: 'פרטי הדוח', rows: [{ 'תקופה': monthLabel, 'לקוח': clientName ?? 'כל הלקוחות' }] },
       ],
-      `דוח-צפי-גבייה-${monthLabel}.xlsx`,
+      `דוח-צפי-גבייה-${monthLabel}${clientName ? '-' + clientName.replace(/[<>:"/\\|?*]/g, ' ').trim() : ''}.xlsx`,
     )
   }
 
@@ -358,8 +367,21 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
               </Select>
             </div>
           </div>
+          <div className="space-y-1" data-testid="forecast-client-filter">
+            <Label className="text-xs text-purple-700">לקוח</Label>
+            <ClientPicker
+              value={clientId}
+              onChange={(id, c) => { setClientId(id); setClientName(c?.name ?? null) }}
+              allSentinelLabel="כל הלקוחות"
+              placeholder="כל הלקוחות"
+              popoverClassName="min-w-[16rem] max-h-72"
+              compact
+            />
+          </div>
           {isLoading ? (
             <p className="text-xs text-muted-foreground">טוען נתונים...</p>
+          ) : clientId && report.section2.rows.length + report.section3.rows.length + report.section4.rows.length + report.section5.rows.length + report.section6.rows.length === 0 ? (
+            <p className="rounded-md border bg-muted/30 px-3 py-4 text-center text-sm text-muted-foreground" data-testid="forecast-empty">אין נתונים</p>
           ) : (
             <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs space-y-1">
               <div className="flex justify-between"><span className="text-muted-foreground">צפוי להיגבות:</span><strong>{ILS.format(report.section2.total)}</strong></div>

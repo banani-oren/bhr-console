@@ -199,6 +199,7 @@ export default function DrillDownDialog({
             spec={spec!} columns={columns} groups={groups} flat={flat} sort={sort} onSort={(k) => setSort((p) => ({ key: k, dir: p.key === k ? p.dir : (k === 'client' || k === 'due' || k === 'planned' || k === 'paid' || k === 'date') ? 'asc' : 'desc' }))}
             onToggleDir={() => setSort((p) => ({ ...p, dir: p.dir === 'asc' ? 'desc' : 'asc' }))}
             totalAmount={totalAmount} totalAmount2={totalAmount2} hasA2={hasA2} showLate={showLate} count={items.length}
+            groupAction={groupAction}
           />
         ) : (
           <div className="max-h-[70vh] overflow-y-auto [&_[data-slot=table-container]]:overflow-visible">
@@ -297,8 +298,10 @@ function GroupDealLink({ i, onOpenDeal }: { i: DrillItem; onOpenDeal: (dealId: s
 
 // ── Repair 50: the view-only mobile sheet (cards instead of a wide table; no horizontal scroll at 375px) ──
 function SheetBody({
-  spec, columns, groups, flat, sort, onSort, onToggleDir, totalAmount, totalAmount2, hasA2, showLate, count,
+  spec, columns, groups, flat, sort, onSort, onToggleDir, totalAmount, totalAmount2, hasA2, showLate, count, groupAction,
 }: {
+  /** Repair 51: the ONE action allowed on the read-only sheet (a file download). */
+  groupAction?: (g: GroupInfo) => ReactNode
   spec: DrillSpec
   columns: DrillColumn[]
   groups: Group[]
@@ -378,6 +381,7 @@ function SheetBody({
                   </div>
                   <p className="shrink-0 font-semibold whitespace-nowrap">{money(g.amount)}</p>
                 </div>
+                {groupAction && <div className="mb-1.5 flex justify-start" data-testid="drill-group-action">{groupAction({ clientId: g.clientId, client: g.client, items: g.items })}</div>}
                 <ul className="space-y-2">{g.items.map((i) => card(i, false))}</ul>
               </section>
             ))}

@@ -17,6 +17,10 @@ export type ReportBlock = {
   description: string
   amountAgorot: number
   invoiceNumber: string
+  /** Repair 51: dd/MM/yyyy or '—' */
+  invoiceDate: string
+  /** Repair 51: תאריך תשלום צפוי, dd/MM/yyyy or '—' */
+  dueDate: string
 }
 
 export type BillingReportData = {
@@ -69,10 +73,24 @@ export function blockRows(b: ReportBlock): Array<[string, string, boolean?]> {
         ['סוג החיוב', b.chargeType],
         ['סכום החיוב לפני מע"מ', money(b.amountAgorot), true],
         ['מספר חשבון עסקה', b.invoiceNumber],
+        ['תאריך הפקה', b.invoiceDate],
+        ['תאריך תשלום צפוי', b.dueDate],
       ]
     : [
         ['תיאור', b.description],
         ['סכום החיוב לפני מע"מ', money(b.amountAgorot), true],
         ['מספר חשבון עסקה', b.invoiceNumber],
+        ['תאריך הפקה', b.invoiceDate],
+        ['תאריך תשלום צפוי', b.dueDate],
       ]
+}
+
+/** Repair 51: file name of a downloaded report — "דוח חיוב - <client> - <invoice N or dd-MM-yyyy>.pdf", Windows-safe. */
+export function reportFileName(clientName: string, invoiceNumbers: Array<string | null | undefined>): string {
+  const nums = invoiceNumbers.map((n) => (n ?? '').trim()).filter(Boolean)
+  const tail = invoiceNumbers.length === 1 && nums.length === 1 ? nums[0] : todayJerusalem().dashed
+  const safe = (x: string) =>
+    // eslint-disable-next-line no-control-regex
+    x.replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '')
+  return `${safe(`דוח חיוב - ${clientName} - ${tail}`)}.pdf`
 }

@@ -2,10 +2,11 @@ import { Fragment, useMemo, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { DateInput } from '@/components/ui/date-input'
 import { useQuery } from '@tanstack/react-query'
-import { FileText, Receipt, Search, X, Filter } from 'lucide-react'
+import { FileText, Receipt, Search, X, Filter, Download } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import { loadBillingReport, openBillingReportWindow } from '@/lib/billingReport'
+import { downloadBillingReport } from '@/lib/billingReportDownload'
 import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { formatDate } from '@/lib/dates'
@@ -378,6 +379,15 @@ export default function BillingReports() {
   // Repair 44: "דוח חיוב ללקוח" — fresh from the DB on every click, printed via the browser (Save as PDF).
   const [reportBusy, setReportBusy] = useState(false)
   const [reportError, setReportError] = useState<string | null>(null)
+  // Repair 51: "הורד PDF" — the same selection as a real PDF file (jsPDF), no print window.
+  const handleBillingReportPdf = async () => {
+    if (selectedEvents.length === 0 || uniqueClients !== 1 || reportBusy) return
+    setReportBusy(true)
+    setReportError(null)
+    const err = await downloadBillingReport(selectedEvents)
+    if (err) setReportError(err)
+    setReportBusy(false)
+  }
   const handleBillingReport = async () => {
     if (selectedEvents.length === 0 || uniqueClients !== 1 || reportBusy) return
     setReportBusy(true)
@@ -577,6 +587,18 @@ export default function BillingReports() {
           >
             <FileText className="w-4 h-4 ml-1" />
             דוח חיוב ללקוח
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={uniqueClients > 1 || uniqueClients === 0 || reportBusy}
+            data-testid="billing-report-pdf-btn"
+            onClick={handleBillingReportPdf}
+            className="border-purple-300 text-purple-700 hover:bg-purple-50"
+            title={uniqueClients > 1 ? 'ניתן לייצא ללקוח אחד בלבד' : 'הורד את הדוח כקובץ PDF'}
+          >
+            <Download className="w-4 h-4 ml-1" />
+            {reportBusy ? 'מכין…' : 'הורד PDF'}
           </Button>
           {uniqueClients > 1 && (
             <span className="text-xs text-amber-700">ניתן לייצא ללקוח אחד בלבד</span>
@@ -818,6 +840,15 @@ function BillingEventDashRow({
     setReceipt(event.receipt_number ?? '')
   }, [event.id, event.invoice_number, event.invoice_date, event.payment_date, event.receipt_number])
 
+  // Repair 51: one-click PDF of THIS event's דוח חיוב ללקוח (admin + administration). Inline Hebrew error, nothing downloaded on failure.
+  const downloadRowReport = async () => {
+    if (busy === 'report') return
+    setBusy('report'); setRowError(null)
+    const err = await downloadBillingReport([event])
+    if (err) setRowError(err)
+    setBusy(null)
+  }
+
   const openDealClick = async (e: React.MouseEvent) => {
     e.stopPropagation()
     if (opening) return
@@ -962,6 +993,16 @@ function BillingEventDashRow({
           onError={setRowError}
           reminder={paperless.reminder}
         />
+        <Button
+          type="button" size="sm" variant="ghost"
+          disabled={!transactionApproved || busy === 'report'}
+          title={transactionApproved ? 'הורד דוח חיוב ללקוח (PDF)' : awaitingApprovalTitle}
+          aria-label="הורד דוח" data-testid="row-report-download-btn"
+          onClick={() => void downloadRowReport()}
+          className="mt-1 h-6 gap-1 px-1.5 text-[11px] text-purple-700 hover:bg-purple-50"
+        >
+          <Download className="h-3.5 w-3.5" />{busy === 'report' ? '…' : 'הורד דוח'}
+        </Button>
       </TableCell>
       <TableCell className={CELL}>
         <DateInput

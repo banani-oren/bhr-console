@@ -18,6 +18,8 @@ import {
   type PicClient, type PicDeal, type PicEvent, type PicHours, type PicItem,
 } from '@/lib/statusPicture'
 import DrillDownDialog, { money, type DrillColumn, type DrillSpec, type GroupInfo } from '@/components/DrillDownDialog'
+import { downloadBillingReport } from '@/lib/billingReportDownload'
+import { Download } from 'lucide-react'
 import SendReminderDialog from '@/components/SendReminderDialog'
 import { useReminderStats } from '@/hooks/useReminderStats'
 import { lastReminderText } from '@/lib/emailLog'
@@ -184,6 +186,8 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
   const [returnKey, setReturnKey] = useState<string | null>(null)
   const [dealOpen, setDealOpen] = useState<(PicDeal & Transaction) | null>(null)
   const [reminderClient, setReminderClient] = useState<string | null>(null)
+  const [dlBusy, setDlBusy] = useState<string | null>(null)
+  const [dlError, setDlError] = useState<string | null>(null)
   const { data: reminderStats } = useReminderStats(isAdmin && !mobile)
 
   const { data, isLoading, isError, refetch, isFetching } = useQuery<Loaded>({
@@ -300,6 +304,22 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
       : null
   }
 
+  // Repair 51: the ONLY action on /m/dashboard — a file download (writes nothing): one PDF of this client's overdue invoices.
+  const downloadGroupReport = async (g: GroupInfo) => {
+    const evs = g.items.map((i) => (i as PicItem).event).filter((e): e is PicEvent => !!e)
+    if (evs.length === 0 || dlBusy) return
+    setDlBusy(g.client); setDlError(null)
+    const err = await downloadBillingReport(evs)
+    if (err) setDlError(err)
+    setDlBusy(null)
+  }
+  const mobileGroupAction = (g: GroupInfo) => (
+    <Button type="button" size="sm" variant="outline" disabled={dlBusy !== null} onClick={() => void downloadGroupReport(g)}
+      className="h-9 gap-1.5 border-purple-300 px-3 text-sm text-purple-700" data-testid="drill-report-download-btn">
+      <Download className="h-4 w-4" />{dlBusy === g.client ? 'מכין…' : 'הורד דוח'}
+    </Button>
+  )
+
   return (
     <MobileCtx.Provider value={mobile}>
       <Card data-testid="status-picture" data-variant={variant}>
@@ -383,8 +403,11 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
 
       <DrillDownDialog
         spec={spec} onClose={() => setDrillKey(null)} onOpenDeal={openDeal}
-        readOnly={mobile} groupAction={mobile || drillKey !== 'r3' ? undefined : reminderGroupAction}
+        readOnly={mobile} groupAction={mobile ? (drillKey === 'r3' ? mobileGroupAction : undefined) : drillKey !== 'r3' ? undefined : reminderGroupAction}
       />
+      {mobile && dlError && drillKey === 'r3' && (
+        <p className="fixed inset-x-3 bottom-20 z-[60] rounded-md bg-destructive px-3 py-2 text-center text-sm text-white" data-testid="drill-report-error">{dlError}</p>
+      )}
 
       {!mobile && reminderClient && (
         <SendReminderDialog
