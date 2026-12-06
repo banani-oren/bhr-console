@@ -14,12 +14,20 @@ const files = () => (existsSync(DL) ? readdirSync(DL).filter((f) => f.endsWith('
 const waitFile = async (before, ms = 25000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const n = files().filter((f) => !before.includes(f)); if (n.length) return n[0]; await new Promise((r) => setTimeout(r, 300)) } return null }
 const H = (t) => JSON.stringify(t)
 
+// base-ui Select needs real pointer events (element.click() does not select an option)
+const mouseClick = async (p, expr) => {
+  const r = JSON.parse(await p.ev(`(()=>{const e=${expr};if(!e)return 'null';e.scrollIntoView({block:'center'});const b=e.getBoundingClientRect();return JSON.stringify({x:b.x+b.width/2,y:b.y+b.height/2})})()`))
+  if (!r) return false
+  for (const type of ['mousePressed', 'mouseReleased']) await p.send('Input.dispatchMouseEvent', { type, x: r.x, y: r.y, button: 'left', clickCount: 1 })
+  return true
+}
 const pick = async (p, idx, text) => {
-  await p.ev(`(()=>{const t=document.querySelectorAll('[data-testid=report-filters] [role=combobox]')[${idx}];t.click();return !!t})()`)
-  await p.sleep(400)
-  const ok = await p.ev(`(()=>{const o=[...document.querySelectorAll('[role=option]')].find(x=>x.innerText.trim()===${H(text)});if(!o)return false;o.click();return true})()`)
-  await p.sleep(400)
-  return ok
+  await mouseClick(p, `document.querySelectorAll('[data-testid=report-filters] [role=combobox]')[${idx}]`)
+  await p.sleep(500)
+  const ok = await mouseClick(p, `[...document.querySelectorAll('[role=option]')].find(x=>x.innerText.trim()===${H(text)})`)
+  await p.sleep(500)
+  const now = await p.ev(`document.querySelectorAll('[data-testid=report-filters] [role=combobox]')[${idx}].innerText.trim()`)
+  return ok && now === text
 }
 const runReport = async (p, emp, month) => {
   check(`select עובד = ${emp}`, await pick(p, 0, emp))
@@ -76,7 +84,7 @@ const rows = (p) => p.ev(`JSON.stringify([...document.querySelectorAll('[data-te
   await p.clickTid('attendance-pdf-btn')
   const f0 = await waitFile(before)
   check('PDF downloads, file name "דוח נוכחות - <name> - 11-2026.pdf"', f0 === `דוח נוכחות - ${UI.name} - 11-2026.pdf`, f0)
-  if (f0) copyFileSync(`${DL}/${f0}`, `${DL}/before-approval.pdf`)
+  if (f0) { copyFileSync(`${DL}/${f0}`, `${DL}/before-approval.pdf`); rmSync(`${DL}/${f0}`) }
 
   // October: a holiday row (27/10, election day)
   await runReport(p, UI.name, 'אוקטובר 2026')
@@ -171,7 +179,7 @@ const rows = (p) => p.ev(`JSON.stringify([...document.querySelectorAll('[data-te
   let before = files()
   await p.clickTid('attendance-pdf-btn')
   const f1 = await waitFile(before)
-  if (f1) copyFileSync(`${DL}/${f1}`, `${DL}/approved.pdf`)
+  if (f1) { copyFileSync(`${DL}/${f1}`, `${DL}/approved.pdf`); rmSync(`${DL}/${f1}`) }
   check('approved-month PDF downloaded', !!f1, f1)
   // admin changes an absence → שונה אחרי אישור
   await p.ev(`document.querySelector('[data-date="2026-11-15"] [data-testid=absence-change]').click()`); await p.sleep(300)
@@ -187,14 +195,14 @@ const rows = (p) => p.ev(`JSON.stringify([...document.querySelectorAll('[data-te
   // empty: an employee with no reports in November
   await runReport(p, s.users.administration.name, 'נובמבר 2026')
   const er = await rows(p)
-  check('empty month: 30 rows, every workday "אין דיווח"', er.length === 30 && er.filter((x) => x.s === 'missing').length === 21, er.filter((x) => x.s === 'missing').length)
+  check('empty month: 30 rows, all 22 workdays "אין דיווח"', er.length === 30 && er.filter((x) => x.s === 'missing').length === 22, er.filter((x) => x.s === 'missing').length)
   await p.shot('12-admin-empty-employee')
   // error + loading
   await p.inject('/rest/v1/attendance_absences'); await runReport(p, UI.name, 'אוקטובר 2026')
   check('error state: "שגיאה בטעינת הדוח — נסה שוב."', (await p.count('[data-testid=admin-month-error]')) === 1)
   await p.shot('13-admin-error')
   await p.inject(null, '/rest/v1/attendance_log', 3000)
-  check('pick נובמבר', await pick(p, 1, 'נובמבר 2026')); await p.clickText('הפק דוח'); await p.sleep(700)
+  check('pick ספטמבר (not cached)', await pick(p, 1, 'ספטמבר 2026')); await p.clickText('הפק דוח'); await p.sleep(900)
   check('loading state: "טוען..."', (await p.count('[data-testid=month-loading]')) === 1)
   await p.shot('14-admin-loading')
   await p.inject(null); await p.sleep(3000)
