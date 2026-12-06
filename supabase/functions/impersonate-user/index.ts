@@ -48,11 +48,11 @@ serve(async (req) => {
     const admin = createClient(supabaseUrl, serviceKey)
     const { data: callerProfile } = await admin
       .from('profiles')
-      .select('role')
+      .select('role, status')
       .eq('id', me.user.id)
       .single()
 
-    if (!callerProfile || callerProfile.role !== 'admin') {
+    if (!callerProfile || callerProfile.role !== 'admin' || callerProfile.status !== 'active') {
       return new Response(
         JSON.stringify({ error: 'Admin role required' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
@@ -64,6 +64,19 @@ serve(async (req) => {
       return new Response(
         JSON.stringify({ error: 'Cannot impersonate yourself' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      )
+    }
+
+    // Repair 54: an inactive (deactivated) user cannot be impersonated.
+    const { data: targetProfile } = await admin
+      .from('profiles')
+      .select('status')
+      .eq('id', target_user_id)
+      .maybeSingle()
+    if (targetProfile?.status === 'inactive') {
+      return new Response(
+        JSON.stringify({ error: 'משתמש לא פעיל', code: 'inactive' }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       )
     }
 

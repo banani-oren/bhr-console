@@ -27,6 +27,42 @@ serve(async (req) => {
 
     const admin = createClient(supabaseUrl, serviceKey)
 
+    // Repair 54: only an ACTIVE admin may invite (D4). Before this the function (verify_jwt=false) checked
+    // no caller at all.
+    const authHeader = req.headers.get('Authorization') ?? ''
+    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!
+    const userClient = createClient(supabaseUrl, anonKey, { global: { headers: { Authorization: authHeader } } })
+    const { data: me } = authHeader.startsWith('Bearer ') ? await userClient.auth.getUser() : { data: null }
+    if (!me?.user) {
+      return new Response(
+        JSON.stringify({ error: 'נדרשת התחברות', code: 'unauthorized' }),
+        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+    const { data: caller } = await admin.from('profiles').select('role, status').eq('id', me.user.id).maybeSingle()
+    if (!caller || caller.role !== 'admin' || caller.status !== 'active') {
+      return new Response(
+        JSON.stringify({ error: 'רק מנהל יכול להזמין משתמשים', code: 'forbidden' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
+    // Repair 54 (B.4): never a second profile for the same e-mail. An inactive one is reactivated instead.
+    const { data: existing } = await admin
+      .from('profiles')
+      .select('id, status')
+      .ilike('email', String(email).trim().replace(/[\\%_]/g, '\\$&'))
+    const ex = (existing ?? [])[0]
+    if (ex) {
+      const inactive = ex.status === 'inactive'
+      return new Response(
+        JSON.stringify(inactive
+          ? { error: 'קיים משתמש לא פעיל עם כתובת זו — ניתן להפעיל אותו מחדש מרשימת הלא פעילים.', code: 'inactive_user_exists', user_id: ex.id }
+          : { error: 'קיים כבר משתמש עם כתובת זו.', code: 'user_exists', user_id: ex.id }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
     // 1. Generate an invite link via Supabase Admin (creates user, does NOT send email).
     //    The invite link's redirect target is /set-password so the invitee is forced
     //    to choose a password BEFORE any app chrome renders — the frontend then

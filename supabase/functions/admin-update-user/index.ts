@@ -55,10 +55,11 @@ Deno.serve(async (req: Request) => {
   const admin = createClient(supabaseUrl, serviceKey)
   const { data: callerProfile, error: profErr } = await admin
     .from('profiles')
-    .select('id, role')
+    .select('id, role, status')
     .eq('id', callerId)
     .single()
-  if (profErr || callerProfile?.role !== 'admin') {
+  // Repair 54: an inactive admin is refused like any non-admin.
+  if (profErr || callerProfile?.role !== 'admin' || callerProfile?.status !== 'active') {
     return new Response(JSON.stringify({ error: 'forbidden — admin role required' }), {
       status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     })

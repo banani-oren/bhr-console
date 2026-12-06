@@ -60,8 +60,10 @@ Deno.serve(async (req) => {
       const userClient = createClient(url, anonKey, { global: { headers: { Authorization: authHeader } } })
       const { data: me, error: meErr } = await userClient.auth.getUser()
       if (meErr || !me?.user) return json({ error: 'Invalid session' }, 401)
-      const { data: p } = await admin.from('profiles').select('full_name, bonus_model').eq('id', me.user.id).single()
+      const { data: p } = await admin.from('profiles').select('full_name, bonus_model, status').eq('id', me.user.id).single()
       if (!p?.full_name) return json({ error: 'Profile not found' }, 403)
+      // Repair 54: an inactive caller is refused (the admin's views compute any lead's history in the browser).
+      if (p.status !== 'active') return json({ error: 'החשבון הושבת. לפרטים פנה למנהל המערכת.', code: 'inactive' }, 403)
       leadName = p.full_name
       bonusModel = p.bonus_model ?? null
     }

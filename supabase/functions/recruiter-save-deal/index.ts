@@ -33,8 +33,9 @@ Deno.serve(async (req) => {
     if (meErr || !me?.user) return json({ error: 'Invalid session' }, 401)
 
     const admin = createClient(url, serviceKey)
-    const { data: prof } = await admin.from('profiles').select('role, full_name').eq('id', me.user.id).single()
+    const { data: prof } = await admin.from('profiles').select('role, full_name, status').eq('id', me.user.id).single()
     if (!prof || prof.role !== 'recruiter') return json({ error: 'Recruiter role required' }, 403)
+    if (prof.status !== 'active') return json({ error: 'החשבון הושבת. לפרטים פנה למנהל המערכת.', code: 'inactive' }, 403)
 
     const body = await req.json()
     const mode: 'insert' | 'update' = body.mode === 'update' ? 'update' : 'insert'

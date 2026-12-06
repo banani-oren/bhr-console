@@ -14,10 +14,22 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     )
 
+    // Repair 54: the caller must be a signed-in ACTIVE user (before: no caller check), and an inactive
+    // admin / מנהלה is never e-mailed.
+    const authHeader = req.headers.get('Authorization') ?? ''
+    const userClient = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
+      global: { headers: { Authorization: authHeader } },
+    })
+    const { data: me } = authHeader.startsWith('Bearer ') ? await userClient.auth.getUser() : { data: null }
+    if (!me?.user) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })
+    const { data: caller } = await supabase.from('profiles').select('status').eq('id', me.user.id).maybeSingle()
+    if (caller?.status !== 'active') return new Response(JSON.stringify({ error: 'inactive' }), { status: 403 })
+
     const { data: recipients } = await supabase
       .from('profiles')
       .select('email, full_name')
       .in('role', ['admin', 'administration'])
+      .eq('status', 'active')
 
     if (!recipients || recipients.length === 0) {
       return new Response(JSON.stringify({ ok: true, sent: 0 }), { status: 200 })

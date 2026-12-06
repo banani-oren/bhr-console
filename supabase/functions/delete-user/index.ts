@@ -48,11 +48,11 @@ serve(async (req) => {
     const admin = createClient(supabaseUrl, serviceKey)
     const { data: callerProfile } = await admin
       .from('profiles')
-      .select('role')
+      .select('role, status')
       .eq('id', me.user.id)
       .single()
 
-    if (!callerProfile || callerProfile.role !== 'admin') {
+    if (!callerProfile || callerProfile.role !== 'admin' || callerProfile.status !== 'active') {
       return new Response(
         JSON.stringify({ error: 'Admin role required' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
@@ -66,7 +66,24 @@ serve(async (req) => {
       )
     }
 
-    // Delete profile first (RLS-safe, cascades via FK if any).
+    // Repair 54 (D2): only a user with ZERO linked records may be deleted — anyone else can only be
+    // deactivated. Authoritative server-side check; the delete never relies on cascades (attendance FKs are
+    // ON DELETE RESTRICT, hours_log NO ACTION).
+    const { data: summary, error: sumErr } = await admin.rpc('user_offboarding_summary', { p_user_id: user_id })
+    if (sumErr) {
+      return new Response(
+        JSON.stringify({ error: `בדיקת הרשומות נכשלה: ${sumErr.message}` }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      )
+    }
+    if (Number(summary?.total_records ?? 0) > 0) {
+      return new Response(
+        JSON.stringify({ error: 'למשתמש יש רשומות במערכת — ניתן רק להשבית אותו.', code: 'has_records', record_counts: summary?.record_counts }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      )
+    }
+
+    // Delete profile first (no history can be attached — checked above).
     const { error: profileErr } = await admin.from('profiles').delete().eq('id', user_id)
     if (profileErr) {
       return new Response(
