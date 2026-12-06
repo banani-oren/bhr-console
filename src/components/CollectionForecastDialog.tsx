@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase'
 import { exportSheetsToExcel } from '@/lib/excelExport'
 import { collectionBucket, isPlannedNotBilledBy } from '@/lib/billingEvents'
 import { formatDate } from '@/lib/dates'
+import { jerusalemYearMonth } from '@/lib/finance'
 import type { BillingEventStatus } from '@/lib/types'
 import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
@@ -109,7 +110,10 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
   const monthStart = `${year}-${pad2(month)}-01`
   const lastDay = new Date(year, month, 0).getDate()
   const monthEnd = `${year}-${pad2(month)}-${pad2(lastDay)}`
-  const generatedOn = new Date().toISOString().slice(0, 10)
+  const generatedOn = jerusalemYearMonth().today
+  // Repair 51: for the CURRENT month the overdue cut-off is today (same as the dashboard's "באיחור" = isOverduePayment);
+  // past/future months keep the first day of the selected month so a report stays reproducible.
+  const cutoff = monthStart <= generatedOn && generatedOn <= monthEnd ? generatedOn : monthStart
   // "Started" = the month's first day has arrived — section 6 (שולם בפועל)
   // is meaningless for a month that hasn't begun yet.
   const monthHasStarted = monthStart <= generatedOn
@@ -118,14 +122,14 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
     // Section 2 — צפוי להיגבות בחודש זה: billed (so invoice_date is set —
     // Part B3.2, Repair 19), due_date inside the month.
     const section2Rows = rows.filter(
-      (r) => collectionBucket(r.status) === 'awaiting_payment' && !!r.invoice_date && r.due_date && r.due_date >= monthStart && r.due_date <= monthEnd,
+      (r) => collectionBucket(r.status) === 'awaiting_payment' && !!r.invoice_date && r.due_date && r.due_date >= cutoff && r.due_date <= monthEnd,
     )
     // Section 3 — חובות באיחור (פיגור, Part B3.2): a חשבון עסקה was issued
     // AND its תאריך תשלום צפוי is before the month started. Aging is
     // measured from the SELECTED month's first day (not "today"), so a
     // report for a past month stays reproducible on re-generation.
     const section3Rows = rows.filter(
-      (r) => collectionBucket(r.status) === 'awaiting_payment' && !!r.invoice_date && r.due_date && r.due_date < monthStart,
+      (r) => collectionBucket(r.status) === 'awaiting_payment' && !!r.invoice_date && r.due_date && r.due_date < cutoff,
     )
     // Section 4 — טרם חויב, צפוי לחיוב: open, planned billing_date in or before the month.
     const section4Rows = rows.filter((r) => isPlannedNotBilledBy(r, monthEnd))
@@ -156,7 +160,7 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
     }
 
     const daysOverdue = (dueDate: string) => {
-      const d1 = new Date(`${monthStart}T00:00:00Z`).getTime()
+      const d1 = new Date(`${cutoff}T00:00:00Z`).getTime()
       const d2 = new Date(`${dueDate}T00:00:00Z`).getTime()
       return Math.max(0, Math.round((d1 - d2) / 86400000))
     }
@@ -183,7 +187,7 @@ export default function CollectionForecastDialog({ open, onOpenChange }: Collect
       section6: { rows: section6Rows, total: section6Total },
       headline: section2Total + section3Total,
     }
-  }, [rows, monthStart, monthEnd, monthHasStarted])
+  }, [rows, monthStart, monthEnd, monthHasStarted, cutoff])
 
   const handlePrint = () => {
     const monthLabel = `${HEBREW_MONTHS[month - 1]} ${year}`
