@@ -742,7 +742,8 @@ function AttendanceReport({ today }: { today: string }) {
       </div>
 
       <Card className="p-4" data-testid="report-filters">
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end [&>*]:min-w-0">
+        {/* Repair 53: at 1024 the two dates keep their 150px minimum and the selects shrink + truncate (title tooltip) — nothing overlaps */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(150px,1fr)_minmax(150px,1fr)_auto] gap-3 items-end [&>*]:min-w-0">
           <div className="space-y-1">
             <Label className="text-xs text-purple-700">עובד</Label>
             <Select value={employeeId} onValueChange={(v) => setEmployeeId(v || ALL)}>
