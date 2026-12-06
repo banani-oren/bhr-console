@@ -5,6 +5,7 @@ import { RefreshCw, Trash2 } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import PaperlessEventActions, { type PaperlessLink } from '@/components/PaperlessEventActions'
+import { useReminderStats } from '@/hooks/useReminderStats'
 import { useSaveWatchdog } from '@/hooks/useSaveWatchdog'
 import type {
   BillingEvent,
@@ -1612,6 +1613,12 @@ function BillingEventRow({
     serviceName: string | null
   }
 }) {
+  // Repair 50: read-only "תזכורות תשלום: n · אחרונה dd/MM/yyyy" (admin only; shown when n > 0)
+  const { data: reminderStats } = useReminderStats(paperless.isAdmin)
+  const reminderStat = reminderStats?.get(event.id)
+  const reminderLast = reminderStat?.last
+    ? new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Asia/Jerusalem' }).format(new Date(reminderStat.last))
+    : null
   const [invoiceNumber, setInvoiceNumber] = useState(event.invoice_number ?? '')
   const [invoiceDateInput, setInvoiceDateInput] = useState(event.invoice_date ?? '')
   const [receiptNumber, setReceiptNumber] = useState(event.receipt_number ?? '')
@@ -1824,6 +1831,9 @@ function BillingEventRow({
               />
             </div>
           </div>
+          {paperless.isAdmin && reminderStat && reminderStat.count > 0 && reminderLast && (
+            <p className="text-xs text-muted-foreground" data-testid="reminder-summary">תזכורות תשלום: {reminderStat.count} · אחרונה {reminderLast}</p>
+          )}
           {/* Part B1 (Repair 19, 2026-10-06): תאריך תשלום צפוי moved here from
               the receipt block — it's a property of the חשבון עסקה, computed
               from תאריך ההפקה above. תאריך חיוב מתוכנן (billing_date) no

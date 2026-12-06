@@ -3,7 +3,7 @@
 // "בטל הפקה", and the three dialogs they open. Admin only — renders nothing for anyone else (the server enforces it too).
 import { Fragment, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { FileDown, FilePlus, Ban, Send, SearchCheck } from 'lucide-react'
+import { FileDown, FilePlus, Ban, Send, SearchCheck, BellRing } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
 import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
@@ -11,6 +11,9 @@ import { toAgorot } from '@/lib/finance'
 import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
 import ReleaseIssueDialog from '@/components/ReleaseIssueDialog'
 import SendBillingEmailDialog from '@/components/SendBillingEmailDialog'
+import SendReminderDialog from '@/components/SendReminderDialog'
+import { isReminderEligible } from '@/lib/reminderEmail'
+import { lastReminderText, type ReminderStat } from '@/lib/emailLog'
 import { cn } from '@/lib/utils'
 
 export type PaperlessActionEvent = {
@@ -27,6 +30,10 @@ export type PaperlessActionEvent = {
   paperless_issue_started_at?: string | null
   paperless_pdf_path?: string | null
   paperless_issue_error?: string | null
+  // Repair 50 (reminder eligibility — only read when the host passes `reminder`)
+  invoice_date?: string | null
+  due_date?: string | null
+  payment_date?: string | null
 }
 export type PaperlessActionDeal = {
   client_name: string
@@ -35,10 +42,12 @@ export type PaperlessActionDeal = {
   approved_at?: string | null
   custom_fields?: Record<string, unknown> | null
 }
+/** Repair 50 — entry point 2 (דוחות חיוב row): the client the reminder dialog opens for + the last-reminder stat of THIS event. */
+export type ReminderCtx = { clientId: string | null; today: string; stat?: ReminderStat }
 export type PaperlessLink = { paperless_client_id: string | null; paperless_client_name: string | null; company_id: string | null } | null
 
 export default function PaperlessEventActions({
-  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false,
+  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder,
 }: {
   isAdmin: boolean
   event: PaperlessActionEvent
@@ -51,6 +60,8 @@ export default function PaperlessEventActions({
   onError?: (msg: string | null) => void
   /** true in the deal dialog (room for text labels); false in the narrow table cell (icons + short text). */
   showLabels?: boolean
+  /** Repair 50: when given, an eligible billed row also gets "שלח תזכורת" (admin only; דוחות חיוב passes it). */
+  reminder?: ReminderCtx
 }) {
   const qc = useQueryClient()
   const [pdOpen, setPdOpen] = useState(false)
@@ -59,6 +70,7 @@ export default function PaperlessEventActions({
   const [releaseOpen, setReleaseOpen] = useState(false)
   const [sendOpen, setSendOpen] = useState(false)
   const [sendNumber, setSendNumber] = useState<string | null>(null)
+  const [remindOpen, setRemindOpen] = useState(false)
 
   if (!isAdmin) return null
 
@@ -93,6 +105,8 @@ export default function PaperlessEventActions({
   const releasable = issueStatus === 'issued' || issueStatus === 'unknown' || issueStatus === 'failed' || stale
   const paid = event.status === 'paid' || !!(event.receipt_number ?? '').trim()
   const canSend = hasInvoiceNumber && !!event.paperless_pdf_path
+  const canRemind = !!reminder?.clientId && isReminderEligible({ status: event.status, invoice_number: event.invoice_number, invoice_date: event.invoice_date ?? null, due_date: event.due_date ?? null, payment_date: event.payment_date ?? null, receipt_number: event.receipt_number }, reminder.today)
+  const remindedText = reminder?.stat && reminder.stat.count > 0 ? lastReminderText(reminder.stat) : null
 
   const btn = 'h-6 gap-1 px-1.5 text-[11px]'
   const downloadPdf = async () => {
@@ -145,6 +159,12 @@ export default function PaperlessEventActions({
             <Send className="h-3.5 w-3.5" />{showLabels && 'שלח ללקוח'}
           </Button>
         )}
+        {canRemind && (
+          <Button type="button" size="sm" variant="ghost" onClick={() => setRemindOpen(true)}
+            title="שלח תזכורת תשלום ללקוח" aria-label="שלח תזכורת" data-testid="paperless-remind-btn" className={cn(btn, 'text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
+            <BellRing className="h-3.5 w-3.5" />{showLabels && 'שלח תזכורת'}
+          </Button>
+        )}
         {releasable && (
           <span title={paid ? 'לא ניתן לבטל הפקה של חיוב ששולם' : 'בטל הפקה — שחרר את השורה להפקה חוזרת'} className="inline-block">
             <Button type="button" size="sm" variant="ghost" disabled={paid} onClick={() => setReleaseOpen(true)}
@@ -154,7 +174,11 @@ export default function PaperlessEventActions({
           </span>
         )}
       </div>
+      {remindedText && <div className="mt-0.5 text-[10px] leading-tight text-muted-foreground" data-testid="row-last-reminder">{remindedText}</div>}
 
+      {remindOpen && reminder?.clientId && (
+        <SendReminderDialog open onOpenChange={setRemindOpen} clientId={reminder.clientId} preselectEventId={event.id} onSent={changed} />
+      )}
       {pdOpen && (
         <PaperlessIssueDialog
           open={pdOpen}

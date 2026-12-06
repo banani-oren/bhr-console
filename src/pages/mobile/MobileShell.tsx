@@ -1,6 +1,6 @@
 import { NavLink, Outlet } from 'react-router-dom'
 import BrandLogo from '@/components/BrandLogo'
-import { Clock, CalendarCheck, UserCircle } from 'lucide-react'
+import { Clock, CalendarCheck, UserCircle, LayoutDashboard } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import { cn } from '@/lib/utils'
 
@@ -10,6 +10,8 @@ import { cn } from '@/lib/utils'
 // anything (any navigation to a desktop route bounces straight back to /m).
 export default function MobileShell() {
   const { profile, user } = useAuth()
+  // Repair 50: admin gets a read-only "דשבורד" tab as the FIRST item; everyone else keeps the three tabs.
+  const isAdmin = profile?.role === 'admin'
 
   return (
     <div dir="rtl" className="min-h-[100dvh] flex flex-col bg-gray-50">
@@ -35,7 +37,8 @@ export default function MobileShell() {
         <Outlet />
       </main>
 
-      <nav className="fixed bottom-0 inset-x-0 bg-white border-t grid grid-cols-3 text-sm pb-[env(safe-area-inset-bottom)]">
+      <nav className={cn('fixed bottom-0 inset-x-0 bg-white border-t grid text-sm pb-[env(safe-area-inset-bottom)]', isAdmin ? 'grid-cols-4' : 'grid-cols-3')} data-testid="mobile-nav">
+        {isAdmin && <BottomTab to="/m/dashboard" icon={<LayoutDashboard className="h-6 w-6" />} label="דשבורד" />}
         <BottomTab to="/m/hours" icon={<Clock className="h-6 w-6" />} label="שעות" />
         <BottomTab to="/m/attendance" icon={<CalendarCheck className="h-6 w-6" />} label="נוכחות" />
         <BottomTab to="/m/profile" icon={<UserCircle className="h-6 w-6" />} label="פרופיל" />

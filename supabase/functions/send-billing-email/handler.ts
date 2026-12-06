@@ -74,7 +74,7 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
 
   // double-click guard (a deliberate second send is allowed after a moment)
   const since = new Date(deps.now().getTime() - 30000).toISOString()
-  const { data: recent } = await admin.from('billing_event_emails').select('id').eq('billing_event_id', ev.id).eq('graph_status', 'sent').gte('sent_at', since).limit(1)
+  const { data: recent } = await admin.from('billing_event_emails').select('id').eq('billing_event_id', ev.id).eq('kind', 'invoice').eq('graph_status', 'sent').gte('sent_at', since).limit(1)
   if (recent && recent.length > 0) return fail('too_soon', 'המייל נשלח זה עתה — המתן רגע לפני שליחה נוספת')
 
   // ── the Paperless PDF, from Storage ────────────────────────────────────────
@@ -116,7 +116,7 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     graphStatus = 'failed:network'
   }
 
-  const logRow = { billing_event_id: ev.id, client_id: deal.client_id, to_emails: to, subject, body: text, upsell_key: upsell, graph_status: graphStatus, sent_at: deps.now().toISOString(), sent_by: deps.userId }
+  const logRow = { billing_event_id: ev.id, client_id: deal.client_id, to_emails: to, subject, body: text, upsell_key: upsell, graph_status: graphStatus, sent_at: deps.now().toISOString(), sent_by: deps.userId, kind: 'invoice' }
   const { error: logErr } = await admin.from('billing_event_emails').insert(logRow)
   if (logErr) console.error('billing_event_emails insert failed')
 

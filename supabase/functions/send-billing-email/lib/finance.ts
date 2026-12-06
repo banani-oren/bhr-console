@@ -383,6 +383,12 @@ export function collectionMonth<T extends CollectionMonthEvent>(events: T[], tod
   let T = 0, C = 0, R = 0, Rlate = 0, Rupcoming = 0, E = 0, N = 0, P = 0, O = 0, Wamt = 0, Wcount = 0
   let noDue = 0, noDueCount = 0
   const late: (T & { daysLate: number })[] = []
+  // Repair 49: the event lists behind C / R_upcoming / P / no-due-date, collected in the SAME loop as the
+  // sums, so a drill-down can never disagree with its headline.
+  const paidInT: T[] = []
+  const upcoming: T[] = []
+  const paidMonth: T[] = []
+  const noDueList: T[] = []
   const bucketAg = [0, 0, 0, 0]
 
   for (const e of events) {
@@ -395,16 +401,16 @@ export function collectionMonth<T extends CollectionMonthEvent>(events: T[], tod
     if (e.status === 'to_bill') { Wamt += a; Wcount += 1 }
     if (e.status === 'billed') {
       O += a
-      if (!due) { noDue += a; noDueCount += 1 }
+      if (!due) { noDue += a; noDueCount += 1; noDueList.push(e) }
     }
-    if (paidInMonth) P += a
+    if (paidInMonth) { P += a; paidMonth.push(e) }
 
     // T: invoiced, expected by month end, not settled before the month began.
     const inT = invoiced && !!due && due <= mEnd &&
       (e.status === 'billed' || paidInMonth)
     if (inT) {
       T += a
-      if (paidInMonth) C += a
+      if (paidInMonth) { C += a; paidInT.push(e) }
       else {
         R += a
         if (isLateByDue(e, due!, today)) {
@@ -412,7 +418,7 @@ export function collectionMonth<T extends CollectionMonthEvent>(events: T[], tod
           const daysLate = daysBetween(due!, today)
           late.push({ ...e, daysLate })
           bucketAg[daysLate <= 30 ? 0 : daysLate <= 60 ? 1 : daysLate <= 90 ? 2 : 3] += a
-        } else Rupcoming += a
+        } else { Rupcoming += a; upcoming.push(e) }
       }
     } else if (paidInMonth) {
       if (invoiced && due && due > mEnd) E += a
@@ -428,6 +434,10 @@ export function collectionMonth<T extends CollectionMonthEvent>(events: T[], tod
     W_amount: fromAgorot(Wamt), W_count: Wcount,
     noDueAmount: fromAgorot(noDue), noDueCount,
     lateEvents: late,
+    paidInTEvents: paidInT,
+    upcomingEvents: upcoming,
+    paidMonthEvents: paidMonth,
+    noDueEvents: noDueList,
     agingBuckets: bucketAg.map(fromAgorot) as [number, number, number, number],
   }
 }
@@ -457,15 +467,25 @@ export function paidLastMonths(events: FinanceEvent[], today: string, n = 6) {
 }
 
 /**
+ * Repair 47 (Oren 2026-12-05) — a deal whose placement did not complete. The ONE
+ * predicate: a fallen deal never produces an "expected but not yet billed"
+ * remainder; only its real (non-cancelled) events count in any total.
+ */
+export const isFallenDeal = (t: { placement_status?: string | null } | null | undefined): boolean =>
+  t?.placement_status === 'not_completed'
+
+/**
  * Repair 29 — the part of a deal's סכום חשבונית that has no (non-cancelled)
  * billing event yet: net_invoice_amount − Σ non-cancelled event amounts, in
  * integer agorot, floored at 0. Null/0 net → 0 (nothing was contracted).
  * BillingReports shows a positive remainder as a virtual "טרם חויב" row.
  */
 export function ungeneratedRemainderAgorot(
-  transaction: Pick<FinanceTransaction, 'net_invoice_amount'>,
+  transaction: Pick<FinanceTransaction, 'net_invoice_amount'> & { placement_status?: string | null },
   events: { amount: Numish; status?: string | null }[],
 ): number {
+  // Repair 47: a fallen deal (placement_status = 'not_completed') never has a remainder.
+  if (isFallenDeal(transaction)) return 0
   const net = txInvoiceAgorot(transaction)
   if (net <= 0) return 0
   let billed = 0
@@ -474,6 +494,6 @@ export function ungeneratedRemainderAgorot(
 }
 
 export const ungeneratedRemainder = (
-  transaction: Pick<FinanceTransaction, 'net_invoice_amount'>,
+  transaction: Pick<FinanceTransaction, 'net_invoice_amount'> & { placement_status?: string | null },
   events: { amount: Numish; status?: string | null }[],
 ) => fromAgorot(ungeneratedRemainderAgorot(transaction, events))

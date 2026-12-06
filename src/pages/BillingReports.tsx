@@ -28,6 +28,7 @@ import ClientPicker from '@/components/ClientPicker'
 import CollectionForecastDialog from '@/components/CollectionForecastDialog'
 import TransactionDialog from '@/components/TransactionDialog'
 import PaperlessEventActions from '@/components/PaperlessEventActions'
+import { useReminderStats } from '@/hooks/useReminderStats'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -72,6 +73,8 @@ type DealWithEvents = Transaction & { billing_events: { amount: number | string;
 type PaperlessClientLink = { id: string; name: string; company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
 type PaperlessRowCtx = {
   isAdmin: boolean
+  /** Repair 50: the client + last-reminder stat of this event, for the "שלח תזכורת" row action */
+  reminder: { clientId: string | null; today: string; stat?: { count: number; last: string | null } }
   link: PaperlessClientLink | null
   siblings: { amount: number | string; status: string; advance_applied?: number | string | null }[]
   serviceName: string | null
@@ -223,8 +226,10 @@ export default function BillingReports() {
   const linkByClient = useMemo(() => new Map(clientLinks.map((c) => [c.id, c])), [clientLinks])
   const dealById = useMemo(() => new Map(deals.map((d) => [d.id, d])), [deals])
   const serviceNameById = useMemo(() => new Map(serviceTypes.map((t) => [t.id, t.name])), [serviceTypes])
+  const { data: reminderStats } = useReminderStats(isAdmin)
   const paperlessCtx = (e: EventWithTxn): PaperlessRowCtx => ({
     isAdmin,
+    reminder: { clientId: e.transactions.client_id ?? null, today, stat: reminderStats?.get(e.id) },
     link: e.transactions.client_id ? linkByClient.get(e.transactions.client_id) ?? null : null,
     siblings: dealById.get(e.transaction_id)?.billing_events ?? [],
     serviceName: e.transactions.service_type_id ? serviceNameById.get(e.transactions.service_type_id) ?? null : null,
@@ -955,6 +960,7 @@ function BillingEventDashRow({
           serviceName={paperless.serviceName}
           onChanged={onChanged}
           onError={setRowError}
+          reminder={paperless.reminder}
         />
       </TableCell>
       <TableCell className={CELL}>

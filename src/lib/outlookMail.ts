@@ -72,3 +72,13 @@ export const OUTLOOK_ERROR_TEXT: Record<string, string> = {
   store: 'שגיאה בשמירת החיבור — נסה שוב',
   server: 'שגיאה בשרת — נסה שוב',
 }
+
+// Repair 50 — one payment reminder per client (admin only; the server re-validates everything and builds subject + attachments).
+export type ReminderSendResult = { sent: true; logged: boolean; count: number; attached: number; to: string[] }
+export const sendPaymentReminder = (body: {
+  client_id: string
+  event_ids: string[]
+  to: string[]
+  body: string
+  level: 1 | 2
+}) => callFn<ReminderSendResult>('send-payment-reminder', body, 120000)

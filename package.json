@@ -12,6 +12,7 @@
     "sync:edge": "node scripts/sync-edge-shared.mjs",
     "deploy:edge": "node scripts/deploy-edge.mjs",
     "test:calendar": "node scripts/test-il-calendar.mjs",
+    "test:reminder": "node scripts/test-reminder.mjs",
     "test:bonus-bar": "node scripts/test-bonus-bar.mjs",
     "check:contrast": "node scripts/check-bonus-contrast.mjs"
   },

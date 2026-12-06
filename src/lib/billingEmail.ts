@@ -70,7 +70,7 @@ export function firstName(contact: string | null | undefined): string {
   return (contact ?? '').trim().split(/\s+/)[0] ?? ''
 }
 
-const SIGNATURE = 'תודה,\nאורן בנני\nBANANI HR | 052-2331135 | oren@banani-hr.com'
+export const SIGNATURE = 'תודה,\nאורן בנני\nBANANI HR | 052-2331135 | oren@banani-hr.com'
 
 export function buildBody(p: {
   variant: BodyVariant

@@ -18,6 +18,7 @@ import { loadBillingReport } from '@/lib/billingReport'
 import { generateBillingReportPdf } from '@/lib/billingReportPdf'
 import { bytesToBase64, sendBillingEmail } from '@/lib/outlookMail'
 import { ConnectOutlookButton, useMailConnection } from '@/components/OutlookConnectionSection'
+import { fetchLastInvoiceSend, fetchLastUpsell } from '@/lib/emailLog'
 
 export type SendDialogEvent = {
   id: string
@@ -44,28 +45,25 @@ const dmy = (iso: string) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', 
 async function loadContext(ev: SendDialogEvent): Promise<Loaded> {
   const { data: deal, error: dErr } = await supabase.from('transactions').select('client_id, position_name, candidate_name').eq('id', ev.transaction_id).single()
   if (dErr || !deal) throw new Error('deal')
-  const [{ data: client }, { data: sibs }, { data: sentRows }] = await Promise.all([
+  const [{ data: client }, { data: sibs }, lastSentAt] = await Promise.all([
     deal.client_id ? supabase.from('clients').select('name, contact_name, email, paperless_client_id').eq('id', deal.client_id).maybeSingle() : Promise.resolve({ data: null }),
     supabase.from('billing_events').select('id, event_index, amount, advance_applied, status').eq('transaction_id', ev.transaction_id),
-    supabase.from('billing_event_emails').select('sent_at').eq('billing_event_id', ev.id).eq('graph_status', 'sent').order('sent_at', { ascending: false }).limit(1),
+    fetchLastInvoiceSend(supabase, ev.id), // Repair 50: invoice e-mails only — a payment reminder is not "נשלח כבר"
   ])
   let paperlessEmail: string | null = null
   if (client?.paperless_client_id) {
     const { data: pc } = await supabase.from('paperless_clients').select('email').eq('sid', client.paperless_client_id).maybeSingle()
     paperlessEmail = pc?.email ?? null
   }
-  let lastUpsell: Loaded['lastUpsell'] = null
-  if (deal.client_id) {
-    const { data: up } = await supabase.from('billing_event_emails').select('upsell_key, sent_at').eq('client_id', deal.client_id).eq('graph_status', 'sent').not('upsell_key', 'is', null).order('sent_at', { ascending: false }).limit(1)
-    if (up && up[0]) lastUpsell = { key: up[0].upsell_key as UpsellKey, sentAt: up[0].sent_at }
-  }
+  // Repair 50: kind='invoice' only (src/lib/emailLog.ts) — reminders never count toward the 60-day upsell rule.
+  const lastUpsell: Loaded['lastUpsell'] = deal.client_id ? await fetchLastUpsell(supabase, deal.client_id) : null
   return {
     contact: client?.contact_name ?? null,
     positionName: deal.position_name ?? '',
     candidateName: deal.candidate_name ?? '',
     recipients: dedupeEmails([...splitEmails(client?.email), ...splitEmails(paperlessEmail)]),
     siblings: (sibs ?? []) as Loaded['siblings'],
-    lastSentAt: sentRows && sentRows[0] ? sentRows[0].sent_at : null,
+    lastSentAt,
     lastUpsell,
   }
 }

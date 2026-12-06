@@ -23,7 +23,9 @@ import MobileLanding from '@/pages/mobile/MobileLanding'
 import MobileHours from '@/pages/mobile/MobileHours'
 import MobileAttendance from '@/pages/mobile/MobileAttendance'
 import MobileProfile from '@/pages/mobile/MobileProfile'
+import MobileDashboard from '@/pages/mobile/MobileDashboard'
 import MobileAutoRoute from '@/components/MobileAutoRoute'
+import { useAuth } from '@/lib/auth'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -33,6 +35,12 @@ const queryClient = new QueryClient({
     },
   },
 })
+
+// Repair 50: `/m` for an admin opens on the read-only dashboard; everyone else keeps the section picker unchanged.
+function MobileIndex() {
+  const { profile } = useAuth()
+  return profile?.role === 'admin' ? <Navigate to="/m/dashboard" replace /> : <MobileLanding />
+}
 
 export default function App() {
   return (
@@ -159,7 +167,8 @@ export default function App() {
                 </RequireRole>
               }
             />
-            {/* Mobile is scoped to hours + attendance + profile only. `/m`
+            {/* Mobile is hours + attendance + profile for every role; admin additionally gets the read-only
+                /m/dashboard (Repair 50). No other admin surface on mobile. `/m`
                 itself renders the landing page with zero chrome (no
                 MobileShell header/bottom-nav); the section routes below nest
                 inside MobileShell for the shared header + bottom nav.
@@ -172,8 +181,10 @@ export default function App() {
                 </RequireRole>
               }
             >
-              <Route index element={<MobileLanding />} />
+              <Route index element={<MobileIndex />} />
               <Route element={<MobileShell />}>
+                {/* Repair 50: admin-only, read-only. MobileDashboard redirects every other role to /m. */}
+                <Route path="dashboard" element={<MobileDashboard />} />
                 <Route path="hours" element={<MobileHours />} />
                 <Route path="attendance" element={<MobileAttendance />} />
                 <Route path="profile" element={<MobileProfile />} />

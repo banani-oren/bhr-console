@@ -2,6 +2,9 @@
 // RTL dialog, sortable columns, totals row, optional grouping by client (amount · count · oldest days late),
 // client name → /clients, "פתח עסקה" → the deal opens in place (TransactionDialog, owned by the host).
 // Amounts are integer agorot; shekels appear only at render (fromAgorot / Intl).
+// Repair 50: `readOnly` = the admin's /m/dashboard — a full-height sheet of cards, NO write and NO navigation of any kind
+// (no "פתח עסקה", no "הפק" action column, no client link to /clients, no "פתח בדוחות חיוב", no group action).
+// `groupAction` (desktop) renders a per-client action in the group header (the payment-reminder button).
 import { useMemo, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -78,8 +81,10 @@ function cellValue(i: DrillItem, key: string): unknown {
 
 type Group = { key: string; client: string; clientId: string | null; items: DrillItem[]; amount: number; amount2: number; count: number; oldest: number | null }
 
+export type GroupInfo = { clientId: string | null; client: string; items: DrillItem[] }
+
 export default function DrillDownDialog({
-  spec, loading = false, error = null, onClose, onOpenDeal,
+  spec, loading = false, error = null, onClose, onOpenDeal, readOnly = false, groupAction,
 }: {
   spec: DrillSpec | null
   loading?: boolean
@@ -87,6 +92,10 @@ export default function DrillDownDialog({
   onClose: () => void
   /** Opens the deal in place. The host closes this dialog first and reopens it when the deal closes. */
   onOpenDeal: (dealId: string) => void
+  /** Repair 50: the mobile, view-only variant (full-height sheet, plain text, no actions or links). */
+  readOnly?: boolean
+  /** Repair 50 (desktop only): an action rendered in each client group header (group-by-client lists). */
+  groupAction?: (g: GroupInfo) => ReactNode
 }) {
   const [sort, setSort] = useState<SortState>({ key: 'amount', dir: 'desc' })
   const [lastSpecId, setLastSpecId] = useState<string | null>(null)
@@ -97,7 +106,8 @@ export default function DrillDownDialog({
   }
 
   const items = spec?.items ?? []
-  const hasA2 = !!spec?.columns.some((c) => c.key === 'amount2')
+  const columns = useMemo(() => (spec ? (readOnly ? spec.columns.filter((c) => c.key !== 'action') : spec.columns) : []), [spec, readOnly])
+  const hasA2 = !!columns.some((c) => c.key === 'amount2')
   const totalAmount = useMemo(() => items.reduce((s, i) => s + i.amount, 0), [items])
   const totalAmount2 = useMemo(() => items.reduce((s, i) => s + (i.amount2 ?? 0), 0), [items])
 
@@ -125,11 +135,12 @@ export default function DrillDownDialog({
 
   const toggle = (k: string) => setSort((p) => toggleSortKey(p, k))
   const open = spec != null
-  const showLate = !!spec?.columns.some((c) => c.key === 'late')
+  const showLate = !!columns.some((c) => c.key === 'late')
 
   const renderCell = (c: DrillColumn, i: DrillItem) => {
     switch (c.key) {
       case 'client':
+        if (readOnly) return <span className="font-medium" data-testid="drill-client-text">{i.client}</span>
         return (
           <div className="min-w-0">
             <Link to={`/clients?q=${encodeURIComponent(i.client)}`} onClick={onClose} className="font-medium text-purple-700 hover:underline" data-testid="drill-client-link">{i.client}</Link>
@@ -156,15 +167,22 @@ export default function DrillDownDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent dir="rtl" className="w-[min(1100px,calc(100vw-4rem))] sm:max-w-[min(1100px,calc(100vw-4rem))]" data-testid="drilldown-dialog">
-        <DialogHeader>
+      <DialogContent
+        dir="rtl"
+        className={readOnly
+          ? 'top-0 left-0 h-[100dvh] w-screen max-w-none translate-x-0 translate-y-0 grid-rows-[auto_1fr_auto] gap-2 rounded-none p-0 sm:max-w-none [&>[data-slot=dialog-close]]:top-3'
+          : 'w-[min(1100px,calc(100vw-4rem))] sm:max-w-[min(1100px,calc(100vw-4rem))]'}
+        data-testid="drilldown-dialog"
+        data-variant={readOnly ? 'sheet' : 'dialog'}
+      >
+        <DialogHeader className={readOnly ? 'px-4 pt-4' : undefined}>
           <DialogTitle data-testid="drill-title">{spec?.title}</DialogTitle>
           <DialogDescription data-testid="drill-subtitle">
             {loading ? 'טוען…' : error ? '' : `${items.length} פריטים · ${money(totalAmount)}${spec?.subtitle ? ' · ' + spec.subtitle : ''}`}
           </DialogDescription>
         </DialogHeader>
 
-        {spec?.link && (
+        {spec?.link && !readOnly && (
           <div className="-mt-2">
             <Link to={spec.link.to} onClick={onClose} className="text-sm text-purple-700 hover:underline" data-testid="drill-link">{spec.link.label}</Link>
           </div>
@@ -176,12 +194,18 @@ export default function DrillDownDialog({
           <p className="py-8 text-center text-sm text-muted-foreground" data-testid="drill-loading">טוען נתונים…</p>
         ) : items.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground" data-testid="drill-empty">אין פריטים</p>
+        ) : readOnly ? (
+          <SheetBody
+            spec={spec!} columns={columns} groups={groups} flat={flat} sort={sort} onSort={(k) => setSort((p) => ({ key: k, dir: p.key === k ? p.dir : (k === 'client' || k === 'due' || k === 'planned' || k === 'paid' || k === 'date') ? 'asc' : 'desc' }))}
+            onToggleDir={() => setSort((p) => ({ ...p, dir: p.dir === 'asc' ? 'desc' : 'asc' }))}
+            totalAmount={totalAmount} totalAmount2={totalAmount2} hasA2={hasA2} showLate={showLate} count={items.length}
+          />
         ) : (
           <div className="max-h-[70vh] overflow-y-auto [&_[data-slot=table-container]]:overflow-visible">
             <Table>
               <TableHeader className="[&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-background">
                 <TableRow>
-                  {spec!.columns.map((c) => {
+                  {columns.map((c) => {
                     const sortKey = spec!.groupByClient
                       ? (c.key === 'client' ? 'client' : c.key === 'amount' ? 'amount' : c.key === 'late' ? 'late' : null)
                       : (c.key === 'action' ? null : c.key)
@@ -197,11 +221,11 @@ export default function DrillDownDialog({
               <TableBody>
                 {spec!.groupByClient
                   ? groups.map((g) => (
-                    <GroupRows key={g.key} g={g} spec={spec!} renderCell={renderCell} showLate={showLate} onClose={onClose} onOpenDeal={onOpenDeal} />
+                    <GroupRows key={g.key} g={g} spec={spec!} renderCell={renderCell} showLate={showLate} onClose={onClose} onOpenDeal={onOpenDeal} groupAction={groupAction} />
                   ))
                   : flat.map((i) => (
                     <TableRow key={i.id} data-testid="drill-row">
-                      {spec!.columns.map((c) => (
+                      {columns.map((c) => (
                         <TableCell key={c.key} className={cn('align-top', NUMERIC.includes(c.key) && 'text-right')}>{renderCell(c, i)}</TableCell>
                       ))}
                     </TableRow>
@@ -209,7 +233,7 @@ export default function DrillDownDialog({
               </TableBody>
               <TableFooter>
                 <TableRow className="bg-muted/50 font-semibold" data-testid="drill-totals">
-                  {spec!.columns.map((c, idx) => (
+                  {columns.map((c, idx) => (
                     <TableCell key={c.key} className="text-right">
                       {idx === 0 ? `${spec!.totalLabel ?? 'סה״כ'} (${items.length})` : c.key === 'amount' ? money(totalAmount) : c.key === 'amount2' && hasA2 ? money(totalAmount2) : ''}
                     </TableCell>
@@ -225,7 +249,7 @@ export default function DrillDownDialog({
 }
 
 function GroupRows({
-  g, spec, renderCell, showLate, onClose, onOpenDeal,
+  g, spec, renderCell, showLate, onClose, onOpenDeal, groupAction,
 }: {
   g: Group
   spec: DrillSpec
@@ -233,6 +257,7 @@ function GroupRows({
   showLate: boolean
   onClose: () => void
   onOpenDeal: (dealId: string) => void
+  groupAction?: (g: GroupInfo) => ReactNode
 }) {
   const span = spec.columns.length
   const amountIdx = spec.columns.findIndex((c) => c.key === 'amount')
@@ -244,6 +269,7 @@ function GroupRows({
           <span className="mr-2 text-xs font-normal text-muted-foreground">
             {g.count} {g.count === 1 ? 'חיוב' : 'חיובים'}{showLate && g.oldest != null ? ` · הוותיק ביותר ${g.oldest} ימי איחור` : ''}
           </span>
+          {groupAction && <span className="mr-3 inline-flex align-middle" data-testid="drill-group-action">{groupAction({ clientId: g.clientId, client: g.client, items: g.items })}</span>}
         </TableCell>
         <TableCell className="font-semibold whitespace-nowrap">{money(g.amount)}</TableCell>
         {span - amountIdx - 1 > 0 && <TableCell colSpan={span - amountIdx - 1} />}
@@ -267,4 +293,110 @@ function GroupDealLink({ i, onOpenDeal }: { i: DrillItem; onOpenDeal: (dealId: s
     <button type="button" onClick={() => onOpenDeal(i.dealId!)} data-testid="drill-open-deal"
       className="text-[11px] text-purple-600 hover:underline cursor-pointer" aria-label={`פתח את העסקה של ${i.client}`}>פתח עסקה</button>
   ) : <span className="text-muted-foreground">—</span>
+}
+
+// ── Repair 50: the view-only mobile sheet (cards instead of a wide table; no horizontal scroll at 375px) ──
+function SheetBody({
+  spec, columns, groups, flat, sort, onSort, onToggleDir, totalAmount, totalAmount2, hasA2, showLate, count,
+}: {
+  spec: DrillSpec
+  columns: DrillColumn[]
+  groups: Group[]
+  flat: DrillItem[]
+  sort: SortState
+  onSort: (key: string) => void
+  onToggleDir: () => void
+  totalAmount: number
+  totalAmount2: number
+  hasA2: boolean
+  showLate: boolean
+  count: number
+}) {
+  const sortable = spec.groupByClient
+    ? columns.filter((c) => c.key === 'client' || c.key === 'amount' || c.key === 'late')
+    : columns
+  const a1 = columns.find((c) => c.key === 'amount')
+  const a2 = columns.find((c) => c.key === 'amount2')
+  // label: value pairs under the client/description/amount head of a card
+  const meta = (i: DrillItem) => columns.filter((c) => !['client', 'desc', 'amount', 'amount2', 'action'].includes(c.key)).map((c) => {
+    const v = cellValue(i, c.key)
+    const text = c.key === 'invoice' ? (i.invoice || '—')
+      : c.key === 'late' ? (i.late != null ? String(i.late) : '—')
+      : c.key === 'text' ? (i.text || '—')
+      : dmy(v as string | null)
+    return { key: c.key, label: c.label, text, red: c.key === 'late' && i.late != null }
+  })
+  const card = (i: DrillItem, showClient: boolean) => (
+    <li key={i.id} className="rounded-lg border bg-background p-3" data-testid="drill-row">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          {showClient && <p className="font-medium" data-testid="drill-client-text">{i.client}</p>}
+          {i.desc && <p className="text-xs text-muted-foreground whitespace-normal break-words">{i.desc}</p>}
+        </div>
+        <div className="shrink-0 text-left">
+          <p className="font-semibold whitespace-nowrap">{money(i.amount)}</p>
+          {hasA2 && a2 && <p className="text-xs text-muted-foreground whitespace-nowrap">{i.amount2 != null ? money(i.amount2) : '—'}</p>}
+        </div>
+      </div>
+      {meta(i).length > 0 && (
+        <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+          {meta(i).map((m) => (
+            <div key={m.key} className="min-w-0">
+              <dt className="text-muted-foreground">{m.label}</dt>
+              <dd className={cn('whitespace-normal break-words', m.red && 'text-red-600')} dir={m.key === 'late' || m.key === 'text' ? undefined : 'ltr'} style={{ textAlign: 'right' }}>{m.text}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </li>
+  )
+  return (
+    <>
+      <div className="min-h-0 overflow-y-auto px-4 pb-2" data-testid="drill-scroll">
+        <div className="mb-3 flex items-center gap-2 text-xs">
+          <label className="text-muted-foreground" htmlFor="drill-sort">מיון לפי</label>
+          <select
+            id="drill-sort" data-testid="drill-sort" value={sort.key} onChange={(e) => onSort(e.target.value)}
+            className="h-8 min-w-0 flex-1 rounded-md border bg-background px-2 text-sm"
+          >
+            {sortable.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+          </select>
+          <button type="button" onClick={onToggleDir} data-testid="drill-sort-dir" aria-label="הפוך סדר מיון" className="h-8 rounded-md border px-3 text-sm">
+            {sort.dir === 'asc' ? 'עולה ↑' : 'יורד ↓'}
+          </button>
+        </div>
+        {spec.groupByClient ? (
+          <div className="space-y-4">
+            {groups.map((g) => (
+              <section key={g.key} data-testid="drill-group">
+                <div className="mb-1.5 flex items-baseline justify-between gap-2 rounded-md bg-purple-50/70 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-purple-900" data-testid="drill-client-text">{g.client}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {g.count} {g.count === 1 ? 'חיוב' : 'חיובים'}{showLate && g.oldest != null ? ` · הוותיק ביותר ${g.oldest} ימי איחור` : ''}
+                    </p>
+                  </div>
+                  <p className="shrink-0 font-semibold whitespace-nowrap">{money(g.amount)}</p>
+                </div>
+                <ul className="space-y-2">{g.items.map((i) => card(i, false))}</ul>
+              </section>
+            ))}
+          </div>
+        ) : (
+          <ul className="space-y-2">{flat.map((i) => card(i, true))}</ul>
+        )}
+      </div>
+      <div className="border-t bg-muted px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] font-semibold" data-testid="drill-totals">
+        <div className="flex items-center justify-between gap-2">
+          <span>{spec.totalLabel ?? 'סה״כ'} ({count})</span>
+          <span className="whitespace-nowrap">{a1 ? money(totalAmount) : ''}</span>
+        </div>
+        {hasA2 && a2 && (
+          <div className="mt-0.5 flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
+            <span>{a2.label}</span><span className="whitespace-nowrap">{money(totalAmount2)}</span>
+          </div>
+        )}
+      </div>
+    </>
+  )
 }

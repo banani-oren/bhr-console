@@ -18,6 +18,8 @@ const targets = {
   'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
   // Repair 46: the send flow marks the row with the same patch builder and shares the e-mail rules.
   'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail'],
+  // Repair 50: payment reminders — the eligibility rule (isOverduePayment + 3 working days) and the fixed texts.
+  'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail'],
 }
 
 const rewrite = (src) =>
@@ -48,6 +50,8 @@ const sharedTargets = {
   // Repair 46
   'ms-oauth-start': ['tokenCrypto', 'msGraph', 'msOauth'], 'ms-oauth-callback': ['tokenCrypto', 'msGraph', 'msOauth'],
   'send-billing-email': ['tokenCrypto', 'msGraph'],
+  // Repair 50
+  'send-payment-reminder': ['tokenCrypto', 'msGraph'],
 }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')

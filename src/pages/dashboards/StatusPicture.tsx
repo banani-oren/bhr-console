@@ -1,7 +1,9 @@
 // Repair 49 — "תמונת מצב": the admin dashboard's top section. Every number is a button that opens the list behind it
 // (DrillDownDialog). All figures come from src/lib/statusPicture.ts (finance.ts / collectionMonth underneath);
 // nothing here sums money. Admin only (the AdminDashboard is only ever rendered for an admin, and it is re-checked here).
-import { useMemo, useState } from 'react'
+// Repair 50: `variant="mobile"` = the admin's read-only /m/dashboard — SAME load() + buildPicture(), tiles one per row, the drill-down
+// opens as a full-height sheet and NOTHING writes or navigates (no הפק, no פתח עסקה, no reminder button, no /clients or /billing-reports link).
+import { createContext, useContext, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Camera, Loader2 } from 'lucide-react'
@@ -15,7 +17,11 @@ import {
   buildPicture, HE_MONTH,
   type PicClient, type PicDeal, type PicEvent, type PicHours, type PicItem,
 } from '@/lib/statusPicture'
-import DrillDownDialog, { money, type DrillColumn, type DrillSpec } from '@/components/DrillDownDialog'
+import DrillDownDialog, { money, type DrillColumn, type DrillSpec, type GroupInfo } from '@/components/DrillDownDialog'
+import SendReminderDialog from '@/components/SendReminderDialog'
+import { useReminderStats } from '@/hooks/useReminderStats'
+import { lastReminderText } from '@/lib/emailLog'
+import { isReminderEligible, reminderPossibleFrom } from '@/lib/reminderEmail'
 import PaperlessEventActions, { type PaperlessLink } from '@/components/PaperlessEventActions'
 import TransactionDialog from '@/components/TransactionDialog'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -32,6 +38,7 @@ type Loaded = {
 }
 
 const QUERY_KEY = ['status-picture']
+const MobileCtx = createContext(false)
 
 async function load(month: number, year: number): Promise<Loaded> {
   // ONE batch of five selects (no per-row queries). Admin RLS reads everything here.
@@ -64,6 +71,7 @@ function Metric({
   disabled?: boolean
   compact?: boolean
 }) {
+  const mobile = useContext(MobileCtx)
   const color = tone === 'good' ? 'text-emerald-700' : tone === 'warn' ? 'text-amber-700' : tone === 'bad' ? 'text-red-600' : 'text-foreground'
   return (
     <button
@@ -72,7 +80,8 @@ function Metric({
       disabled={disabled || !onClick}
       data-testid={testid}
       className={cn(
-        'flex min-w-[9.5rem] max-w-[22rem] flex-1 flex-col items-start gap-0.5 rounded-lg border border-border bg-background px-3 py-2 text-right transition-colors',
+        'flex flex-col items-start gap-0.5 rounded-lg border border-border bg-background px-3 py-2 text-right transition-colors',
+        mobile ? 'w-full min-w-0' : 'min-w-[9.5rem] max-w-[22rem] flex-1',
         onClick && !disabled ? 'cursor-pointer hover:border-purple-300 hover:bg-purple-50/50' : 'cursor-default',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400',
       )}
@@ -85,13 +94,14 @@ function Metric({
 }
 
 function Row({ title, hint, children, testid }: { title: string; hint?: string; children: React.ReactNode; testid: string }) {
+  const mobile = useContext(MobileCtx)
   return (
     <div className="grid grid-cols-1 gap-2 border-t border-border/60 py-3 first:border-t-0 lg:grid-cols-[11rem_1fr]" data-testid={testid}>
       <div>
         <p className="text-sm font-semibold text-foreground">{title}</p>
         {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
       </div>
-      <div className="flex flex-wrap gap-2">{children}</div>
+      <div className={mobile ? 'flex flex-col gap-2' : 'flex flex-wrap gap-2'}>{children}</div>
     </div>
   )
 }
@@ -137,6 +147,7 @@ const COLS = {
 // bonus.ts engine and the SAME query keys as BonusWidget / the Bonuses page, so nothing extra is fetched.
 function BonusLine() {
   const navigate = useNavigate()
+  const mobile = useContext(MobileCtx)
   const todayKey = currentMonthKey()
   const { data: profiles = [] } = useQuery<Profile[]>({
     queryKey: ['profiles-with-bonus'],
@@ -157,13 +168,14 @@ function BonusLine() {
   return (
     <>
       {rows.map((r) => (
-        <Metric key={r.id} label={r.name} value={ILS0.format(r.actual)} sub={`בפועל · תחזית ${ILS0.format(r.forecast)}`} onClick={() => navigate('/bonuses')} testid={`m-bonus-${r.id}`} />
+        <Metric key={r.id} label={r.name} value={ILS0.format(r.actual)} sub={`בפועל · תחזית ${ILS0.format(r.forecast)}`} onClick={mobile ? undefined : () => navigate('/bonuses')} testid={`m-bonus-${r.id}`} />
       ))}
     </>
   )
 }
 
-export default function StatusPicture() {
+export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desktop' | 'mobile' }) {
+  const mobile = variant === 'mobile'
   const { profile } = useAuth()
   const qc = useQueryClient()
   const isAdmin = profile?.role === 'admin'
@@ -171,6 +183,8 @@ export default function StatusPicture() {
   const [drillKey, setDrillKey] = useState<string | null>(null)
   const [returnKey, setReturnKey] = useState<string | null>(null)
   const [dealOpen, setDealOpen] = useState<(PicDeal & Transaction) | null>(null)
+  const [reminderClient, setReminderClient] = useState<string | null>(null)
+  const { data: reminderStats } = useReminderStats(isAdmin && !mobile)
 
   const { data, isLoading, isError, refetch, isFetching } = useQuery<Loaded>({
     queryKey: [...QUERY_KEY, today],
@@ -235,10 +249,15 @@ export default function StatusPicture() {
       }
       case 'r2': return { id: key, title: 'נותר לגבות החודש', subtitle: 'חויב, טרם שולם, תאריך הפירעון עוד לא עבר', columns: COLS.open, items: r.row2.items, groupByClient: true }
       case 'r3': return {
-        id: key, title: 'באיחור', subtitle: 'חויב, תאריך הפירעון עבר, טרם שולם', columns: COLS.late, items: r.row3.items, groupByClient: true,
+        id: key, title: 'באיחור', subtitle: 'חויב, תאריך הפירעון עבר, טרם שולם', columns: COLS.late, groupByClient: true,
+        // Repair 50: "תזכורת אחרונה: dd/MM/yyyy (n)" under the description once a reminder was sent (desktop only)
+        items: mobile ? r.row3.items : r.row3.items.map((i) => {
+          const st = reminderStats?.get(i.id)
+          return st && st.count > 0 ? { ...i, desc: [i.desc, lastReminderText(st)].filter(Boolean).join(' · ') } : i
+        }),
         link: { label: 'פתח בדוחות חיוב', to: '/billing-reports?bill=overdue' },
       }
-      case 'r4': return { id: key, title: 'לחייב עכשיו', subtitle: 'מאושר, תאריך החיוב המתוכנן הגיע, טרם הופק חשבון עסקה', columns: COLS.tBill, items: r.row4.items.map((i) => ({ ...i, action: actionFor(i) })) }
+      case 'r4': return { id: key, title: 'לחייב עכשיו', subtitle: 'מאושר, תאריך החיוב המתוכנן הגיע, טרם הופק חשבון עסקה', columns: COLS.tBill, items: r.row4.items.map((i) => ({ ...i, action: mobile ? null : actionFor(i) })) }
       case 'r4rem': return { id: key, title: 'יתרות שטרם נוצר להן חיוב', subtitle: 'סכום העסקה פחות חיובים קיימים — אין עדיין אירוע חיוב', columns: COLS.rem, items: r.row4.remainder }
       case 'm1': case 'm2': case 'm3': {
         const m = r.row5.months[Number(key[1]) - 1]
@@ -263,9 +282,27 @@ export default function StatusPicture() {
   }
   const drill = (k: string) => () => setDrillKey(k)
 
+  // Repair 50 entry point 1: per-client reminder action in the באיחור drill (desktop, group-by-client view).
+  const reminderGroupAction = (g: GroupInfo) => {
+    const evs = g.items.map((i) => (i as PicItem).event).filter((e): e is PicEvent => !!e)
+    const eligible = evs.filter((e) => isReminderEligible(e, today))
+    if (eligible.length > 0 && g.clientId) {
+      return (
+        <Button type="button" size="sm" variant="outline" className="h-6 border-purple-300 px-2 text-[11px] text-purple-700 hover:bg-purple-50" data-testid="drill-remind-btn"
+          onClick={() => { setReturnKey(drillKey); setDrillKey(null); setReminderClient(g.clientId) }}>
+          שלח תזכורת
+        </Button>
+      )
+    }
+    const froms = evs.map((e) => reminderPossibleFrom(e, today)).filter((x): x is string => !!x).sort()
+    return froms.length > 0
+      ? <span className="text-[11px] font-normal text-muted-foreground" data-testid="drill-remind-later">תזכורת אפשרית מ-{froms[0].slice(8, 10)}/{froms[0].slice(5, 7)}</span>
+      : null
+  }
+
   return (
-    <>
-      <Card data-testid="status-picture">
+    <MobileCtx.Provider value={mobile}>
+      <Card data-testid="status-picture" data-variant={variant}>
         <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0 pb-2">
           <CardTitle className="flex items-center gap-2 text-base font-semibold">
             <Camera className="h-4 w-4 text-purple-600" />
@@ -301,9 +338,11 @@ export default function StatusPicture() {
 
               <Row title="באיחור" hint="חויב, עבר מועד הפירעון, טרם שולם" testid="row-late">
                 <Metric label="סה״כ באיחור" value={money(pic.row3.total)} sub={`${pic.row3.clients} לקוחות · ${pic.row3.items.length} חיובים`} tone={pic.row3.total > 0 ? 'bad' : 'default'} onClick={drill('r3')} testid="m-r3" />
-                <div className="flex items-end pb-1">
-                  <Link to="/billing-reports?bill=overdue" className="text-xs text-purple-700 hover:underline" data-testid="late-open-reports">פתח בדוחות חיוב</Link>
-                </div>
+                {!mobile && (
+                  <div className="flex items-end pb-1">
+                    <Link to="/billing-reports?bill=overdue" className="text-xs text-purple-700 hover:underline" data-testid="late-open-reports">פתח בדוחות חיוב</Link>
+                  </div>
+                )}
               </Row>
 
               <Row title="לחייב עכשיו" hint="מאושר, הגיע מועד החיוב, ללא חשבון עסקה" testid="row-tobill">
@@ -342,8 +381,26 @@ export default function StatusPicture() {
         </CardContent>
       </Card>
 
-      <DrillDownDialog spec={spec} onClose={() => setDrillKey(null)} onOpenDeal={openDeal} />
+      <DrillDownDialog
+        spec={spec} onClose={() => setDrillKey(null)} onOpenDeal={openDeal}
+        readOnly={mobile} groupAction={mobile || drillKey !== 'r3' ? undefined : reminderGroupAction}
+      />
 
+      {!mobile && reminderClient && (
+        <SendReminderDialog
+          open
+          clientId={reminderClient}
+          onOpenChange={(o) => {
+            if (!o) {
+              setReminderClient(null)
+              if (returnKey) { setDrillKey(returnKey); setReturnKey(null) }
+            }
+          }}
+          onSent={refresh}
+        />
+      )}
+
+      {!mobile && (
       <TransactionDialog
         open={!!dealOpen}
         onOpenChange={(o) => {
@@ -356,6 +413,7 @@ export default function StatusPicture() {
         }}
         editing={dealOpen}
       />
-    </>
+      )}
+    </MobileCtx.Provider>
   )
 }
