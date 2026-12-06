@@ -1,4 +1,5 @@
 import { Fragment, useState, type ReactNode } from 'react'
+import { useNarrow } from '@/hooks/useNarrow'
 import { Check } from 'lucide-react'
 import { formatHours, formatTime, formatWorkDate, type AttendancePair } from '@/lib/attendance'
 import { ABSENCE_KINDS, ABSENCE_LABEL, HE_DAYS, type AbsenceKind, type MonthDay } from '@/lib/attendanceMonth'
@@ -6,11 +7,15 @@ import { clearAbsence, saveAbsence } from '@/lib/attendanceApproval'
 import { EREV_HOLIDAY_HOURS } from '@/lib/workHours'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import type { MonthEditApi } from './monthEditApi'
 
 // Repair 52 — THE month view: one row per calendar day, ascending, the date + weekday on EVERY row, a day's pairs
 // stacked inside its own row (never anonymous rows), weekends greyed, holidays named, a missing workday amber
 // ("אין דיווח"), an open pair red ("פתוח — חסרה יציאה"), an absence as a badge. Used by the employee view
 // ("הדיווחים שלי לפי חודש") and by the admin report's single-employee month view. No amounts anywhere.
+// Repair 55: `api` routes the absence writes through a MonthEditApi (the correction view / the public fill page,
+// mode="public"); `cards` renders one card per day below 768px (the public page opens on a phone). Without either
+// prop the table is exactly the Repair 52/53 one.
 
 const DAY_NAME_SHORT = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת']
 const ABSENCE_BADGE: Record<AbsenceKind, string> = {
@@ -45,7 +50,7 @@ const LINE = 'flex min-h-8 items-center'
 
 export default function AttendanceMonthTable({
   days, profileId, canEdit, canMarkAbsence, onAddReport, renderPairActions, onChanged, labels = EMPLOYEE_LABELS,
-  closedNote, highlight, loading = false, emptyText = 'אין ימים להצגה',
+  closedNote, highlight, loading = false, emptyText = 'אין ימים להצגה', api, mode = 'console', cards = false,
 }: {
   days: MonthDay[]
   profileId: string
@@ -62,9 +67,30 @@ export default function AttendanceMonthTable({
   highlight?: string | null
   loading?: boolean
   emptyText?: string
+  /** Repair 55: absence writes go through this API (default: the console client, as before) */
+  api?: MonthEditApi
+  /** Repair 55: 'public' = the fill-link page (no console session) — `api` is required there */
+  mode?: 'console' | 'public'
+  /** Repair 55: one card per day below 768px instead of the table */
+  cards?: boolean
 }) {
+  const narrow = useNarrow()
+  if (cards && narrow) {
+    return (
+      <div className="space-y-2" data-testid="month-cards" data-mode={mode}>
+        {loading ? (
+          <p className="py-8 text-center text-muted-foreground" data-testid="month-loading">טוען...</p>
+        ) : days.length === 0 ? (
+          <p className="py-8 text-center text-muted-foreground" data-testid="month-empty">{emptyText}</p>
+        ) : days.map((d) => (
+          <DayCard key={d.date} d={d} profileId={profileId} canEdit={canEdit} canMarkAbsence={canMarkAbsence} onAddReport={onAddReport}
+            renderPairActions={renderPairActions} onChanged={onChanged} closedNote={closedNote} highlighted={highlight === d.date} api={api} />
+        ))}
+      </div>
+    )
+  }
   return (
-    <div className="overflow-x-auto rounded-md border">
+    <div className="overflow-x-auto rounded-md border" data-mode={mode}>
       <Table data-testid="month-table">
         <TableHeader>
           <TableRow>
@@ -86,7 +112,7 @@ export default function AttendanceMonthTable({
             days.map((d) => (
               <DayRow key={d.date} d={d} profileId={profileId} canEdit={canEdit} canMarkAbsence={canMarkAbsence}
                 onAddReport={onAddReport} renderPairActions={renderPairActions} onChanged={onChanged} closedNote={closedNote}
-                highlighted={highlight === d.date} />
+                highlighted={highlight === d.date} api={api} />
             ))
           )}
         </TableBody>
@@ -95,9 +121,7 @@ export default function AttendanceMonthTable({
   )
 }
 
-function DayRow({
-  d, profileId, canEdit, canMarkAbsence, onAddReport, renderPairActions, onChanged, closedNote, highlighted,
-}: {
+type DayProps = {
   d: MonthDay
   profileId: string
   canEdit: boolean
@@ -107,7 +131,53 @@ function DayRow({
   onChanged: () => void
   closedNote?: string
   highlighted: boolean
-}) {
+  api?: MonthEditApi
+}
+
+// Repair 55: the narrow-screen form of one day (same content as DayRow, stacked).
+function DayCard({ d, profileId, canEdit, canMarkAbsence, onAddReport, renderPairActions, onChanged, closedNote, highlighted, api }: DayProps) {
+  const tone =
+    d.status === 'missing' ? 'border-amber-300 bg-amber-50/70'
+      : d.status === 'open_pair' ? 'border-red-300 bg-red-50/60'
+        : d.type === 'weekend' || d.type === 'holiday' ? 'bg-muted/40 text-slate-600'
+          : 'bg-white'
+  const canAdd = canEdit && !!onAddReport
+  return (
+    <div id={`day-${d.date}`} className={`rounded-lg border px-3 py-2 ${tone} ${highlighted ? 'ring-2 ring-purple-500' : ''}`}
+      data-testid="day-row" data-date={d.date} data-status={d.status} data-type={d.type}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-semibold">{HE_DAYS[d.weekday]} <span dir="ltr">{formatWorkDate(d.date).slice(0, 5)}</span></span>
+        <StatusBadge d={d} needReason={canMarkAbsence} />
+      </div>
+      {d.pairs.map((p) => {
+        const note = p.outEntry?.notes ?? p.inEntry.notes ?? ''
+        return (
+          <div key={p.inEntry.id} className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            <span>כניסה <b dir="ltr">{formatTime(p.inEntry.logged_at)}</b></span>
+            <span>יציאה {p.outEntry ? <b dir="ltr">{formatTime(p.outEntry.logged_at)}</b>
+              : d.checked ? <span className="text-xs font-semibold text-red-700" data-testid="open-pair">פתוח — חסרה יציאה</span>
+                : <span className="text-xs text-amber-700">פתוח</span>}</span>
+            {!p.open && <span className="text-muted-foreground">{formatHours(Math.round(p.hours * 100) / 100)} ש׳</span>}
+            {note && <span className="w-full truncate text-xs text-muted-foreground" title={note}>{note}</span>}
+            {renderPairActions && <span className="mr-auto">{renderPairActions(p, d)}</span>}
+          </div>
+        )
+      })}
+      {d.pairs.filter((p) => !p.open).length > 1 && (
+        <p className="mt-1 text-xs font-semibold text-purple-900" data-testid="day-total">סה״כ {formatHours(Math.round(d.hours * 100) / 100)} ש׳</p>
+      )}
+      {d.pairs.length === 0 && d.absence?.note && <p className="mt-1 text-xs text-muted-foreground">{d.absence.note}</p>}
+      <div className="mt-1">
+        <DayActions d={d} profileId={profileId} canAdd={canAdd} canMarkAbsence={canMarkAbsence} onAddReport={onAddReport}
+          onChanged={onChanged} closedNote={closedNote} api={api} />
+      </div>
+    </div>
+  )
+}
+
+function DayRow({
+  d, profileId, canEdit, canMarkAbsence, onAddReport, renderPairActions, onChanged, closedNote, highlighted, api,
+}: DayProps) {
   const rowClass =
     d.status === 'missing' ? 'bg-amber-50/60'
       : d.status === 'open_pair' ? 'bg-red-50/50'
@@ -159,14 +229,14 @@ function DayRow({
       <TableCell className="text-right">
         {renderPairActions && pairs.map((p) => <div key={p.inEntry.id} className={LINE}>{renderPairActions(p, d)}</div>)}
         <DayActions d={d} profileId={profileId} canAdd={canAdd} canMarkAbsence={canMarkAbsence} onAddReport={onAddReport}
-          onChanged={onChanged} closedNote={closedNote} />
+          onChanged={onChanged} closedNote={closedNote} api={api} />
       </TableCell>
     </TableRow>
   )
 }
 
-function DayActions({
-  d, profileId, canAdd, canMarkAbsence, onAddReport, onChanged, closedNote,
+export function DayActions({
+  d, profileId, canAdd, canMarkAbsence, onAddReport, onChanged, closedNote, api,
 }: {
   d: MonthDay
   profileId: string
@@ -175,6 +245,7 @@ function DayActions({
   onAddReport?: (date: string) => void
   onChanged: () => void
   closedNote?: string
+  api?: MonthEditApi
 }) {
   const [picking, setPicking] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -182,14 +253,14 @@ function DayActions({
 
   if (d.absence) {
     if (!canMarkAbsence) return null
-    if (picking) return <AbsencePicker d={d} profileId={profileId} onDone={() => { setPicking(false); onChanged() }} onCancel={() => setPicking(false)} />
+    if (picking) return <AbsencePicker d={d} profileId={profileId} api={api} onDone={() => { setPicking(false); onChanged() }} onCancel={() => setPicking(false)} />
     return (
       <div className={`${LINE} gap-2 text-xs`}>
         <button type="button" className="text-purple-700 underline" data-testid="absence-change" onClick={() => setPicking(true)}>שנה</button>
         <button type="button" className="text-muted-foreground hover:text-red-600 underline" data-testid="absence-clear" disabled={busy}
           onClick={async () => {
             setBusy(true); setErr(null)
-            const e = await clearAbsence(d.absence!.id!)
+            const e = api ? await api.clearAbsence(d.date, d.absence!.id) : await clearAbsence(d.absence!.id!)
             setBusy(false)
             if (e) setErr(e); else onChanged()
           }}>{busy ? '...' : 'נקה'}</button>
@@ -205,7 +276,7 @@ function DayActions({
     return closedNote ? <div className={LINE}><span className="text-xs text-muted-foreground" data-testid="month-closed-note">{closedNote}</span></div> : null
   }
 
-  if (picking) return <AbsencePicker d={d} profileId={profileId} onDone={() => { setPicking(false); onChanged() }} onCancel={() => setPicking(false)} />
+  if (picking) return <AbsencePicker d={d} profileId={profileId} api={api} onDone={() => { setPicking(false); onChanged() }} onCancel={() => setPicking(false)} />
 
   return (
     <div className={`${LINE} flex-wrap gap-1.5 py-0.5`}>
@@ -222,7 +293,7 @@ function DayActions({
   )
 }
 
-function AbsencePicker({ d, profileId, onDone, onCancel }: { d: MonthDay; profileId: string; onDone: () => void; onCancel: () => void }) {
+export function AbsencePicker({ d, profileId, onDone, onCancel, api }: { d: MonthDay; profileId: string; onDone: () => void; onCancel: () => void; api?: MonthEditApi }) {
   const [kind, setKind] = useState<AbsenceKind | null>(d.absence?.kind ?? null)
   const [note, setNote] = useState(d.absence?.note ?? '')
   const [busy, setBusy] = useState(false)
@@ -230,7 +301,7 @@ function AbsencePicker({ d, profileId, onDone, onCancel }: { d: MonthDay; profil
   const save = async () => {
     if (!kind) return setErr('יש לבחור סוג היעדרות')
     setBusy(true); setErr(null)
-    const e = await saveAbsence(profileId, d.date, kind, note, d.absence?.id)
+    const e = api ? await api.saveAbsence(d.date, kind, note.trim().slice(0, 250) || null, d.absence?.id) : await saveAbsence(profileId, d.date, kind, note, d.absence?.id)
     setBusy(false)
     if (e) setErr(e); else onDone()
   }

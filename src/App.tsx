@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate, Outlet } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AuthProvider } from '@/lib/auth'
 import RequireRole from '@/components/RequireRole'
@@ -25,6 +25,7 @@ import MobileAttendance from '@/pages/mobile/MobileAttendance'
 import MobileProfile from '@/pages/mobile/MobileProfile'
 import MobileDashboard from '@/pages/mobile/MobileDashboard'
 import MobileAutoRoute from '@/components/MobileAutoRoute'
+import FillPage from '@/pages/FillPage'
 import { useAuth } from '@/lib/auth'
 
 const queryClient = new QueryClient({
@@ -46,6 +47,29 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
+        <PublicOrConsole />
+      </BrowserRouter>
+    </QueryClientProvider>
+  )
+}
+
+// Repair 55: /fill/:token (the employee's attendance fill link) is PUBLIC — rendered before and outside the auth
+// bootstrap (no AuthProvider, no RequireRole → never redirected to /login) and outside MobileAutoRoute (a phone
+// opening it from WhatsApp must NOT be sent to /m). Every other path renders the console exactly as before.
+function PublicOrConsole() {
+  const { pathname } = useLocation()
+  if (pathname.startsWith('/fill/')) {
+    return (
+      <Routes>
+        <Route path="/fill/:token" element={<FillPage />} />
+      </Routes>
+    )
+  }
+  return <Console />
+}
+
+function Console() {
+  return (
         <AuthProvider>
           <MobileAutoRoute />
           <Routes>
@@ -196,7 +220,5 @@ export default function App() {
             <Route path="*" element={<Navigate to="/login" replace />} />
           </Routes>
         </AuthProvider>
-      </BrowserRouter>
-    </QueryClientProvider>
   )
 }

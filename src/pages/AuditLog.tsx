@@ -41,6 +41,7 @@ const ENTITY_OPTIONS = [
   { value: 'hours_log', label: 'שעות' },
   { value: 'attendance_absences', label: 'היעדרויות' },
   { value: 'attendance_month_approvals', label: 'אישורי דוח נוכחות' },
+  { value: 'attendance_log', label: 'דיווחי נוכחות (קישור מילוי)' },
 ]
 const ACTION_BADGE = {
   insert: { label: 'נוצר', cls: 'text-green-700 border-green-400' },

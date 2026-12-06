@@ -23,6 +23,9 @@ import AttendanceReportDialog, { type ReportDialogState } from '@/components/att
 import { buildMonthDays, monthBounds, monthLabel, monthTotals, shiftMonthKey } from '@/lib/attendanceMonth'
 import MonthBonusSection from '@/components/attendance/MonthBonusSection'
 import { useAdminMonthBonus } from '@/components/attendance/useMonthBonus'
+import { FillLinkButton, FillLinkStatus } from '@/components/attendance/FillLinkControls'
+import { useFillLink } from '@/components/attendance/useFillLink'
+import { approvedViaLink } from '@/lib/attendanceFill'
 import {
   approvalStatusText, fetchMonthAbsences, fetchMonthApproval, fetchMonthEntries, fmtDateTimeIL, reopenMonth, requestApproval, type MonthApproval,
 } from '@/lib/attendanceApproval'
@@ -1034,6 +1037,8 @@ function AdminMonthView({
   const monthEnded = monthKey < today.slice(0, 7)
   // Repair 53 (Part A): the month's bonus, information only — admin only (/bonuses is an admin surface)
   const bonus = useAdminMonthBonus(profileId, employeeName, monthKey, isAdmin)
+  // Repair 55: the month's fill link (admin only — RLS too)
+  const fillLinkQ = useFillLink(profileId, monthKey, isAdmin)
   const dmShort = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`
 
   const [dlg, setDlg] = useState<ReportDialogState>({ open: false, date: first, pair: null })
@@ -1062,7 +1067,11 @@ function AdminMonthView({
       const approvedName = String(approval?.approved_snapshot?.approved_by_name ?? employeeName)
       const bytes = await generateAttendanceReportPdf({
         employeeName, monthKey, days, totals,
-        approvedLine: approval?.status === 'approved' && approval.approved_at ? `אושר על ידי ${approvedName} בתאריך ${fmtDateTimeIL(approval.approved_at)}` : null,
+        approvedLine: approval?.status === 'approved' && approval.approved_at
+          ? approvedViaLink(approval)
+            ? `אושר ע״י ${approvedName} דרך קישור מילוי בתאריך ${fmtDateTimeIL(approval.approved_at)}` // Repair 55
+            : `אושר על ידי ${approvedName} בתאריך ${fmtDateTimeIL(approval.approved_at)}`
+          : null,
         changedAfterApproval: approval?.status === 'approved' && approval.changed_after_approval,
         bonus: isAdmin ? bonus.data : null,
         bonusAsOf: isAdmin && bonus.computedAt ? fmtDateTimeIL(bonus.computedAt) : null,
@@ -1106,6 +1115,10 @@ function AdminMonthView({
               </Button>
             </span>
           )}
+          {isAdmin && !approvalQ.isLoading && (
+            <FillLinkButton profileId={profileId} monthKey={monthKey} employeeName={employeeName} approval={approval}
+              monthEnded={monthEnded} busy={busy !== null} onCreated={refresh} />
+          )}
           {isAdmin && approval?.status === 'approved' && (
             <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void act('reopen')} data-testid="reopen-btn">
               <RotateCcw className="h-4 w-4 ml-1" /> {busy === 'reopen' ? 'פותח...' : 'פתח מחדש לתיקון'}
@@ -1116,6 +1129,7 @@ function AdminMonthView({
           </Button>
         </div>
         {msg && <p className={`w-full text-sm ${msg.ok ? 'text-emerald-700' : 'text-red-600'}`} data-testid="approval-msg">{msg.text}</p>}
+        {isAdmin && <FillLinkStatus link={fillLinkQ.data} approval={approval} onChanged={refresh} />}
       </Card>
 
       {/* totals bar (attendanceMonth.monthTotals — the same numbers as the employee's view and the PDF) */}

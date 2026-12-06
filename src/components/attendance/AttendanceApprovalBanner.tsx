@@ -1,16 +1,20 @@
-import { Link } from 'react-router-dom'
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ClipboardCheck } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import { fetchMyPendingApprovals } from '@/lib/attendanceApproval'
 import { monthLabel } from '@/lib/attendanceMonth'
+import AttendanceCorrectionDialog from './AttendanceCorrectionDialog'
 
 // Repair 52 — "דוח הנוכחות של {חודש} ממתין לאישורך": shown to an employee (recruiter / מנהלה) for every month admin
-// sent her for approval. Desktop (dashboard, /attendance): links to that month. Mobile (/m, /m/attendance): text only —
-// completing and approving happen on the computer (Repair 50 mobile rule). Renders nothing while loading / on error.
+// sent her for approval. Desktop (dashboard, /attendance): Repair 55 (C2) — "להשלמה ואישור" opens the full-height
+// correction view (AttendanceCorrectionDialog) right there; it used to link to the month already on screen (a no-op).
+// Mobile (/m, /m/attendance): text only — completing and approving happen on the computer (Repair 50 mobile rule).
+// Renders nothing while loading / on error.
 
 export default function AttendanceApprovalBanner({ variant = 'desktop', className = '' }: { variant?: 'desktop' | 'mobile'; className?: string }) {
   const { profile } = useAuth()
+  const [openMonth, setOpenMonth] = useState<string | null>(null)
   const isEmployee = profile?.role === 'recruiter' || profile?.role === 'administration'
   const q = useQuery({
     queryKey: ['attendance-pending-approvals', profile?.id],
@@ -19,7 +23,11 @@ export default function AttendanceApprovalBanner({ variant = 'desktop', classNam
     staleTime: 60_000,
   })
   const rows = q.data ?? []
-  if (!isEmployee || rows.length === 0) return null
+  // the dialog stays mounted through its own "תודה, הדוח אושר" step even after the row leaves the list
+  const dialog = openMonth && profile?.id
+    ? <AttendanceCorrectionDialog profileId={profile.id} monthKey={openMonth} onClose={() => setOpenMonth(null)} />
+    : null
+  if (!isEmployee || rows.length === 0) return dialog
 
   if (variant === 'mobile') {
     return (
@@ -38,14 +46,15 @@ export default function AttendanceApprovalBanner({ variant = 'desktop', classNam
       {rows.map((r) => {
         const key = r.month.slice(0, 7)
         return (
-          <Link key={r.id} to={`/attendance?month=${key}`} data-testid="approval-banner-link"
-            className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950 hover:bg-amber-100">
+          <button type="button" key={r.id} onClick={() => setOpenMonth(key)} data-testid="approval-banner-link" data-month={key}
+            className="flex w-full items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-right text-sm font-semibold text-amber-950 hover:bg-amber-100">
             <ClipboardCheck className="h-4 w-4 shrink-0 text-amber-700" />
             דוח הנוכחות של {monthLabel(key)} ממתין לאישורך
             <span className="mr-auto text-xs font-normal text-amber-800 underline">להשלמה ואישור</span>
-          </Link>
+          </button>
         )
       })}
+      {dialog}
     </div>
   )
 }

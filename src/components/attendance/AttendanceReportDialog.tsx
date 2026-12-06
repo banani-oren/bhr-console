@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { supabase } from '@/lib/supabase'
 import { formatTime, type AttendancePair } from '@/lib/attendance'
 import { STANDARD_WORKDAY_HOURS } from '@/lib/workHours'
 import { Button } from '@/components/ui/button'
@@ -7,6 +6,7 @@ import { DateInput } from '@/components/ui/date-input'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { consoleSavePair, type MonthEditApi } from './monthEditApi'
 
 // Repair 32's recruiter report dialog, moved here in Repair 52 so the employee month view AND the admin month view
 // ("הוסף דיווח" on a missing day) share it. Add = one check_in + one check_out; edit = change the pair's times / add
@@ -35,7 +35,7 @@ const timeValue = (iso: string) => formatTime(iso) // HH:MM Israel time
 export type ReportDialogState = { open: boolean; date: string; pair: AttendancePair | null }
 
 export default function AttendanceReportDialog({
-  state, profileId, minDate, maxDate, lockDate = false, onClose, onSaved, footnote, failMessage,
+  state, profileId, minDate, maxDate, lockDate = false, onClose, onSaved, footnote, failMessage, api,
 }: {
   state: ReportDialogState
   profileId: string
@@ -46,6 +46,8 @@ export default function AttendanceReportDialog({
   onSaved: () => void
   footnote?: string
   failMessage?: string
+  /** Repair 55: write through this API (the public fill link) instead of the console client; its Hebrew error is shown as is */
+  api?: MonthEditApi
 }) {
   const editing = state.pair
   const [date, setDate] = useState(state.date)
@@ -66,22 +68,12 @@ export default function AttendanceReportDialog({
       const inIso = israelToIso(date, inTime)
       const outIso = outTime ? israelToIso(date, outTime) : null
       const note = notes.trim().slice(0, 250) || null
-      if (editing) {
-        const { error: e1 } = await supabase.from('attendance_log').update({ logged_at: inIso }).eq('id', editing.inEntry.id)
-        if (e1) throw e1
-        if (editing.outEntry && outIso) {
-          const { error: e2 } = await supabase.from('attendance_log').update({ logged_at: outIso, notes: note }).eq('id', editing.outEntry.id)
-          if (e2) throw e2
-        } else if (!editing.outEntry && outIso) {
-          const { error: e3 } = await supabase.from('attendance_log').insert({ profile_id: editing.inEntry.profile_id, action: 'check_out', logged_at: outIso, notes: note })
-          if (e3) throw e3
-        }
+      if (api) {
+        const e = await api.savePair({ date, inIso, outIso, note, pair: editing })
+        if (e) { setError(e); return }
       } else {
-        const { error: e } = await supabase.from('attendance_log').insert([
-          { profile_id: profileId, action: 'check_in', logged_at: inIso },
-          { profile_id: profileId, action: 'check_out', logged_at: outIso, notes: note },
-        ])
-        if (e) throw e
+        // the Repair 52 writes, unchanged (moved to monthEditApi.ts)
+        await consoleSavePair(profileId, { date, inIso, outIso, note, pair: editing })
       }
       onSaved()
     } catch (e) {

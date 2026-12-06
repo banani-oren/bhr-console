@@ -25,6 +25,8 @@ export default function MobileAutoRoute() {
     if (!profile) return
     if (typeof window === 'undefined') return
     if (location.pathname.startsWith('/m')) return
+    // Repair 55: the public fill link is exempt (App.tsx renders it outside this component anyway).
+    if (location.pathname.startsWith('/fill/')) return
     if (['/login', '/set-password'].includes(location.pathname)) return
     if (!isMobile) return
 

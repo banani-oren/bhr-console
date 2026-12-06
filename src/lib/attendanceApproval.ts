@@ -138,5 +138,9 @@ export function employeeMonthOpen(monthKey: string, currentMonthKey: string, app
 export function approvalStatusText(a: MonthApproval | null, employeeName: string): string {
   if (!a) return 'טרם נשלח לאישור'
   if (a.status === 'requested') return `ממתין לאישור ${employeeName} מ-${fmtDayMonthIL(a.requested_at)}`
+  // Repair 55: approved by the employee through her fill link
+  if (a.approved_snapshot?.via === 'fill_link') {
+    return `אושר ע״י ${String(a.approved_snapshot.approved_by_name ?? employeeName)} דרך קישור מילוי בתאריך ${fmtDateTimeIL(a.approved_at!)}`
+  }
   return `אושר ב-${fmtDateTimeIL(a.approved_at!)}`
 }

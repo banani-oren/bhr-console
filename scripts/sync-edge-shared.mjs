@@ -20,6 +20,8 @@ const targets = {
   'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail'],
   // Repair 50: payment reminders — the eligibility rule (isOverduePayment + 3 working days) and the fixed texts.
   'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail'],
+  // Repair 55: the public fill link builds the SAME month model (attendanceMonth) and the SAME month bonus (bonusMonth).
+  'attendance-fill': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'attendance', 'attendanceMonth', 'bonus', 'bonusMonth'],
 }
 
 const rewrite = (src) =>

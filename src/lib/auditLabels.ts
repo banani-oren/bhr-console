@@ -8,6 +8,9 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   supplier_amount: 'עמלת ספק',
   advance_applied: 'מקדמה שנוכתה',
   description: 'תיאור',
+  // attendance_log through a fill link (Repair 55)
+  check_in: 'כניסה',
+  check_out: 'יציאה',
   status: 'סטטוס',
   event_index: 'מספר אירוע',
   billing_date: 'תאריך חיוב מתוכנן',
@@ -155,6 +158,7 @@ export const ENTITY_LABEL: Record<string, string> = {
   hours_log: 'שעות',
   attendance_absences: 'היעדרות',
   attendance_month_approvals: 'אישור דוח נוכחות',
+  attendance_log: 'דיווח נוכחות', // Repair 55: written only through a fill link
 }
 
 /** Key fields of an insert/delete snapshot, for the collapsed "הצג פרטים" view. */
