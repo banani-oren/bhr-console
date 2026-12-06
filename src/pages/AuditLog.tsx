@@ -38,6 +38,8 @@ const ENTITY_OPTIONS = [
   { value: 'billing_events', label: 'אירועי חיוב' },
   { value: 'clients', label: 'לקוחות' },
   { value: 'hours_log', label: 'שעות' },
+  { value: 'attendance_absences', label: 'היעדרויות' },
+  { value: 'attendance_month_approvals', label: 'אישורי דוח נוכחות' },
 ]
 const ACTION_BADGE = {
   insert: { label: 'נוצר', cls: 'text-green-700 border-green-400' },

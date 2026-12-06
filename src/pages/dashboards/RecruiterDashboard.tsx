@@ -8,6 +8,8 @@ import type { BonusOverview } from '@/lib/bonusOverview'
 import UpcomingBonusPanel from '@/components/recruiter/UpcomingBonusPanel'
 import type { AttendanceLog, Transaction } from '@/lib/types'
 import { buildMonthDays, monthTotals, shiftMonthKey } from '@/lib/attendanceMonth'
+import { fetchMonthAbsences } from '@/lib/attendanceApproval'
+import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
 import { addCalendarDays, expectedHours } from '@/lib/ilCalendar'
 import { formatHours } from '@/lib/attendance'
 import TransactionDialog from '@/components/TransactionDialog'
@@ -85,7 +87,13 @@ export default function RecruiterDashboard() {
     },
   })
 
-  const monthDays = useMemo(() => buildMonthDays(monthKey, attendanceQ.data ?? [], today), [attendanceQ.data, monthKey, today])
+  // Repair 52: a day marked חופש / מחלה / היעדרות is not "missing" (same model as /attendance).
+  const absencesQ = useQuery({
+    queryKey: ['attendance-absences', profile?.id, monthKey],
+    enabled: !!profile?.id,
+    queryFn: () => fetchMonthAbsences(profile!.id, monthKey),
+  })
+  const monthDays = useMemo(() => buildMonthDays(monthKey, attendanceQ.data ?? [], today, absencesQ.data ?? []), [attendanceQ.data, absencesQ.data, monthKey, today])
   const totals = useMemo(() => monthTotals(monthDays), [monthDays])
   const yesterday = addCalendarDays(today, -1)
   const expectedToDate = today > firstOfMonth ? expectedHours(firstOfMonth, yesterday) : 0
@@ -119,6 +127,8 @@ export default function RecruiterDashboard() {
   return (
     <div className="p-6 space-y-6" dir="rtl">
       <h1 className="text-2xl font-bold tracking-tight text-foreground">דשבורד</h1>
+
+      <AttendanceApprovalBanner />
 
       {overviewQ.isLoading ? (
         <Card><CardContent className="p-6"><p className="text-sm text-muted-foreground">טוען נתונים...</p></CardContent></Card>

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Clock, LogIn, LogOut, CalendarRange, Pencil, Trash2 } from 'lucide-react'
+import { Clock, LogIn, LogOut, CalendarRange, Pencil, Trash2, Download, Send, RotateCcw } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import type { AttendanceLog } from '@/lib/types'
@@ -16,6 +16,15 @@ import {
   type AttendancePair,
 } from '@/lib/attendance'
 import RecruiterAttendanceMonth from '@/components/RecruiterAttendanceMonth'
+import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
+import AttendanceMonthTable from '@/components/attendance/AttendanceMonthTable'
+import AttendanceReportDialog, { type ReportDialogState } from '@/components/attendance/AttendanceReportDialog'
+import { buildMonthDays, monthBounds, monthLabel, monthTotals } from '@/lib/attendanceMonth'
+import {
+  approvalStatusText, fetchMonthAbsences, fetchMonthApproval, fetchMonthEntries, fmtDateTimeIL, reopenMonth, requestApproval, type MonthApproval,
+} from '@/lib/attendanceApproval'
+import { attendancePdfFileName, generateAttendanceReportPdf } from '@/lib/attendanceReportPdf'
+import { saveBlob } from '@/lib/billingReportDownload'
 import { DateInput } from '@/components/ui/date-input'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -61,6 +70,8 @@ export default function Attendance() {
   // Repair 32: a recruiter corrects her own reports directly, in the current month only (month table below);
   // the edit-request flow is for admin/administration.
   const isRecruiter = profile?.role === 'recruiter'
+  // Repair 52: the month view + approval is for every employee (recruiter AND מנהלה).
+  const isEmployee = isRecruiter || profile?.role === 'administration'
 
   const [saving, setSaving] = useState(false)
   const [flash, setFlash] = useState<string | null>(null)
@@ -137,6 +148,9 @@ export default function Attendance() {
         <Clock className="w-6 h-6 text-purple-600" />
         <h1 className="text-2xl font-bold text-purple-900">נוכחות</h1>
       </div>
+
+      {/* Repair 52: months waiting for this employee's approval */}
+      <AttendanceApprovalBanner />
 
       {/* ── Check-in / out ─────────────────────────────────────────────── */}
       <Card className="p-5 space-y-4 max-w-md">
@@ -262,7 +276,7 @@ export default function Attendance() {
       {profile?.role === 'admin' && <PendingEditRequests />}
 
       {/* ── Recruiter: her own reports by month (Repair 32) ───────────── */}
-      {isRecruiter && <RecruiterAttendanceMonth />}
+      {isEmployee && <RecruiterAttendanceMonth />}
 
       {/* ── Report (admin + administration) ────────────────────────────── */}
       {canReport && <AttendanceReport today={today} />}
@@ -638,7 +652,7 @@ function AttendanceReport({ today }: { today: string }) {
       let q = supabase
         .from('attendance_log')
         .select('*')
-        .order('work_date', { ascending: false })
+        .order('work_date', { ascending: true })
         .order('logged_at', { ascending: true })
       if (submitted!.from) q = q.gte('work_date', submitted!.from)
       if (submitted!.to) q = q.lte('work_date', submitted!.to)
@@ -668,15 +682,23 @@ function AttendanceReport({ today }: { today: string }) {
     },
   })
 
+  // Repair 52: one employee + one calendar month (from = the 1st, to inside the same month) → the day-by-day month view.
+  const monthView = useMemo(() => {
+    if (!submitted || submitted.employeeId === ALL || !submitted.from || !submitted.to) return null
+    const mk = submitted.from.slice(0, 7)
+    if (!submitted.from.endsWith('-01') || submitted.to.slice(0, 7) !== mk || mk > currentMonthKey) return null
+    return { profileId: submitted.employeeId, monthKey: mk }
+  }, [submitted, currentMonthKey])
+
   const reportRows = useMemo(() => {
     const withNames: ReportRow[] = reportRowsRaw.map((r) => ({
       ...r,
       name: nameById.get(r.profileId) ?? '—',
     }))
-    // Sort by date desc, then employee name asc.
+    // Repair 52 (Oren): ascending by date, then employee name.
     withNames.sort(
       (a, b) =>
-        b.workDate.localeCompare(a.workDate) ||
+        a.workDate.localeCompare(b.workDate) ||
         a.name.localeCompare(b.name, 'he'),
     )
     return withNames
@@ -746,8 +768,18 @@ function AttendanceReport({ today }: { today: string }) {
         </div>
       </Card>
 
-      {submitted && (
-        <Card className="p-0 overflow-hidden">
+      {monthView ? (
+        <AdminMonthView
+          key={`${monthView.profileId}-${monthView.monthKey}`}
+          profileId={monthView.profileId}
+          monthKey={monthView.monthKey}
+          employeeName={nameById.get(monthView.profileId) ?? '—'}
+          today={today}
+          isAdmin={isAdmin}
+          onChanged={() => queryClient.invalidateQueries({ queryKey: ['attendance_report'] })}
+        />
+      ) : submitted && (
+        <Card className="p-0 overflow-hidden" data-testid="pair-report">
           {isFetching ? (
             <p className="text-sm text-muted-foreground p-6 text-center">טוען...</p>
           ) : reportRows.length === 0 ? (
@@ -771,8 +803,8 @@ function AttendanceReport({ today }: { today: string }) {
                 {reportRows.flatMap((r) =>
                   r.pairs.length === 0 ? [] : r.pairs.map((pair, pi) => (
                     <TableRow key={`${r.profileId}__${r.workDate}__${pi}`}>
-                      <TableCell className="font-medium">{pi === 0 ? r.name : ''}</TableCell>
-                      <TableCell className="whitespace-nowrap">{pi === 0 ? formatWorkDateWithDay(r.workDate) : ''}</TableCell>
+                      <TableCell className="font-medium" data-testid="report-name">{r.name}</TableCell>
+                      <TableCell className="whitespace-nowrap" data-testid="report-date">{formatWorkDateWithDay(r.workDate)}{pi > 0 && <span className="mr-1 text-[10px] text-muted-foreground">({pi + 1})</span>}</TableCell>
                       <TableCell dir="ltr" className="text-right text-green-700 font-medium">
                         {formatTime(pair.inEntry.logged_at)}
                       </TableCell>
@@ -918,6 +950,156 @@ function PendingEditRequests() {
           </TableBody>
         </Table>
       </Card>
+    </div>
+  )
+}
+
+// ── Repair 52: admin / מנהלה month view of ONE employee (every day, ascending) + approval strip + PDF ─────
+function AdminMonthView({
+  profileId, monthKey, employeeName, today, isAdmin, onChanged,
+}: {
+  profileId: string
+  monthKey: string
+  employeeName: string
+  today: string
+  isAdmin: boolean
+  onChanged: () => void
+}) {
+  const queryClient = useQueryClient()
+  const entriesQ = useQuery({ queryKey: ['admin-month', 'entries', profileId, monthKey], queryFn: () => fetchMonthEntries(profileId, monthKey) })
+  const absencesQ = useQuery({ queryKey: ['admin-month', 'absences', profileId, monthKey], queryFn: () => fetchMonthAbsences(profileId, monthKey) })
+  const approvalQ = useQuery<MonthApproval | null>({ queryKey: ['admin-month', 'approval', profileId, monthKey], queryFn: () => fetchMonthApproval(profileId, monthKey) })
+  const approval = approvalQ.data ?? null
+
+  const days = useMemo(() => buildMonthDays(monthKey, entriesQ.data ?? [], today, absencesQ.data ?? []), [entriesQ.data, absencesQ.data, monthKey, today])
+  const totals = useMemo(() => monthTotals(days), [days])
+  const { first, last } = monthBounds(monthKey)
+
+  const [dlg, setDlg] = useState<ReportDialogState>({ open: false, date: first, pair: null })
+  const [busy, setBusy] = useState<null | 'request' | 'reopen' | 'pdf'>(null)
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin-month'] })
+    onChanged()
+  }
+
+  const act = async (kind: 'request' | 'reopen') => {
+    setBusy(kind); setMsg(null)
+    const err = kind === 'request' ? await requestApproval(profileId, monthKey) : await reopenMonth(profileId, monthKey)
+    setBusy(null)
+    if (err) setMsg({ ok: false, text: err })
+    else {
+      setMsg({ ok: true, text: kind === 'request' ? `הדוח נשלח ל${employeeName} לתיקון ואישור` : 'החודש נפתח מחדש לתיקון' })
+      refresh()
+    }
+  }
+
+  const downloadPdf = async () => {
+    setBusy('pdf'); setMsg(null)
+    try {
+      const approvedName = String(approval?.approved_snapshot?.approved_by_name ?? employeeName)
+      const bytes = await generateAttendanceReportPdf({
+        employeeName, monthKey, days, totals,
+        approvedLine: approval?.status === 'approved' && approval.approved_at ? `אושר על ידי ${approvedName} בתאריך ${fmtDateTimeIL(approval.approved_at)}` : null,
+        changedAfterApproval: approval?.status === 'approved' && approval.changed_after_approval,
+      })
+      saveBlob(bytes, attendancePdfFileName(employeeName, monthKey))
+    } catch (e) {
+      console.error('attendance pdf error:', e)
+      setMsg({ ok: false, text: 'לא ניתן להפיק את הדוח כרגע — נסה שוב' })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const loading = entriesQ.isLoading || absencesQ.isLoading
+  const isError = entriesQ.isError || absencesQ.isError || approvalQ.isError
+  const changed = approval?.status === 'approved' && approval.changed_after_approval
+  const tile = (label: string, value: string | number, tone: '' | 'amber' | 'red' = '', testid?: string) => (
+    <div className={`rounded-md border px-3 py-2 ${tone === 'amber' ? 'border-amber-300 bg-amber-50' : tone === 'red' ? 'border-red-300 bg-red-50' : 'bg-white'}`}>
+      <p className="text-[11px] text-muted-foreground">{label}</p>
+      <p className="text-lg font-bold" data-testid={testid}>{value}</p>
+    </div>
+  )
+
+  return (
+    <div className="space-y-3" data-testid="admin-month-view">
+      {/* approval strip */}
+      <Card className={`flex flex-wrap items-center gap-3 p-3 ${changed ? 'border-amber-400 bg-amber-50/60' : approval?.status === 'approved' ? 'border-emerald-300 bg-emerald-50/50' : approval ? 'border-purple-300 bg-purple-50/50' : ''}`} data-testid="approval-strip">
+        <div className="text-sm">
+          <span className="font-semibold text-purple-900">{employeeName} · {monthLabel(monthKey)}</span>
+          <span className="mx-2 text-muted-foreground">|</span>
+          {approvalQ.isLoading ? <span className="text-muted-foreground">טוען...</span> : (
+            <span data-testid="approval-status">{approvalStatusText(approval, employeeName)}</span>
+          )}
+          {changed && <span className="mr-2 inline-flex rounded-full bg-amber-200 px-2 py-0.5 text-xs font-semibold text-amber-950" data-testid="changed-after-approval">שונה אחרי אישור</span>}
+        </div>
+        <div className="mr-auto flex flex-wrap items-center gap-2">
+          {isAdmin && !approval && !approvalQ.isLoading && (
+            <Button size="sm" className="bg-purple-600 hover:bg-purple-700 text-white" disabled={busy !== null} onClick={() => void act('request')} data-testid="request-approval-btn">
+              <Send className="h-4 w-4 ml-1" /> {busy === 'request' ? 'שולח...' : 'שלח לעובד/ת לתיקון ואישור'}
+            </Button>
+          )}
+          {isAdmin && approval?.status === 'approved' && (
+            <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void act('reopen')} data-testid="reopen-btn">
+              <RotateCcw className="h-4 w-4 ml-1" /> {busy === 'reopen' ? 'פותח...' : 'פתח מחדש לתיקון'}
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={busy !== null || loading || isError} onClick={() => void downloadPdf()} data-testid="attendance-pdf-btn">
+            <Download className="h-4 w-4 ml-1" /> {busy === 'pdf' ? 'מפיק...' : 'הורד PDF'}
+          </Button>
+        </div>
+        {msg && <p className={`w-full text-sm ${msg.ok ? 'text-emerald-700' : 'text-red-600'}`} data-testid="approval-msg">{msg.text}</p>}
+      </Card>
+
+      {/* totals bar (attendanceMonth.monthTotals — the same numbers as the employee's view and the PDF) */}
+      <div className="grid grid-cols-3 gap-2 md:grid-cols-5 xl:grid-cols-9" data-testid="admin-month-totals">
+        {tile('סה״כ שעות', formatHours(Math.round(totals.hours * 100) / 100), '', 'tot-hours')}
+        {tile('שעות צפויות', formatHours(totals.expectedHours))}
+        {tile('ימי נוכחות', totals.presentDays, '', 'tot-present')}
+        {tile('ימי עבודה בחודש', totals.workdays)}
+        {tile('חופש', totals.vacation, '', 'tot-vacation')}
+        {tile('מחלה', totals.sick, '', 'tot-sick')}
+        {tile('היעדרות ללא אישור', totals.unexcused, '', 'tot-unexcused')}
+        {tile('ימים חסרים', totals.missingDays, totals.missingDays > 0 ? 'amber' : '', 'tot-missing')}
+        {tile('כניסות ללא יציאה', totals.openPairs, totals.openPairs > 0 ? 'red' : '', 'tot-open')}
+      </div>
+
+      {isError ? (
+        <Card className="p-6 text-center text-sm text-destructive" data-testid="admin-month-error">שגיאה בטעינת הדוח — נסה שוב.</Card>
+      ) : (
+        <AttendanceMonthTable
+          days={days}
+          profileId={profileId}
+          loading={loading}
+          canEdit={isAdmin}
+          canMarkAbsence={isAdmin}
+          labels={{ hours: 'שעות', note: 'תיאור', actions: 'פעולות' }}
+          onAddReport={(date) => setDlg({ open: true, date, pair: null })}
+          onChanged={refresh}
+          renderPairActions={isAdmin ? (pair) => (
+            <div className="flex items-center gap-2">
+              <AdminEditButton pair={pair} onSaved={refresh} />
+              <AdminDeleteButton pair={pair} onDeleted={refresh} />
+            </div>
+          ) : undefined}
+        />
+      )}
+
+      {dlg.open && (
+        <AttendanceReportDialog
+          key={`${dlg.date}-new`}
+          state={dlg}
+          profileId={profileId}
+          minDate={first}
+          maxDate={last < today ? last : today}
+          lockDate
+          footnote={`דיווח עבור ${employeeName} (מנהל).`}
+          onClose={() => setDlg((s) => ({ ...s, open: false }))}
+          onSaved={() => { setDlg((s) => ({ ...s, open: false })); refresh() }}
+        />
+      )}
     </div>
   )
 }

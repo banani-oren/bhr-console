@@ -144,8 +144,8 @@ export function buildBillingReportPdf(data: BillingReportData, fonts: PdfFonts):
   return doc
 }
 
-/** Browser helper: loads the two TTFs from /fonts and returns the PDF bytes. */
-export async function generateBillingReportPdf(data: BillingReportData): Promise<Uint8Array> {
+/** Browser helper: loads the two Hebrew TTFs from /fonts (base64). Shared with the attendance report PDF (Repair 52). */
+export async function loadPdfFonts(): Promise<PdfFonts> {
   const load = async (name: string) => {
     const res = await fetch(`/fonts/${name}`)
     if (!res.ok) throw new Error('font')
@@ -155,5 +155,10 @@ export async function generateBillingReportPdf(data: BillingReportData): Promise
     return btoa(s)
   }
   const [regularB64, boldB64] = await Promise.all([load('NotoSansHebrew-Regular.ttf'), load('NotoSansHebrew-Bold.ttf')])
-  return new Uint8Array(buildBillingReportPdf(data, { regularB64, boldB64 }).output('arraybuffer'))
+  return { regularB64, boldB64 }
+}
+
+/** Browser helper: loads the two TTFs from /fonts and returns the PDF bytes. */
+export async function generateBillingReportPdf(data: BillingReportData): Promise<Uint8Array> {
+  return new Uint8Array(buildBillingReportPdf(data, await loadPdfFonts()).output('arraybuffer'))
 }

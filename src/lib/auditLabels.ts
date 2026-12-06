@@ -103,6 +103,13 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   end_time: 'שעת סיום',
   hours_category: 'קטגוריית שעות',
   id: 'מזהה',
+  // attendance (Repair 52)
+  work_date: 'תאריך',
+  note: 'הערה',
+  requested_at: 'נשלח לאישור ב',
+  approved_snapshot: 'סיכום בעת האישור',
+  changed_after_approval: 'שונה אחרי אישור',
+  changed_at: 'שונה ב',
 }
 
 const MONEY_KEYS = new Set([
@@ -110,7 +117,7 @@ const MONEY_KEYS = new Set([
   'commission_amount', 'hourly_rate', 'hourly_rate_used', 'advance_amount', 'placement_original_net',
 ])
 const PERCENT_KEYS = new Set(['commission_percent', 'supplier_percent'])
-const BOOL_KEYS = new Set(['needs_approval', 'is_billable', 'due_date_is_manual', 'time_log_enabled', 'invoice_sent', 'invoice_send_date_is_manual'])
+const BOOL_KEYS = new Set(['needs_approval', 'is_billable', 'due_date_is_manual', 'time_log_enabled', 'invoice_sent', 'invoice_send_date_is_manual', 'changed_after_approval'])
 const HIDDEN_DETAIL_KEYS = new Set(['id', 'transaction_id', 'client_id', 'service_type_id', 'supplier_id', 'created_by', 'approved_by', 'profile_id', 'team_member_id', 'month', 'year'])
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 2 })
@@ -146,6 +153,8 @@ export const ENTITY_LABEL: Record<string, string> = {
   billing_events: 'אירוע חיוב',
   clients: 'לקוח',
   hours_log: 'שעות',
+  attendance_absences: 'היעדרות',
+  attendance_month_approvals: 'אישור דוח נוכחות',
 }
 
 /** Key fields of an insert/delete snapshot, for the collapsed "הצג פרטים" view. */

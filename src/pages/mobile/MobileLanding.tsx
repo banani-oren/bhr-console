@@ -2,6 +2,7 @@ import { useNavigate } from 'react-router-dom'
 import BrandLogo from '@/components/BrandLogo'
 import { Clock, CalendarCheck, ChevronLeft, UserCircle, LogOut } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
+import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
 
 export default function MobileLanding() {
   const { profile, user, signOut } = useAuth()
@@ -28,6 +29,9 @@ export default function MobileLanding() {
         <p className="text-sm text-purple-200">שלום,</p>
         <p className="text-lg font-semibold">{name}</p>
       </div>
+
+      {/* Repair 52: approval is done on the computer — the phone only tells her */}
+      <AttendanceApprovalBanner variant="mobile" className="w-full max-w-sm mb-4" />
 
       <div className="w-full max-w-sm space-y-4">
         <button

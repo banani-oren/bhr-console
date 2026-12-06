@@ -14,6 +14,7 @@ import {
   formatWorkDateWithDay,
 } from '@/lib/attendance'
 import { Card } from '@/components/ui/card'
+import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
 import { Button } from '@/components/ui/button'
 
 export default function MobileAttendance() {
@@ -91,6 +92,8 @@ export default function MobileAttendance() {
 
   return (
     <div dir="rtl" className="p-4 space-y-4">
+      <AttendanceApprovalBanner variant="mobile" />
+
       <Card className="p-3 text-center bg-purple-50 border-purple-100">
         <p className="font-semibold text-purple-900">נוכחות</p>
         <p className="text-xs text-purple-600">{formatWorkDateWithDay(today)}</p>

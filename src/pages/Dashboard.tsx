@@ -3,6 +3,7 @@ import { useAuth } from '@/lib/auth'
 import AdminDashboard from '@/pages/dashboards/AdminDashboard'
 import RecruiterDashboard from '@/pages/dashboards/RecruiterDashboard'
 import AdministrationDashboard from '@/pages/dashboards/AdministrationDashboard'
+import AttendanceApprovalBanner from '@/components/attendance/AttendanceApprovalBanner'
 
 // Admins see a two-pill toggle at the top of / (manager, collections=administration view).
 // Non-admins see only their scoped dashboard. (Repair 34: the "דשבורד עובד" recruiter preview was removed.)
@@ -20,7 +21,15 @@ export default function Dashboard() {
     )
   }
 
-  if (profile.role === 'administration') return <AdministrationDashboard />
+  if (profile.role === 'administration') {
+    return (
+      <>
+        {/* Repair 52: months waiting for her attendance approval (renders nothing otherwise) */}
+        <div dir="rtl"><AttendanceApprovalBanner className="mx-6 mt-6" /></div>
+        <AdministrationDashboard />
+      </>
+    )
+  }
   if (profile.role === 'recruiter') return <RecruiterDashboard />
 
   if (profile.role !== 'admin') return null
