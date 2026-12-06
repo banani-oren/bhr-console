@@ -309,7 +309,7 @@ export default function Team() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {employees.map((emp) => (
+          {employees.filter((emp) => emp.status !== 'inactive').map((emp) => (
             <Card key={emp.id} className="flex flex-col">
               <CardHeader className="pb-2">
                 <div className="flex items-start justify-between gap-2">

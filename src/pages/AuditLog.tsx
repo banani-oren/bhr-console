@@ -19,6 +19,7 @@ import {
   snapshotLines,
 } from '@/lib/auditLabels'
 import { jerusalemYearMonth } from '@/lib/finance'
+import { nameWithStatus } from '@/lib/userStatus'
 
 const PAGE = 50
 type Entry = {
@@ -105,12 +106,12 @@ export default function AuditLog() {
     return () => clearTimeout(t)
   }, [searchInput])
 
-  const profiles = useQuery<{ id: string; full_name: string }[]>({
+  const profiles = useQuery<{ id: string; full_name: string; status?: string | null }[]>({
     queryKey: ['audit-profiles'],
     queryFn: async () => {
       const { data, error } = await supabase.rpc('list_profiles_for_attendance')
       if (error) throw error
-      return (data ?? []) as { id: string; full_name: string }[]
+      return (data ?? []) as { id: string; full_name: string; status?: string | null }[]
     },
   })
 
@@ -137,7 +138,7 @@ export default function AuditLog() {
     const r = defaultRange()
     setFrom(r.from); setTo(r.to); setActor('all'); setEntity('all'); setSearchInput(''); setSearch(''); setPage(0)
   }
-  const actorLabel = actor === 'all' ? 'כל המשתמשים' : (profiles.data ?? []).find((p) => p.id === actor)?.full_name ?? '—'
+  const actorLabel = actor === 'all' ? 'כל המשתמשים' : ((p) => (p ? nameWithStatus(p.full_name, p.status) : '—'))((profiles.data ?? []).find((p) => p.id === actor))
 
   return (
     <div dir="rtl" className="p-6 space-y-4">
@@ -171,7 +172,7 @@ export default function AuditLog() {
             <SelectTrigger className="w-44 shrink-0"><span className="text-sm truncate">{actorLabel}</span></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">כל המשתמשים</SelectItem>
-              {(profiles.data ?? []).map((p) => (<SelectItem key={p.id} value={p.id}>{p.full_name}</SelectItem>))}
+              {(profiles.data ?? []).map((p) => (<SelectItem key={p.id} value={p.id}>{nameWithStatus(p.full_name, p.status)}</SelectItem>))}
             </SelectContent>
           </Select>
           <Select value={entity} onValueChange={(v) => { setEntity(v ?? 'all'); setPage(0) }}>

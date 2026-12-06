@@ -21,6 +21,7 @@ import {
 import { DateCell } from '@/components/ui/date-cell'
 import { SortableHead, toggleSortKey, compareBySort, type SortState } from '@/components/SortableHead'
 import TransactionDialog from '@/components/TransactionDialog'
+import { nameWithStatus } from '@/lib/userStatus'
 import {
   fetchBonusEvents,
   buildBonusDeals,
@@ -417,7 +418,7 @@ function EmployeeCard({
               </div>
               <div>
                 <CardTitle className="text-base font-semibold leading-tight">
-                  {row.profile.full_name}
+                  {nameWithStatus(row.profile.full_name, row.profile.status)}
                 </CardTitle>
                 <Badge variant="secondary" className="mt-1 text-[11px] font-normal">
                   {ROLE_LABELS_HE[row.profile.role] ?? row.profile.role}
@@ -521,7 +522,7 @@ function EmployeeCard({
             </div>
             <div>
               <CardTitle className="text-base font-semibold leading-tight">
-                {row.profile.full_name}
+                {nameWithStatus(row.profile.full_name, row.profile.status)}
               </CardTitle>
               <Badge variant="secondary" className="mt-1 text-[11px] font-normal">
                 {ROLE_LABELS_HE[row.profile.role] ?? row.profile.role}

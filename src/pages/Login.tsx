@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
 import { Share2, CheckCircle2 } from 'lucide-react'
+import { DEACTIVATED_MESSAGE, isBannedAuthError, takeDeactivatedFlag } from '@/lib/userStatus'
 
 // Batch 4 Phase D4: iOS Safari doesn't fire beforeinstallprompt. Nudge the
 // user through the Share → Add to Home Screen flow when we detect iOS + we
@@ -35,7 +36,8 @@ export default function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
+  // Repair 54: a deactivated account arrives with the flag set (auth.tsx sign-out, banned link) → message.
+  const [error, setError] = useState(() => (takeDeactivatedFlag() ? DEACTIVATED_MESSAGE : ''))
   const [mode, setMode] = useState<'login' | 'forgot' | 'forgot-sent'>('login')
   const [resetLoading, setResetLoading] = useState(false)
   const [resetError, setResetError] = useState<string | null>(null)
@@ -57,7 +59,7 @@ export default function Login() {
       const { error } = await supabase.auth.signInWithPassword({ email, password })
       if (error) {
         console.error('Login error:', error)
-        setError(error.message)
+        setError(isBannedAuthError(error) ? DEACTIVATED_MESSAGE : error.message)
         setLoading(false)
         return
       }
@@ -87,7 +89,7 @@ export default function Login() {
       })
       if (error) {
         console.error('reset error:', error)
-        setResetError('שגיאה בשליחת המייל. ודא שהכתובת רשומה במערכת.')
+        setResetError(isBannedAuthError(error) ? DEACTIVATED_MESSAGE : 'שגיאה בשליחת המייל. ודא שהכתובת רשומה במערכת.')
       } else {
         setMode('forgot-sent')
       }

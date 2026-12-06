@@ -31,13 +31,14 @@ import {
 } from '@/components/SortableHead'
 import HoursEntryDialog from './HoursEntryDialog'
 import HoursReportDialog from './HoursReportDialog'
+import { nameWithStatus } from '@/lib/userStatus'
 import {
   HEBREW_MONTHS, CURRENT_MONTH, CURRENT_YEAR, YEAR_OPTIONS, monthLabel,
 } from './common'
 
 const ALL_EMPLOYEES = '__all__'
 
-type EligibleProfile = { id: string; full_name: string; role: string }
+type EligibleProfile = { id: string; full_name: string; role: string; status?: string | null }
 
 export default function MyHoursView() {
   const { profile } = useAuth()
@@ -301,13 +302,13 @@ export default function MyHoursView() {
                   <span className="line-clamp-1">
                     {employeeId === ALL_EMPLOYEES
                       ? 'כל העובדים'
-                      : profileNameById.get(employeeId) ?? 'כל העובדים'}
+                      : (() => { const e = employees.find((x) => x.id === employeeId); return e ? nameWithStatus(e.full_name, e.status) : 'כל העובדים' })()}
                   </span>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={ALL_EMPLOYEES}>כל העובדים</SelectItem>
                   {employees.map((e) => (
-                    <SelectItem key={e.id} value={e.id}>{e.full_name}</SelectItem>
+                    <SelectItem key={e.id} value={e.id}>{nameWithStatus(e.full_name, e.status)}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>

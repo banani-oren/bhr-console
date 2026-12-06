@@ -63,6 +63,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { INACTIVE_SUFFIX, isInactive } from '@/lib/userStatus'
 
 const MIRRORED_KEYS = new Set([
   'position_name',
@@ -862,17 +863,34 @@ export default function TransactionDialog({
             <span className="text-sm text-gray-600">{value ? 'כן' : 'לא'}</span>
           </div>,
         )
-      case 'employee':
+      case 'employee': {
+        // Repair 54 (D3): new work goes to ACTIVE employees only. A deal that already holds an inactive
+        // employee keeps showing her, labelled "(לא פעיל)" and not selectable again — saving unchanged keeps her.
+        const norm = (x: string) => x.trim().replace(/s+/g, ' ').toLowerCase()
+        const current = typeof value === 'string' && value
+          ? employees.find((e) => norm(e.full_name) === norm(value))
+          : undefined
+        const currentInactive = current && isInactive(current) ? current : null
         return wrap(
           <Select value={(value as string) ?? ''} onValueChange={(v) => setCustom(f.key, v)}>
-            <SelectTrigger><SelectValue placeholder="בחר עובד/ת" /></SelectTrigger>
+            <SelectTrigger>
+              {currentInactive
+                ? <span className="truncate" data-testid="lead-inactive-value">{`${value as string} ${INACTIVE_SUFFIX}`}</span>
+                : <SelectValue placeholder="בחר עובד/ת" />}
+            </SelectTrigger>
             <SelectContent>
-              {employees.map((e) => (
+              {employees.filter((e) => !isInactive(e)).map((e) => (
                 <SelectItem key={e.id} value={e.full_name}>{e.full_name}</SelectItem>
               ))}
+              {currentInactive && (
+                <SelectItem key={currentInactive.id} value={value as string} disabled>
+                  {`${currentInactive.full_name} ${INACTIVE_SUFFIX}`}
+                </SelectItem>
+              )}
             </SelectContent>
           </Select>,
         )
+      }
       default:
         return null
     }

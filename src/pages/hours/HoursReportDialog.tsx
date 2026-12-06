@@ -16,9 +16,10 @@ import TransactionDialog from '@/components/TransactionDialog'
 import type { DialogInitial } from '@/components/TransactionDialog'
 import { formatDate } from '@/lib/dates'
 import { BRAND_LOGO_PNG } from '@/lib/brandLogoData'
+import { activeFirst, nameWithStatus } from '@/lib/userStatus'
 import { todayIso } from './common'
 
-type EligibleProfile = Pick<Profile, 'id' | 'full_name' | 'role'>
+type EligibleProfile = Pick<Profile, 'id' | 'full_name' | 'role'> & { status?: string | null }
 
 export type HoursReportDialogProps = {
   open: boolean
@@ -85,13 +86,15 @@ export default function HoursReportDialog({ open, onOpenChange, presetClientId }
     queryFn: async () => {
       const { data, error } = await supabase
         .from('client_time_log_permissions')
-        .select('profile_id, profiles(id, full_name, role)')
+        .select('profile_id, profiles(id, full_name, role, status)')
         .eq('client_id', clientId)
       if (error) throw error
       const rows = (data as unknown as Array<{ profiles: EligibleProfile | EligibleProfile[] | null }> | null) ?? []
-      return rows
+      // Repair 54: a report/billing filter (history) — an inactive employee's unbilled hours stay billable,
+      // so she stays listed, labelled "(לא פעיל)", after the active ones.
+      return activeFirst(rows
         .flatMap((r) => (Array.isArray(r.profiles) ? r.profiles : r.profiles ? [r.profiles] : []))
-        .filter(Boolean)
+        .filter(Boolean))
     },
   })
 
@@ -269,7 +272,7 @@ export default function HoursReportDialog({ open, onOpenChange, presetClientId }
                         active ? 'bg-purple-600 text-white border-purple-600' : 'bg-muted/30 border-muted text-muted-foreground hover:bg-purple-50'
                       }`}
                     >
-                      {p.full_name}
+                      {nameWithStatus(p.full_name, p.status)}
                     </button>
                   )
                 })}

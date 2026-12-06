@@ -18,7 +18,10 @@ export type Profile = {
   hours_category_enabled: boolean
   password_set: boolean
   phone: string | null
-  status: string
+  /** Repair 54: 'inactive' = deactivated (cannot log in; every record kept). */
+  status: 'active' | 'inactive'
+  deactivated_at?: string | null
+  deactivated_by?: string | null
   created_at: string
 }
 

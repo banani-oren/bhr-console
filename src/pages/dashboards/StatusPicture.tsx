@@ -28,6 +28,7 @@ import PaperlessEventActions, { type PaperlessLink } from '@/components/Paperles
 import TransactionDialog from '@/components/TransactionDialog'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { nameWithStatus } from '@/lib/userStatus'
 import { cn } from '@/lib/utils'
 
 type ClientLink = PicClient & { company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
@@ -163,7 +164,7 @@ function BonusLine() {
   const rows = useMemo(() => profiles.map((p) => {
     const mine = events.filter((e) => normalizeLead(e.service_lead) === normalizeLead(p.full_name))
     const m = buildBonusLedger(mine, p.bonus_model?.tiers ?? [], todayKey).get(todayKey)
-    return { id: p.id, name: p.full_name, actual: m?.actualBonus ?? 0, forecast: m?.forecastBonus ?? 0 }
+    return { id: p.id, name: nameWithStatus(p.full_name, p.status), actual: m?.actualBonus ?? 0, forecast: m?.forecastBonus ?? 0 }
   }), [profiles, events, todayKey])
   const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
   if (rows.length === 0) return <p className="text-xs text-muted-foreground">לא הוגדרו מודלי בונוס</p>

@@ -5,6 +5,7 @@ import { Trophy, ChevronLeft } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import type { Profile } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { nameWithStatus } from '@/lib/userStatus'
 import {
   fetchBonusEvents,
   buildBonusLedger,
@@ -99,7 +100,7 @@ export default function BonusWidget() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium truncate">{profile.full_name}</span>
+                      <span className="font-medium truncate">{nameWithStatus(profile.full_name, profile.status)}</span>
                       <span className="text-xs text-muted-foreground">
                         {ILS.format(m.actualRevenue)} / {ILS.format(nextMin)}
                       </span>

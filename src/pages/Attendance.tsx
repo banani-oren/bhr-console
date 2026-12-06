@@ -1,3 +1,4 @@
+import { nameWithStatus } from '@/lib/userStatus'
 import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Clock, LogIn, LogOut, CalendarRange, Pencil, Trash2, Download, Send, RotateCcw } from 'lucide-react'
@@ -53,7 +54,7 @@ const HE_MONTHS = [
   'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר',
 ]
 
-type EmployeeOption = { id: string; full_name: string; role: string }
+type EmployeeOption = { id: string; full_name: string; role: string; status?: string | null }
 
 type ReportRow = {
   profileId: string
@@ -641,6 +642,11 @@ function AttendanceReport({ today }: { today: string }) {
     for (const e of employees) m.set(e.id, e.full_name)
     return m
   }, [employees])
+  // Repair 54: an inactive employee stays selectable in the report (month view, approval strip, PDF), labelled.
+  const selectedEmployeeLabel = (() => {
+    const e = employees.find((x) => x.id === employeeId)
+    return e ? nameWithStatus(e.full_name, e.status) : nameById.get(employeeId)
+  })()
 
   // Name resolution is intentionally NOT done inside queryFn: the report now
   // fires on mount alongside the employees query, so nameById may still be
@@ -747,16 +753,16 @@ function AttendanceReport({ today }: { today: string }) {
           <div className="space-y-1">
             <Label className="text-xs text-purple-700">עובד</Label>
             <Select value={employeeId} onValueChange={(v) => setEmployeeId(v || ALL)}>
-              <SelectTrigger className="w-full min-w-0" title={employeeId === ALL ? 'כל העובדים' : nameById.get(employeeId) ?? undefined} data-testid="report-employee-trigger">
+              <SelectTrigger className="w-full min-w-0" title={employeeId === ALL ? 'כל העובדים' : selectedEmployeeLabel ?? undefined} data-testid="report-employee-trigger">
                 <span className="min-w-0 flex-1 truncate text-right text-sm">
-                  {employeeId === ALL ? 'כל העובדים' : nameById.get(employeeId) ?? '—'}
+                  {employeeId === ALL ? 'כל העובדים' : selectedEmployeeLabel ?? '—'}
                 </span>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={ALL}>כל העובדים</SelectItem>
                 {employees.map((e) => (
                   <SelectItem key={e.id} value={e.id}>
-                    {e.full_name}
+                    {nameWithStatus(e.full_name, e.status)}
                   </SelectItem>
                 ))}
               </SelectContent>

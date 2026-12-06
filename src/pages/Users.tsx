@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
@@ -29,9 +30,18 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Plus, Trash2, KeyRound, Pencil } from 'lucide-react'
+import { Plus, Trash2, KeyRound, Pencil, UserX, RotateCcw } from 'lucide-react'
 import UserEditDialog from '@/components/UserEditDialog'
+import DeactivateUserDialog from '@/components/users/DeactivateUserDialog'
 import { useSaveWatchdog } from '@/hooks/useSaveWatchdog'
+import { errorText, fetchRecordTotals, invokeUserFn, setUserActive, TIMEOUT_MSG } from '@/lib/userAdmin'
+import { isInactive } from '@/lib/userStatus'
+
+// Repair 54: status filter in the URL (?status=active|inactive|all); default = פעילים.
+type StatusFilter = 'active' | 'inactive' | 'all'
+const STATUS_FILTER_LABEL: Record<StatusFilter, string> = { active: 'פעילים', inactive: 'לא פעילים', all: 'הכל' }
+const fmtDateIL = (iso: string | null | undefined) =>
+  iso ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(iso)) : '—'
 
 const ROLE_LABELS: Record<UserRole, string> = {
   admin: 'מנהל',
@@ -94,6 +104,48 @@ export default function Users() {
   const { user: authUser, profile } = useAuth()
   const { data: profiles = [], isLoading } = useProfiles()
   const updateRole = useUpdateRole()
+
+  // Repair 54: status filter + per-user linked-record totals (מחק משתמש only for a user with none).
+  const [searchParams, setSearchParams] = useSearchParams()
+  const statusFilter: StatusFilter = ((s) => (s === 'inactive' || s === 'all' ? s : 'active'))(searchParams.get('status'))
+  const setStatusFilter = (v: StatusFilter) =>
+    setSearchParams((prev) => { const n = new URLSearchParams(prev); if (v === 'active') n.delete('status'); else n.set('status', v); return n }, { replace: true })
+  const visibleProfiles = useMemo(
+    () => profiles.filter((p) => statusFilter === 'all' || (statusFilter === 'inactive' ? isInactive(p) : !isInactive(p))),
+    [profiles, statusFilter],
+  )
+  const showDeactivatedDate = statusFilter === 'inactive'
+  const { data: recordTotals } = useQuery({
+    queryKey: ['user-record-totals'],
+    enabled: profile?.role === 'admin',
+    queryFn: fetchRecordTotals,
+  })
+
+  // Deactivate / reactivate
+  const [deactivateTarget, setDeactivateTarget] = useState<UserProfile | null>(null)
+  const [reactivateTarget, setReactivateTarget] = useState<UserProfile | null>(null)
+  const [isReactivating, setIsReactivating] = useState(false)
+  const [reactivateError, setReactivateError] = useState<string | null>(null)
+  useSaveWatchdog(isReactivating, () => { setIsReactivating(false); setReactivateError(TIMEOUT_MSG) })
+  const refreshUsers = () => {
+    queryClient.invalidateQueries({ queryKey: ['profiles'] })
+    queryClient.invalidateQueries({ queryKey: ['user-record-totals'] })
+  }
+
+  async function handleReactivate() {
+    if (!reactivateTarget) return
+    setIsReactivating(true)
+    setReactivateError(null)
+    try {
+      await setUserActive(reactivateTarget.id, true)
+      refreshUsers()
+      setReactivateTarget(null)
+    } catch (err) {
+      setReactivateError(errorText(err, 'ההפעלה נכשלה'))
+    } finally {
+      setIsReactivating(false)
+    }
+  }
 
   // Impersonation ("התחבר בתור")
   const [impersonatingId, setImpersonatingId] = useState<string | null>(null)
@@ -172,21 +224,15 @@ export default function Users() {
     if (!inviteForm.email.trim() || !inviteForm.full_name.trim()) return
     setIsInviting(true)
     setInviteError(null)
-    // 10s abort so a hung edge-function call can't leave the button stuck forever.
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new DOMException('timeout', 'AbortError')), 10000)
+    // 10s abort + Promise.race inside invokeUserFn; a 409 answer carries its Hebrew message (Repair 54:
+    // "קיים משתמש לא פעיל עם כתובת זו — ניתן להפעיל אותו מחדש מרשימת הלא פעילים.").
     try {
-      const { data, error } = await supabase.functions.invoke('invite-user', {
-        body: {
-          email: inviteForm.email.trim(),
-          full_name: inviteForm.full_name.trim(),
-          role: inviteForm.role,
-        },
-        signal: controller.signal,
+      const data = await invokeUserFn<{ email_warning?: string | null }>('invite-user', {
+        email: inviteForm.email.trim(),
+        full_name: inviteForm.full_name.trim(),
+        role: inviteForm.role,
       })
-      if (error) throw new Error(error.message)
-      if (data?.error) throw new Error(data.error)
-      queryClient.invalidateQueries({ queryKey: ['profiles'] })
+      refreshUsers()
       setInviteSuccess(true)
       if (data?.email_warning) {
         setInviteWarning(
@@ -194,13 +240,8 @@ export default function Users() {
         )
       }
     } catch (err: unknown) {
-      const isTimeout = err instanceof DOMException && err.name === 'AbortError'
-      const message = isTimeout
-        ? 'השמירה לא הושלמה — פג זמן. בדוק חיבור לאינטרנט ונסה שנית.'
-        : (err instanceof Error ? err.message : 'אירעה שגיאה בעת הזמנת המשתמש')
-      setInviteError(message)
+      setInviteError(errorText(err, 'אירעה שגיאה בעת הזמנת המשתמש'))
     } finally {
-      clearTimeout(timer)
       setIsInviting(false)
     }
   }
@@ -244,27 +285,15 @@ export default function Users() {
     if (!deleteTarget) return
     setIsDeleting(true)
     setDeleteError(null)
-    // 10s abort so a hung edge-function call can't leave the button stuck forever.
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new DOMException('timeout', 'AbortError')), 10000)
+    // 10s abort + Promise.race inside invokeUserFn. The server refuses (409) a user with any record (Repair 54).
     try {
-      const { data, error } = await supabase.functions.invoke('delete-user', {
-        body: { user_id: deleteTarget.id },
-        signal: controller.signal,
-      })
-      if (error) throw new Error(error.message)
-      if (data?.error) throw new Error(data.error)
-      queryClient.invalidateQueries({ queryKey: ['profiles'] })
+      await invokeUserFn('delete-user', { user_id: deleteTarget.id })
+      refreshUsers()
       setDeleteTarget(null)
     } catch (err) {
       console.error('Delete user error:', err)
-      const isTimeout = err instanceof DOMException && err.name === 'AbortError'
-      const message = isTimeout
-        ? 'השמירה לא הושלמה — פג זמן. בדוק חיבור לאינטרנט ונסה שנית.'
-        : (err instanceof Error ? err.message : 'שגיאה במחיקת המשתמש')
-      setDeleteError(message)
+      setDeleteError(errorText(err, 'שגיאה במחיקת המשתמש'))
     } finally {
-      clearTimeout(timer)
       setIsDeleting(false)
     }
   }
@@ -292,6 +321,20 @@ export default function Users() {
         </Button>
       </div>
 
+      <div className="flex items-center gap-2" data-testid="users-status-filter">
+        <span className="text-sm text-muted-foreground whitespace-nowrap">סטטוס:</span>
+        <Select value={statusFilter} onValueChange={(v) => setStatusFilter((v ?? 'active') as StatusFilter)}>
+          <SelectTrigger className="w-32">
+            <span className="text-sm truncate">{STATUS_FILTER_LABEL[statusFilter]}</span>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="active">פעילים</SelectItem>
+            <SelectItem value="inactive">לא פעילים</SelectItem>
+            <SelectItem value="all">הכל</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
       <Card>
         {isLoading ? (
           <div className="p-8 text-center text-muted-foreground">טוען...</div>
@@ -302,24 +345,30 @@ export default function Users() {
                 <TableHead className="text-right">אימייל</TableHead>
                 <TableHead className="text-right">שם</TableHead>
                 <TableHead className="text-right">תפקיד</TableHead>
+                <TableHead className="text-right">סטטוס</TableHead>
+                {showDeactivatedDate && <TableHead className="text-right">תאריך השבתה</TableHead>}
                 <TableHead className="text-right w-32"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {profiles.length === 0 ? (
+              {visibleProfiles.length === 0 ? (
                 <TableRow>
                   <TableCell
-                    colSpan={4}
+                    colSpan={showDeactivatedDate ? 6 : 5}
                     className="text-center text-muted-foreground py-8"
+                    data-testid="users-empty"
                   >
-                    לא נמצאו משתמשים
+                    {statusFilter === 'inactive' ? 'אין משתמשים לא פעילים' : 'לא נמצאו משתמשים'}
                   </TableCell>
                 </TableRow>
               ) : (
-                profiles.map((row) => {
+                visibleProfiles.map((row) => {
                   const isSelf = authUser?.id === row.id
+                  const inactive = isInactive(row)
+                  const records = recordTotals?.get(row.id)
+                  const hasRecords = (records ?? 0) > 0
                   return (
-                    <TableRow key={row.id}>
+                    <TableRow key={row.id} data-testid={`user-row-${row.id}`} className={inactive ? 'bg-muted/40' : undefined}>
                       <TableCell className="font-mono text-sm">
                         {row.email ?? '—'}
                       </TableCell>
@@ -327,7 +376,7 @@ export default function Users() {
                       <TableCell>
                         <Select
                           value={row.role}
-                          disabled={isSelf || togglingRoleId === row.id}
+                          disabled={isSelf || inactive || togglingRoleId === row.id}
                           onValueChange={(val) => handleChangeRole(row, val as UserRole)}
                         >
                           <SelectTrigger className="h-8 w-32 text-xs">
@@ -347,8 +396,19 @@ export default function Users() {
                         </Select>
                       </TableCell>
                       <TableCell>
+                        <span
+                          className={inactive
+                            ? 'rounded-full border border-gray-300 bg-gray-100 px-2 py-0.5 text-xs text-gray-600'
+                            : 'rounded-full border border-green-200 bg-green-50 px-2 py-0.5 text-xs text-green-700'}
+                          data-testid="user-status-badge"
+                        >
+                          {inactive ? 'לא פעיל' : 'פעיל'}
+                        </span>
+                      </TableCell>
+                      {showDeactivatedDate && <TableCell className="text-sm tabular-nums">{fmtDateIL(row.deactivated_at)}</TableCell>}
+                      <TableCell>
                         <div className="flex items-center gap-1">
-                          {profile?.role === 'admin' && !isSelf && (
+                          {profile?.role === 'admin' && !isSelf && !inactive && (
                             <Button
                               size="sm"
                               variant="outline"
@@ -371,7 +431,7 @@ export default function Users() {
                           >
                             <Pencil className="h-4 w-4" />
                           </Button>
-                          <Button
+                          {!inactive && (<Button
                             size="icon"
                             variant="ghost"
                             title={
@@ -390,25 +450,57 @@ export default function Users() {
                             }
                           >
                             <KeyRound className="h-4 w-4" />
-                          </Button>
-                          {resetStatus?.email === row.email && !resetStatus.ok && (
+                          </Button>)}
+                          {!inactive && resetStatus?.email === row.email && !resetStatus.ok && (
                             <span className="text-[11px] text-destructive max-w-[120px] leading-tight">
                               {resetStatus.errorMsg ?? 'שגיאה'}
                             </span>
                           )}
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            title={isSelf ? 'לא ניתן למחוק את עצמך' : 'מחק משתמש'}
-                            disabled={isSelf}
-                            onClick={() => {
-                              setDeleteError(null)
-                              setDeleteTarget(row)
-                            }}
-                            className="text-destructive hover:text-destructive disabled:text-muted-foreground"
+                          {profile?.role === 'admin' && !isSelf && !inactive && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="text-xs h-7 px-2 text-amber-700 border-amber-300 hover:bg-amber-50"
+                              title="השבת משתמש"
+                              data-testid="deactivate-btn"
+                              onClick={() => setDeactivateTarget(row)}
+                            >
+                              <UserX className="h-3.5 w-3.5" />
+                              השבת משתמש
+                            </Button>
+                          )}
+                          {profile?.role === 'admin' && inactive && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="text-xs h-7 px-2 text-green-700 border-green-300 hover:bg-green-50"
+                              title="הפעל מחדש"
+                              data-testid="reactivate-btn"
+                              onClick={() => { setReactivateError(null); setReactivateTarget(row) }}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              הפעל מחדש
+                            </Button>
+                          )}
+                          <span
+                            title={isSelf ? 'לא ניתן למחוק את עצמך' : hasRecords ? 'יש למשתמש רשומות — ניתן רק להשבית' : 'מחק משתמש'}
+                            data-testid="delete-btn-wrap"
                           >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              title={isSelf ? 'לא ניתן למחוק את עצמך' : hasRecords ? 'יש למשתמש רשומות — ניתן רק להשבית' : 'מחק משתמש'}
+                              disabled={isSelf || hasRecords || records === undefined}
+                              data-testid="delete-btn"
+                              onClick={() => {
+                                setDeleteError(null)
+                                setDeleteTarget(row)
+                              }}
+                              className="text-destructive hover:text-destructive disabled:text-muted-foreground"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </span>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -549,6 +641,40 @@ export default function Users() {
                 setDeleteError(null)
               }}
             >
+              ביטול
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <DeactivateUserDialog
+        user={deactivateTarget}
+        people={profiles}
+        onClose={() => setDeactivateTarget(null)}
+        onDone={() => {
+          setDeactivateTarget(null)
+          refreshUsers()
+          queryClient.invalidateQueries({ queryKey: ['transactions'] })
+        }}
+      />
+
+      <Dialog
+        open={!!reactivateTarget}
+        onOpenChange={(open) => { if (!open && !isReactivating) { setReactivateTarget(null); setReactivateError(null) } }}
+      >
+        <DialogContent dir="rtl" className="max-w-sm" data-testid="reactivate-dialog">
+          <DialogHeader>
+            <DialogTitle>הפעלת משתמש מחדש</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            <span className="font-semibold text-foreground">{reactivateTarget?.full_name}</span> יוכל/תוכל להתחבר שוב. התפקיד והנתונים לא משתנים.
+          </p>
+          {reactivateError && <p className="text-sm text-destructive mt-2">{reactivateError}</p>}
+          <DialogFooter className="flex gap-2 flex-row-reverse">
+            <Button onClick={handleReactivate} disabled={isReactivating} className="bg-purple-600 hover:bg-purple-700 text-white" data-testid="reactivate-confirm">
+              {isReactivating ? 'מפעיל...' : 'הפעל'}
+            </Button>
+            <Button variant="outline" onClick={() => { setReactivateTarget(null); setReactivateError(null) }} disabled={isReactivating}>
               ביטול
             </Button>
           </DialogFooter>

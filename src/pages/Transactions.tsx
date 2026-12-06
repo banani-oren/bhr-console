@@ -1,3 +1,4 @@
+import { leadLabel, useInactiveNames } from '@/hooks/useInactiveNames'
 import { useState, useMemo, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Plus, Pencil, Trash2, Search, X, Check, Filter } from 'lucide-react'
@@ -272,14 +273,18 @@ export default function Transactions() {
   }
 
   // Distinct leads (normalised), displayed with the first-seen spelling.
+  // Repair 54: a lead who is an inactive user stays in the filter (history), labelled "(לא פעיל)", after the active ones.
+  const inactiveNames = useInactiveNames(!isRecruiter)
   const leadOptions = useMemo(() => {
     const m = new Map<string, string>()
     for (const t of transactions) {
       const k = normalizeLead(t.service_lead)
       if (k && !m.has(k)) m.set(k, (t.service_lead ?? '').trim())
     }
-    return Array.from(m.entries()).sort((a, b) => a[1].localeCompare(b[1], 'he'))
-  }, [transactions])
+    return Array.from(m.entries())
+      .sort((a, b) => Number(inactiveNames.has(a[0])) - Number(inactiveNames.has(b[0])) || a[1].localeCompare(b[1], 'he'))
+      .map(([k, label]) => [k, leadLabel(label, inactiveNames)] as [string, string])
+  }, [transactions, inactiveNames])
 
   const payRangeActive = !!(payFrom || payTo)
   const anyFilterActive =

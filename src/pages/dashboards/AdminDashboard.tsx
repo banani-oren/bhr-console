@@ -1,3 +1,4 @@
+import { leadLabel, useInactiveNames } from '@/hooks/useInactiveNames'
 import { Fragment, useMemo, useState } from 'react'
 import { format } from 'date-fns'
 import { he } from 'date-fns/locale'
@@ -537,7 +538,15 @@ export default function AdminDashboard() {
   }, [billingEvents, remainder])
 
   const monthlyRevenue = useMemo(() => buildMonthlyRevenue(billingEvents), [billingEvents])
-  const leadRevenue = useMemo(() => buildLeadRevenue(billingEvents), [billingEvents])
+  // Repair 54: an inactive lead keeps her bar, labelled "(לא פעיל)".
+  const inactiveNames = useInactiveNames()
+  const leadRevenue = useMemo(
+    () => buildLeadRevenue(billingEvents).map((r) => {
+      const name = leadLabel(r.name, inactiveNames)
+      return { ...r, name, axisLabel: `${name} · ${r.deals} עסקאות` }
+    }),
+    [billingEvents, inactiveNames],
+  )
 
   const recentEvents = useMemo(() => {
     return [...billingEvents]

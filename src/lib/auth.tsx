@@ -8,6 +8,7 @@ import {
 import type { User } from '@supabase/supabase-js'
 import { supabase } from '@/lib/supabase'
 import type { Profile } from '@/lib/types'
+import { markDeactivated } from '@/lib/userStatus'
 
 // ---------------------------------------------------------------------------
 // Context shape
@@ -78,6 +79,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return (data as Profile | null) ?? loadedProfile
     }
 
+    // Repair 54: a deactivated profile (status 'inactive') is signed out at once — locally (its sessions are
+    // already revoked server-side) — and /login shows "החשבון הושבת…". Runs only in the initial load and the
+    // DEFERRED loadProfile path, never inside the onAuthStateChange callback (auth-lock deadlock, see below).
+    const rejectIfInactive = async (p: Profile | null): Promise<boolean> => {
+      if (p?.status !== 'inactive') return false
+      markDeactivated()
+      try { await supabase.auth.signOut({ scope: 'local' }) } catch { /* local sign-out only */ }
+      if (!cancelled) { setUser(null); setProfile(null) }
+      return true
+    }
+
     ;(async () => {
       try {
         const { data } = await supabase.auth.getSession()
@@ -89,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             .eq('id', data.session.user.id)
             .single()
           if (cancelled) return
+          if (await rejectIfInactive(profileRow as Profile | null)) return
           const reconciled = await syncProfileEmailIfStale(
             data.session.user,
             profileRow as Profile | null,
@@ -129,6 +142,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .eq('id', authUser.id)
         .single()
       if (cancelled) return
+      if (await rejectIfInactive(profileRow as Profile | null)) return
       const reconciled = await syncProfileEmailIfStale(
         authUser,
         profileRow as Profile | null,

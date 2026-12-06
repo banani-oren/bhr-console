@@ -319,16 +319,18 @@ export default function Clients() {
 
   // Time-log eligible profiles — Phase B includes admins too (admin is also
   // an employee).
-  const { data: eligibleProfiles = [] } = useQuery<{ id: string; full_name: string; role: string }[]>({
+  // Repair 54 (D3): the list shows ACTIVE employees; an inactive one appears only while still checked
+  // (labelled "(לא פעיל)") so an existing permission is never silently dropped.
+  const { data: eligibleProfiles = [] } = useQuery<{ id: string; full_name: string; role: string; status: string }[]>({
     queryKey: ['eligible-profiles'],
     queryFn: async () => {
       const { data, error } = await supabase
         .from('profiles')
-        .select('id, full_name, role')
+        .select('id, full_name, role, status')
         .in('role', ['admin', 'administration', 'recruiter'])
         .order('full_name', { ascending: true })
       if (error) throw error
-      return data as { id: string; full_name: string; role: string }[]
+      return data as { id: string; full_name: string; role: string; status: string }[]
     },
   })
 
@@ -1145,7 +1147,7 @@ export default function Clients() {
                         {eligibleProfiles.length === 0 ? (
                           <p className="text-xs text-muted-foreground">אין עובדים בתפקיד רכז/מנהלה.</p>
                         ) : (
-                          eligibleProfiles.map((p) => {
+                          eligibleProfiles.filter((p) => p.status !== 'inactive' || form.time_log_permissions.includes(p.id)).map((p) => {
                             const checked = form.time_log_permissions.includes(p.id)
                             return (
                               <label key={p.id} className="flex items-center gap-2 text-sm cursor-pointer hover:bg-purple-50 rounded px-1">
@@ -1161,7 +1163,7 @@ export default function Clients() {
                                     )
                                   }}
                                 />
-                                <span>{p.full_name}</span>
+                                <span>{p.status === 'inactive' ? `${p.full_name} (לא פעיל)` : p.full_name}</span>
                                 <span className="text-xs text-muted-foreground">
                                   ({p.role === 'admin'
                                     ? 'מנהל'

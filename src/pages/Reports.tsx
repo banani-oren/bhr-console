@@ -29,6 +29,7 @@ import {
   type SortState,
 } from '@/components/SortableHead'
 import { exportSheetsToExcel } from '@/lib/excelExport'
+import { leadLabel, useInactiveNames } from '@/hooks/useInactiveNames'
 import FinanceReport from '@/pages/FinanceReport'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -219,6 +220,8 @@ function GiyusReport({ onKind }: { onKind: (k: ReportKind) => void }) {
     return transactions.map((t) => ({ ...t, incomeReceived: incomeByTxn.get(t.id) ?? 0 }))
   }, [transactions, paidEvents])
 
+  // Repair 54: leads who are inactive users stay in the report, labelled "(לא פעיל)".
+  const inactiveNames = useInactiveNames()
   const distinctLeads = useMemo(
     () => Array.from(new Set(transactions.map((t) => t.service_lead).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'he')),
     [transactions],
@@ -339,11 +342,11 @@ function GiyusReport({ onKind }: { onKind: (k: ReportKind) => void }) {
 
           <Select value={leadFilter} onValueChange={(v) => setLeadFilter(v ?? 'all')}>
             <SelectTrigger className="w-36 shrink-0">
-              <span className="text-sm truncate">{leadFilter === 'all' ? 'כל המובילים' : leadFilter}</span>
+              <span className="text-sm truncate">{leadFilter === 'all' ? 'כל המובילים' : leadLabel(leadFilter, inactiveNames)}</span>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">כל המובילים</SelectItem>
-              {distinctLeads.map((l) => (<SelectItem key={l} value={l}>{l}</SelectItem>))}
+              {distinctLeads.map((l) => (<SelectItem key={l} value={l}>{leadLabel(l, inactiveNames)}</SelectItem>))}
             </SelectContent>
           </Select>
 
@@ -379,6 +382,7 @@ function GiyusReport({ onKind }: { onKind: (k: ReportKind) => void }) {
             title="לפי מוביל"
             labelHeader="מוביל"
             groups={groupsByLead}
+            labelFor={(k) => leadLabel(k, inactiveNames)}
             sort={sortLead}
             onToggleSort={(key) => setSortLead((prev) => toggleSortKey(prev, key))}
             expandedKey={expandedLead}
@@ -431,10 +435,12 @@ function GroupBlock({
   onToggleSort,
   expandedKey,
   onToggleExpand,
+  labelFor,
 }: {
   title: string
   labelHeader: string
   groups: GroupRow[]
+  labelFor?: (key: string) => string
   sort: SortState
   onToggleSort: (key: string) => void
   expandedKey: string | null
@@ -467,6 +473,7 @@ function GroupBlock({
                   group={g}
                   expanded={expandedKey === g.key}
                   onToggleExpand={() => onToggleExpand(g.key)}
+                  label={labelFor ? labelFor(g.key) : g.key}
                 />
               ))}
             </TableBody>
@@ -481,10 +488,12 @@ function GroupRows({
   group,
   expanded,
   onToggleExpand,
+  label,
 }: {
   group: GroupRow
   expanded: boolean
   onToggleExpand: () => void
+  label: string
 }) {
   return (
     <>
@@ -492,7 +501,7 @@ function GroupRows({
         <TableCell className="text-center">
           {expanded ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronLeft className="h-4 w-4 text-muted-foreground" />}
         </TableCell>
-        <TableCell className="font-medium">{group.key}</TableCell>
+        <TableCell className="font-medium">{label}</TableCell>
         <TableCell>{group.opened}</TableCell>
         <TableCell>{group.closed}</TableCell>
         <TableCell>{group.closeRatio != null ? `${group.closeRatio}%` : '—'}</TableCell>

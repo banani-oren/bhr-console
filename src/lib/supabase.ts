@@ -14,6 +14,12 @@ if (typeof window !== 'undefined') {
   const sp = new URLSearchParams(window.location.search)
   const isRecoveryQuery = sp.get('type') === 'recovery' || sp.has('code')
 
+  // Repair 54: a reset / magic link of a deactivated (banned) account comes back with
+  // error_code=user_banned — show "החשבון הושבת…" on /login and nothing else.
+  if (window.location.hash.includes('user_banned') || window.location.search.includes('user_banned')) {
+    try { window.sessionStorage.setItem('bhr_deactivated', '1') } catch { /* blocked */ }
+  }
+
   if (isRecoveryHash || isRecoveryQuery) {
     try {
       window.sessionStorage.setItem('bhr_recovery_mode', '1')
