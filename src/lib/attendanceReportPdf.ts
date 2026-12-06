@@ -38,8 +38,8 @@ const COLS: Array<{ key: 'date' | 'status' | 'in' | 'out' | 'hours' | 'note'; la
   { key: 'status', label: 'סטטוס', w: 38 },
   { key: 'in', label: 'כניסה', w: 15 },
   { key: 'out', label: 'יציאה', w: 27 },
-  { key: 'hours', label: 'שעות', w: 15 },
-  { key: 'note', label: 'הערה', w: RIGHT - LEFT - (25 + 38 + 15 + 27 + 15) },
+  { key: 'hours', label: 'שעות', w: 21 },
+  { key: 'note', label: 'הערה', w: RIGHT - LEFT - (25 + 38 + 15 + 27 + 21) },
 ]
 
 function textR(doc: jsPDF, s: string, x: number, y: number) {
@@ -158,7 +158,8 @@ export function buildAttendanceReportPdf(data: AttendancePdfData, fonts: PdfFont
       const outX = x
       doc.setFont(FONT, 'normal'); doc.setFontSize(8.3)
       pairs.forEach((p, i) => {
-        const txt = p.outEntry ? formatTime(p.outEntry.logged_at) : d.checked ? 'פתוח — חסרה יציאה' : 'פתוח'
+        // the status column already reads "פתוח — חסרה יציאה"; this cell only marks the missing exit
+        const txt = p.outEntry ? formatTime(p.outEntry.logged_at) : d.checked ? 'חסרה יציאה' : 'פתוח'
         doc.setTextColor(...(p.outEntry ? INK : ([185, 28, 28] as [number, number, number])))
         textR(doc, fit(doc, txt, COLS[3].w - 3), outX - 1.5, base + i * LINE_H)
       })

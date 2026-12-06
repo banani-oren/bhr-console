@@ -259,7 +259,7 @@ function ApprovalPanel({
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(false)}>ביטול</Button>
         </div>
       ) : (
-        <Button className="bg-purple-600 hover:bg-purple-700 text-white" disabled={blocked} onClick={() => setConfirming(true)} data-testid="approve-btn">
+        <Button className="self-start bg-purple-600 hover:bg-purple-700 text-white" disabled={blocked} onClick={() => setConfirming(true)} data-testid="approve-btn">
           אני מאשר/ת את דוח הנוכחות של {name}
         </Button>
       )}

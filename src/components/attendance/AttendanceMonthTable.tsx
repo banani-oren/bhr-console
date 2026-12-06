@@ -118,7 +118,7 @@ function DayRow({
   const canAdd = canEdit && !!onAddReport
 
   return (
-    <TableRow id={`day-${d.date}`} className={`${rowClass} ${highlighted ? 'ring-2 ring-inset ring-purple-500' : ''} align-top`}
+    <TableRow id={`day-${d.date}`} className={`${rowClass} ${highlighted ? 'ring-2 ring-inset ring-purple-500' : ''} [&>td]:align-top`}
       data-testid="day-row" data-date={d.date} data-status={d.status} data-type={d.type}>
       <TableCell className="text-right whitespace-nowrap font-medium">
         <div className={LINE}><span>{HE_DAYS[d.weekday]}</span>&nbsp;<span dir="ltr">{formatWorkDate(d.date).slice(0, 5)}</span></div>
