@@ -1,4 +1,5 @@
 // Repair 46 — send-billing-email (deployed entry). POST { event_id, to[], body, upsell_key?, report_pdf_b64, subject_prefix? }.
+// Repair 56: + { kind: 'receipt' } → the thank-you e-mail with the חשבונית מס/קבלה (no report PDF; see handler.ts).
 // verify_jwt=true + profiles.role = 'admin' (403 otherwise). Wires ONLY the real fetch (Microsoft Graph).
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { handle } from './handler.ts'

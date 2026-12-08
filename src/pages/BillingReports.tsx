@@ -29,6 +29,7 @@ import ClientPicker from '@/components/ClientPicker'
 import CollectionForecastDialog from '@/components/CollectionForecastDialog'
 import TransactionDialog from '@/components/TransactionDialog'
 import PaperlessEventActions from '@/components/PaperlessEventActions'
+import PaperlessReceiptActions from '@/components/PaperlessReceiptActions'
 import { useReminderStats } from '@/hooks/useReminderStats'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { Button } from '@/components/ui/button'
@@ -74,6 +75,8 @@ type DealWithEvents = Transaction & { billing_events: { amount: number | string;
 type PaperlessClientLink = { id: string; name: string; company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
 type PaperlessRowCtx = {
   isAdmin: boolean
+  /** Repair 56: the viewer's role (admin → receipt actions; administration → passive "ממתין להפקת חשבונית מס/קבלה"). */
+  role: string | null
   /** Repair 50: the client + last-reminder stat of this event, for the "שלח תזכורת" row action */
   reminder: { clientId: string | null; today: string; stat?: { count: number; last: string | null } }
   link: PaperlessClientLink | null
@@ -230,6 +233,7 @@ export default function BillingReports() {
   const { data: reminderStats } = useReminderStats(isAdmin)
   const paperlessCtx = (e: EventWithTxn): PaperlessRowCtx => ({
     isAdmin,
+    role: profile?.role ?? null,
     reminder: { clientId: e.transactions.client_id ?? null, today, stat: reminderStats?.get(e.id) },
     link: e.transactions.client_id ? linkByClient.get(e.transactions.client_id) ?? null : null,
     siblings: dealById.get(e.transaction_id)?.billing_events ?? [],
@@ -804,6 +808,19 @@ function RemainderDashRow({ row, onOpen }: { row: RemainderRow; onOpen: () => vo
   )
 }
 
+// Repair 56 — the payment date of an invoiced row can be entered before the receipt (the money arrived → issue the
+// חשבונית מס/קבלה). Rows without a חשבון עסקה keep the old rule (only with a receipt number).
+const RECEIPT_LOCKED_TITLE = 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"'
+const isReceiptLocked = (e: { paperless_receipt_status?: string | null }) =>
+  e.paperless_receipt_status === 'issued' || e.paperless_receipt_status === 'issuing' || e.paperless_receipt_status === 'unknown'
+const paymentDateEditable = (e: { invoice_number: string | null; receipt_number: string | null; paperless_receipt_status?: string | null }) =>
+  (!!e.receipt_number || !!e.invoice_number) && !isReceiptLocked(e)
+const paymentDateTitle = (e: { invoice_number: string | null; receipt_number: string | null; paperless_receipt_status?: string | null }) =>
+  isReceiptLocked(e) ? RECEIPT_LOCKED_TITLE : !e.receipt_number && !e.invoice_number ? 'יש להפיק חשבון עסקה תחילה' : undefined
+/** Saving a payment date opens "הפקת חשבונית מס/קבלה" for admin on an invoiced row with no receipt. */
+const opensReceiptDialog = (role: string | null, e: { status: string; invoice_number: string | null; receipt_number: string | null }) =>
+  role === 'admin' && e.status !== 'cancelled' && !!e.invoice_number && !e.receipt_number
+
 function BillingEventDashRow({
   event,
   today,
@@ -828,6 +845,8 @@ function BillingEventDashRow({
   const [receipt, setReceipt] = useState(event.receipt_number ?? '')
   const [busy, setBusy] = useState<string | null>(null)
   const [rowError, setRowError] = useState<string | null>(null)
+  // Repair 56: bumped after a payment date is saved on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only).
+  const [receiptSignal, setReceiptSignal] = useState(0)
   // Repair 36: optimistic "נשלח ללקוח" — an override shown until the refetch lands,
   // dropped (rolled back) if the save fails.
   const [sentOverride, setSentOverride] = useState<boolean | null>(null)
@@ -868,7 +887,7 @@ function BillingEventDashRow({
 
   // Repair 17: the ONLY status-computation + document-pairing logic lives in
   // buildBillingEventPatch — never set status or a paired date/number here.
-  const saveField = async (field: EditableBillingField, value: string) => {
+  const saveField = async (field: EditableBillingField, value: string): Promise<boolean> => {
     setBusy(field)
     setRowError(null)
     const patch = buildBillingEventPatch(event, field, value, transactionApproved)
@@ -878,10 +897,12 @@ function BillingEventDashRow({
       const { error } = await supabase.from('billing_events').update(patch).eq('id', event.id).abortSignal(controller.signal)
       if (error) throw error
       onChanged()
+      return true
     } catch (err) {
       console.error('BillingEventDashRow save error:', err)
       const isTimeout = err instanceof DOMException && err.name === 'AbortError'
       setRowError(isTimeout ? 'פג זמן — נסה שנית' : 'שגיאה בשמירה')
+      return false
     } finally {
       clearTimeout(timer)
       setBusy(null)
@@ -910,6 +931,7 @@ function BillingEventDashRow({
     }
   }
   const hasInvoiceNumber = !!event.invoice_number
+  const receiptLocked = isReceiptLocked(event)
   // The dot: an issued invoice, not marked sent, whose send date is already in the past.
   const lateSend = !sent && isUnsentInvoiceDue({ ...event, invoice_sent: false }, today) && !!event.invoice_send_date && event.invoice_send_date < today
   const lateSendTitle = lateSend && event.invoice_send_date
@@ -1043,19 +1065,34 @@ function BillingEventDashRow({
           onChange={(e) => setReceipt(e.target.value)}
           onBlur={() => receipt !== (event.receipt_number ?? '') && void saveField('receipt_number', receipt)}
           className="h-7 w-[4.5rem] px-1.5 text-xs"
-          disabled={!transactionApproved}
-          title={awaitingApprovalTitle}
+          disabled={!transactionApproved || receiptLocked}
+          title={awaitingApprovalTitle ?? (receiptLocked ? RECEIPT_LOCKED_TITLE : undefined)}
           placeholder={busy === 'receipt_number' ? 'שומר...' : ''}
+        />
+        <PaperlessReceiptActions
+          role={paperless.role}
+          event={event}
+          deal={event.transactions}
+          link={paperless.link}
+          siblings={paperless.siblings}
+          serviceName={paperless.serviceName}
+          onChanged={onChanged}
+          onError={setRowError}
+          openIssueSignal={receiptSignal}
         />
       </TableCell>
       <TableCell className={CELL}>
         <DateInput
           value={paymentDate}
           onChange={(e) => setPaymentDate(e.target.value)}
-          onBlur={() => paymentDate !== (event.payment_date ?? '') && void saveField('payment_date', paymentDate)}
+          onBlur={() => {
+            if (paymentDate === (event.payment_date ?? '')) return
+            const opensReceipt = !!paymentDate && opensReceiptDialog(paperless.role, event)
+            void saveField('payment_date', paymentDate).then((ok) => { if (ok && opensReceipt) setReceiptSignal((n) => n + 1) })
+          }}
           className="h-7 w-[7rem] min-w-0 px-1 text-xs"
-          disabled={!transactionApproved || !event.receipt_number}
-          title={awaitingApprovalTitle ?? (!event.receipt_number ? 'יש להזין מספר חשבונית מס קבלה תחילה' : undefined)}
+          disabled={!transactionApproved || !paymentDateEditable(event)}
+          title={awaitingApprovalTitle ?? paymentDateTitle(event)}
         />
       </TableCell>
     </TableRow>

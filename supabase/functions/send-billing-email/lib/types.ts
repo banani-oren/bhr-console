@@ -19,7 +19,10 @@ export type Profile = {
   hours_category_enabled: boolean
   password_set: boolean
   phone: string | null
-  status: string
+  /** Repair 54: 'inactive' = deactivated (cannot log in; every record kept). */
+  status: 'active' | 'inactive'
+  deactivated_at?: string | null
+  deactivated_by?: string | null
   created_at: string
 }
 
@@ -114,6 +117,16 @@ export type BillingEvent = {
   paperless_document_id?: string | null
   paperless_pdf_path?: string | null
   paperless_issue_error?: string | null
+  /** Repair 56 — the חשבונית מס/קבלה issued from the console. Written ONLY by the claim/release RPCs and the paperless-receipt edge function. */
+  paperless_receipt_status?: 'issuing' | 'issued' | 'failed' | 'unknown' | null
+  paperless_receipt_started_at?: string | null
+  paperless_receipt_document_id?: string | null
+  paperless_receipt_pdf_path?: string | null
+  paperless_receipt_error?: string | null
+  paperless_receipt_date?: string | null
+  paperless_receipt_payments?: unknown
+  /** Repair 56 — "סגרתי בפייפרלס": Oren closed the חשבון עסקה in Paperless by hand (RPC bhr_set_bill_closed_manually). */
+  paperless_bill_closed_manually_at?: string | null
   created_at: string
   updated_at: string
 }

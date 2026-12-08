@@ -17,7 +17,10 @@ const targets = {
   // Repair 45: the Paperless issue flow reuses buildBillingEventPatch (status logic) + the shared bill rules.
   'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
   // Repair 46: the send flow marks the row with the same patch builder and shares the e-mail rules.
-  'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail'],
+  // Repair 56: the send flow also sends the thank-you e-mail with the חשבונית מס/קבלה (receiptEmail).
+  'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'receiptEmail'],
+  // Repair 56: חשבונית מס/קבלה — the same bill rules (item line, charge type) + the receipt rules.
+  'paperless-receipt': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill', 'paperlessReceipt'],
   // Repair 50: payment reminders — the eligibility rule (isOverduePayment + 3 working days) and the fixed texts.
   'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail'],
   // Repair 55: the public fill link builds the SAME month model (attendanceMonth) and the SAME month bonus (bonusMonth).
@@ -48,7 +51,7 @@ for (const [fn, files] of Object.entries(targets)) {
 
 // Repair 43 — Deno-native shared modules (supabase/functions/_shared/*.ts) copied verbatim into the functions that import them.
 const sharedTargets = {
-  'paperless-clients': ['paperless'], 'paperless-invoice': ['paperless'],
+  'paperless-clients': ['paperless'], 'paperless-invoice': ['paperless'], 'paperless-receipt': ['paperless'],
   // Repair 46
   'ms-oauth-start': ['tokenCrypto', 'msGraph', 'msOauth'], 'ms-oauth-callback': ['tokenCrypto', 'msGraph', 'msOauth'],
   'send-billing-email': ['tokenCrypto', 'msGraph'],

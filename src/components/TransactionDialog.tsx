@@ -5,6 +5,7 @@ import { RefreshCw, Trash2 } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import PaperlessEventActions, { type PaperlessLink } from '@/components/PaperlessEventActions'
+import PaperlessReceiptActions from '@/components/PaperlessReceiptActions'
 import { useReminderStats } from '@/hooks/useReminderStats'
 import { useSaveWatchdog } from '@/hooks/useSaveWatchdog'
 import type {
@@ -1351,6 +1352,7 @@ function BillingEventsPanel({
               onDeleted={onChange}
               paperless={{
                 isAdmin: profile?.role === 'admin',
+                role: profile?.role ?? null,
                 deal: transaction,
                 link: selectedClient
                   ? { paperless_client_id: selectedClient.paperless_client_id ?? null, paperless_client_name: selectedClient.paperless_client_name ?? null, company_id: selectedClient.company_id ?? null }
@@ -1625,6 +1627,8 @@ function BillingEventRow({
   /** Repair 46: the same Paperless actions as דוחות חיוב (admin only; one shared component). */
   paperless: {
     isAdmin: boolean
+    /** Repair 56: admin → receipt actions; administration → passive "ממתין להפקת חשבונית מס/קבלה". */
+    role: string | null
     deal: Transaction
     link: PaperlessLink
     siblings: BillingEvent[]
@@ -1640,6 +1644,8 @@ function BillingEventRow({
   const [invoiceNumber, setInvoiceNumber] = useState(event.invoice_number ?? '')
   const [invoiceDateInput, setInvoiceDateInput] = useState(event.invoice_date ?? '')
   const [receiptNumber, setReceiptNumber] = useState(event.receipt_number ?? '')
+  // Repair 56: bumped after a payment date is saved on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only).
+  const [receiptSignal, setReceiptSignal] = useState(0)
   // Part B3.1 (Repair 19, 2026-10-06): תאריך תשלום צפוי exists ONLY once a
   // חשבון עסקה has been issued — i.e. only when invoice_date is set. No more
   // falling back to billing_date (the system's plan, never a commitment).
@@ -1708,7 +1714,7 @@ function BillingEventRow({
     field: EditableBillingField,
     value: string | number | boolean,
     extra?: Record<string, unknown>,
-  ) => {
+  ): Promise<boolean> => {
     setSavingField(field)
     setRowError(null)
     const patch = buildBillingEventPatch(event, field, value, transactionApproved)
@@ -1720,10 +1726,12 @@ function BillingEventRow({
       const { error } = await supabase.from('billing_events').update(patch).eq('id', event.id).abortSignal(controller.signal)
       if (error) throw error
       onSaved()
+      return true
     } catch (err) {
       console.error('BillingEventRow save error:', err)
       const isTimeout = err instanceof DOMException && err.name === 'AbortError'
       setRowError(isTimeout ? 'פג זמן — נסה שנית' : 'שגיאה בשמירה')
+      return false
     } finally {
       clearTimeout(timer)
       setSavingField(null)
@@ -1735,6 +1743,7 @@ function BillingEventRow({
     currency: 'ILS',
     maximumFractionDigits: 0,
   })
+  const receiptLocked = event.paperless_receipt_status === 'issued' || event.paperless_receipt_status === 'issuing' || event.paperless_receipt_status === 'unknown'
 
   return (
     <Card className="p-3 space-y-3">
@@ -1986,6 +1995,8 @@ function BillingEventRow({
                     void saveField('receipt_number', receiptNumber)
                   }
                 }}
+                disabled={receiptLocked}
+                title={receiptLocked ? 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"' : undefined}
                 placeholder={savingField === 'receipt_number' ? 'שומר...' : 'מספר חשבונית'}
               />
             </div>
@@ -1998,14 +2009,30 @@ function BillingEventRow({
                 onChange={(e) => setPaymentDateActual(e.target.value)}
                 onBlur={() => {
                   if (paymentDateActual !== (event.payment_date ?? '')) {
-                    void saveField('payment_date', paymentDateActual)
+                    // Repair 56: on an invoiced row with no receipt, saving the date opens "הפקת חשבונית מס/קבלה" (admin).
+                    const opensReceipt = !!paymentDateActual && paperless.role === 'admin' && event.status !== 'cancelled' && !!event.invoice_number && !event.receipt_number
+                    void saveField('payment_date', paymentDateActual).then((ok) => { if (ok && opensReceipt) setReceiptSignal((n) => n + 1) })
                   }
                 }}
-                disabled={!event.receipt_number}
-                title={!event.receipt_number ? 'יש להזין מספר חשבונית מס קבלה תחילה' : undefined}
+                disabled={receiptLocked || (!event.receipt_number && !event.invoice_number)}
+                title={receiptLocked
+                  ? 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"'
+                  : !event.receipt_number && !event.invoice_number ? 'יש להפיק חשבון עסקה תחילה' : undefined}
               />
             </div>
           </div>
+          <PaperlessReceiptActions
+            showLabels
+            role={paperless.role}
+            event={event}
+            deal={paperless.deal}
+            link={paperless.link}
+            siblings={paperless.siblings}
+            serviceName={paperless.serviceName}
+            onChanged={onSaved}
+            onError={setRowError}
+            openIssueSignal={receiptSignal}
+          />
         </div>
       </div>
     </Card>

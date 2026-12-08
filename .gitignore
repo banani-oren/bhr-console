@@ -43,3 +43,6 @@ backups/
 scripts/paperless-probe/out/
 scripts/r43/.users.json
 scripts/r43/out/
+
+# Repair 56 QA output (Paperless preview images, search snapshots)
+scripts/r56/out/
