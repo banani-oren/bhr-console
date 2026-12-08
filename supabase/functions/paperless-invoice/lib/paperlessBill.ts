@@ -140,3 +140,26 @@ export function pdfDownloadName(invoiceNumber: string, clientName: string): stri
   const safe = clientName.replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
   return `חשבון עסקה ${invoiceNumber} - ${safe}.pdf`
 }
+
+// ── Repair 58 — מספר הקצאה (Israel Invoices allocation number) ──────────────────────────────────────────
+// Paperless returns it as `sTaxConfirm` (create response + documents.search) and prints it as "הקצאה מספר:".
+// Verified read-only 2026-12-08: every Bill and InvoiceReceipt whose amount BEFORE VAT is ABOVE ₪5,000 carries one;
+// ≤ ₪5,000 (incl. exactly 5,000.00) never does. Legal threshold since 2026-06-01: above ₪5,000 before VAT
+// (Tax Authority directive 1/2025). Change this constant if the threshold changes.
+export const ALLOCATION_THRESHOLD_AGOROT = 500_000
+
+/** A clean allocation value, or null. Digits only; the preview placeholder (all zeros) counts as empty. */
+export function cleanTaxConfirm(v: unknown): string | null {
+  if (v == null) return null
+  const s = String(v).trim()
+  if (!/^\d{1,40}$/.test(s) || /^0+$/.test(s)) return null
+  return s
+}
+
+/** True when a document of this amount (before VAT, agorot) should carry an allocation number but has none. */
+export function allocationMissing(beforeVatAgorot: number, taxConfirm: unknown): boolean {
+  return beforeVatAgorot > ALLOCATION_THRESHOLD_AGOROT && cleanTaxConfirm(taxConfirm) == null
+}
+
+export const MSG_NO_ALLOCATION = 'לא התקבל מספר הקצאה — יש לבדוק בפייפרלס לפני שליחה ללקוח'
+export const ALLOCATION_LABEL = 'מספר הקצאה'

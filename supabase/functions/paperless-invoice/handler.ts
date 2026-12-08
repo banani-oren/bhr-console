@@ -10,7 +10,7 @@
 //   reconcile → for 'unknown': ONE documents.search (today ±1 day) | confirm a match | mark failed.
 //   fetch_pdf → for 'issued' without a stored PDF: ONE documents.search by number → store.
 // The Paperless API key never appears in a response or log; `aParams` is never echoed.
-import { billEligibility, buildBillPayload, chargeTypeOf, isStaleIssuing, pdfStoragePath, vatAgorot } from './lib/paperlessBill.ts'
+import { allocationMissing, billEligibility, buildBillPayload, chargeTypeOf, cleanTaxConfirm, isStaleIssuing, pdfStoragePath, vatAgorot } from './lib/paperlessBill.ts'
 import { buildBillingEventPatch } from './lib/billingEvents.ts'
 import { toAgorot } from './lib/finance.ts'
 import { PaperlessError, isDefiniteRefusal, paperlessIssueMessage } from './lib/paperless.ts'
@@ -130,6 +130,7 @@ async function setStatus(admin: Sb, eventId: string, patch: Record<string, unkno
 /** Write the document number/date exactly as a hand-typed number would, + the issue bookkeeping. */
 async function finalize(
   deps: Deps, c: Ctx, number: string, documentId: string | null, invoiceDate: string, fromStatuses: string[],
+  taxConfirm: string | null = null,
 ): Promise<boolean> {
   const base = {
     status: c.ev.status, billing_date: c.ev.billing_date, invoice_number: null,
@@ -143,6 +144,7 @@ async function finalize(
     paperless_issue_status: 'issued',
     paperless_document_id: documentId,
     paperless_issue_error: null,
+    paperless_tax_confirm: taxConfirm, // Repair 58 — מספר הקצאה (sTaxConfirm)
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     const r = await setStatus(deps.admin, c.ev.id, patch, fromStatuses)
@@ -151,7 +153,7 @@ async function finalize(
   return false
 }
 
-type PdfResult = { path: string | null; message: string | null }
+type PdfResult = { path: string | null; message: string | null; taxConfirm?: string | null }
 
 async function storePdf(deps: Deps, c: Ctx, number: string, urls: unknown[], searchFallback: boolean): Promise<PdfResult> {
   let bytes: Uint8Array | null = null
@@ -163,10 +165,12 @@ async function storePdf(deps: Deps, c: Ctx, number: string, urls: unknown[], sea
     } catch { /* try the next source */ }
   }
   let message: string | null = null
+  let taxConfirm: string | null = null
   if (!bytes && searchFallback) {
     try {
       const found = await searchBills(deps, c, number)
       const hit = found.find((d) => String(d.sDocNumber) === number)
+      taxConfirm = cleanTaxConfirm(hit?.sTaxConfirm) // Repair 58: the same search also carries the allocation number
       if (hit && isAllowedPdfUrl(hit.sURL)) {
         const b = await deps.download(hit.sURL)
         if (isPdf(b)) bytes = b
@@ -175,15 +179,27 @@ async function storePdf(deps: Deps, c: Ctx, number: string, urls: unknown[], sea
       message = e instanceof PaperlessError ? paperlessIssueMessage(e) : 'לא ניתן להוריד את ה-PDF מפייפרלס'
     }
   }
-  if (!bytes) return { path: null, message: message ?? 'ה-PDF לא התקבל מפייפרלס' }
+  if (!bytes) return { path: null, message: message ?? 'ה-PDF לא התקבל מפייפרלס', taxConfirm }
   const path = pdfStoragePath(c.client?.id ?? c.deal.client_id, number)
   const { error } = await deps.admin.storage.from(BUCKET).upload(path, bytes, { contentType: 'application/pdf', upsert: true })
-  if (error) return { path: null, message: 'שמירת ה-PDF נכשלה' }
+  if (error) return { path: null, message: 'שמירת ה-PDF נכשלה', taxConfirm }
   await setStatus(deps.admin, c.ev.id, { paperless_pdf_path: path })
-  return { path, message: null }
+  return { path, message: null, taxConfirm }
 }
 
-type PaperlessDoc = { sDocumentID?: string; dt?: string; sDocNumber?: string | number; sURL?: string; iAmount100?: number; iVAT100?: number; sInvoiceType?: string; sClientID?: string }
+type PaperlessDoc = { sDocumentID?: string; dt?: string; sDocNumber?: string | number; sURL?: string; iAmount100?: number; iVAT100?: number; sInvoiceType?: string; sClientID?: string; sTaxConfirm?: string }
+
+/** Repair 58 — write the allocation number only into an EMPTY column (never overwrite a known value). */
+async function fillTaxConfirm(deps: Deps, eventId: string, value: string | null) {
+  if (!value) return
+  await deps.admin.from('billing_events').update({ paperless_tax_confirm: value }).eq('id', eventId).is('paperless_tax_confirm', null)
+}
+
+/** Repair 58 — the success payload's allocation fields (same rule in the dialog). */
+const allocationOut = (c: Ctx, tax: string | null) => ({
+  tax_confirm: tax,
+  allocation_missing: allocationMissing(toAgorot(c.ev.amount), tax),
+})
 
 /** ONE documents.search around today (±1 day) for the client, Bills only (the API's aInvoiceTypes does not filter — verified). */
 async function searchBills(deps: Deps, c: Ctx, number?: string): Promise<PaperlessDoc[]> {
@@ -256,7 +272,7 @@ async function issueAfterClaim(deps: Deps, c: Ctx, el: Extract<ReturnType<typeof
     itemLine: el.itemLine, amountAgorot: el.amountAgorot,
   })
 
-  let inv: { sInvoiceNumber?: string | number; sDocumentID?: string; sURL?: string; sDownloadPageURL?: string } | undefined
+  let inv: { sInvoiceNumber?: string | number; sDocumentID?: string; sURL?: string; sDownloadPageURL?: string; sTaxConfirm?: string } | undefined
   try {
     const out = await deps.put<{ invoices?: typeof inv[] }>('/api/invoices/create', payload)
     inv = out.invoices?.[0]
@@ -282,7 +298,8 @@ async function issueAfterClaim(deps: Deps, c: Ctx, el: Extract<ReturnType<typeof
   }
 
   const today = jerusalemToday(deps.now())
-  const saved = await finalize(deps, c, number, inv?.sDocumentID ? String(inv.sDocumentID) : null, today, ['issuing'])
+  let tax = cleanTaxConfirm(inv?.sTaxConfirm)
+  const saved = await finalize(deps, c, number, inv?.sDocumentID ? String(inv.sDocumentID) : null, today, ['issuing'], tax)
   if (!saved) {
     // The document exists in Paperless but the console could not record it: keep it findable, never lose it.
     await setStatus(deps.admin, c.ev.id, {
@@ -294,7 +311,8 @@ async function issueAfterClaim(deps: Deps, c: Ctx, el: Extract<ReturnType<typeof
 
   // PDF: never blocks the number write (already done above).
   const pdf = await storePdf(deps, c, number, [inv?.sURL], true)
-  return ok({ invoice_number: number, invoice_date: today, pdf_path: pdf.path, pdf_message: pdf.message })
+  if (!tax && pdf.taxConfirm) { tax = pdf.taxConfirm; await fillTaxConfirm(deps, c.ev.id, tax) }
+  return ok({ invoice_number: number, invoice_date: today, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
 }
 
 async function fetchPdf(deps: Deps, c: Ctx): Promise<HandlerResult> {
@@ -305,6 +323,7 @@ async function fetchPdf(deps: Deps, c: Ctx): Promise<HandlerResult> {
     const docs = await searchBills(deps, c, String(c.ev.invoice_number))
     const hit = docs.find((d) => String(d.sDocNumber) === String(c.ev.invoice_number))
     if (!hit) return fail('not_found_in_paperless', 'המסמך לא נמצא בפייפרלס בטווח התאריכים הקרוב — ייתכן שהופק לפני יותר מיום')
+    await fillTaxConfirm(deps, c.ev.id, cleanTaxConfirm(hit.sTaxConfirm)) // Repair 58
     const pdf = await storePdf(deps, c, String(c.ev.invoice_number), [hit.sURL], false)
     if (!pdf.path) return fail('pdf_failed', pdf.message ?? 'ה-PDF לא התקבל מפייפרלס')
     return ok({ pdf_path: pdf.path })
@@ -340,10 +359,11 @@ async function reconcile(deps: Deps, c: Ctx, body: Record<string, unknown>): Pro
     const { data: used } = await deps.admin.from('billing_events').select('id').eq('invoice_number', number).neq('id', c.ev.id).limit(1)
     if ((used?.length ?? 0) > 0) return fail('number_used', `מספר ${number} כבר רשום באירוע חיוב אחר`)
     const docDate = typeof body.doc_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(body.doc_date) ? body.doc_date.slice(0, 10) : jerusalemToday(deps.now())
-    const saved = await finalize(deps, c, number, docId, docDate, from)
+    const tax = cleanTaxConfirm(body.tax_confirm) // Repair 58 — from the same search result as the number
+    const saved = await finalize(deps, c, number, docId, docDate, from, tax)
     if (!saved) return fail('db_error', 'שמירת המסמך בקונסול נכשלה')
     const pdf = await storePdf(deps, c, number, [body.url], false)
-    return ok({ invoice_number: number, invoice_date: docDate, pdf_path: pdf.path, pdf_message: pdf.message })
+    return ok({ invoice_number: number, invoice_date: docDate, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
   }
 
   // resolution === 'search' — ONE documents.search; Bills of this client for exactly this amount (before VAT).
@@ -360,6 +380,7 @@ async function reconcile(deps: Deps, c: Ctx, body: Record<string, unknown>): Pro
         amount_agorot: Number(d.iAmount100),
         vat_agorot: Number(d.iVAT100 ?? 0),
         url: isAllowedPdfUrl(d.sURL) ? d.sURL : null,
+        tax_confirm: cleanTaxConfirm(d.sTaxConfirm),
       }))
     return ok({ matches, warning: matches.length === 0 ? MSG_WARN_REISSUE : null })
   } catch (e) {
