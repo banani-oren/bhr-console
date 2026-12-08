@@ -12,8 +12,8 @@ export type PreviewData = {
   amount_agorot: number
   vat_agorot: number
 }
-export type IssueData = { invoice_number: string; invoice_date: string; pdf_path: string | null; pdf_message: string | null }
-export type ReconcileMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null }
+export type IssueData = { invoice_number: string; invoice_date: string; pdf_path: string | null; pdf_message: string | null; tax_confirm?: string | null; allocation_missing?: boolean }
+export type ReconcileMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null; tax_confirm?: string | null }
 
 export type InvoiceResult<T> =
   | { ok: true; data: T }

@@ -19,6 +19,8 @@ import { generateBillingReportPdf } from '@/lib/billingReportPdf'
 import { bytesToBase64, sendBillingEmail } from '@/lib/outlookMail'
 import { ConnectOutlookButton, useMailConnection } from '@/components/OutlookConnectionSection'
 import { fetchLastInvoiceSend, fetchLastUpsell } from '@/lib/emailLog'
+import { AllocationAck } from '@/components/AllocationNumber'
+import { MSG_NO_ALLOCATION } from '@/lib/paperlessBill'
 
 export type SendDialogEvent = {
   id: string
@@ -69,12 +71,14 @@ async function loadContext(ev: SendDialogEvent): Promise<Loaded> {
 }
 
 export default function SendBillingEmailDialog({
-  open, onOpenChange, event, onSent,
+  open, onOpenChange, event, onSent, allocationMissing = false,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
   event: SendDialogEvent
   onSent: () => void | Promise<unknown>
+  /** Repair 58 (R2 guard): the bill has no מספר הקצאה although it is above the threshold → warning + explicit confirm. */
+  allocationMissing?: boolean
 }) {
   const { data: conn, isLoading: connLoading } = useMailConnection(open)
   const [ctx, setCtx] = useState<Loaded | null>(null)
@@ -89,6 +93,7 @@ export default function SendBillingEmailDialog({
   const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle')
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<{ marked: boolean; warning?: string } | null>(null)
+  const [allocAck, setAllocAck] = useState(false)
   const startedFor = useRef<string | null>(null)
 
   const number = event.invoice_number ?? ''
@@ -126,7 +131,7 @@ export default function SendBillingEmailDialog({
   }
 
   const connected = !!conn?.connected && !conn.last_error
-  const canSend = phase === 'idle' && !!ctx && connected && recipients.length > 0 && body.trim().length > 0
+  const canSend = phase === 'idle' && !!ctx && connected && recipients.length > 0 && body.trim().length > 0 && (!allocationMissing || allocAck)
 
   const send = async () => {
     let list = recipients
@@ -233,6 +238,12 @@ export default function SendBillingEmailDialog({
                   <Textarea dir="rtl" rows={14} value={body} onChange={(e) => { setBody(e.target.value); setDirty(true) }} data-testid="send-body" className="text-sm leading-relaxed" />
                 </div>
               </>
+            )}
+            {allocationMissing && (
+              <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5" data-testid="send-allocation-missing">
+                <p className="font-medium text-amber-900">{MSG_NO_ALLOCATION}</p>
+                <AllocationAck checked={allocAck} onChange={setAllocAck} testId="send-allocation-ack" />
+              </div>
             )}
             {error && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-red-800" role="alert" data-testid="send-error">{error}</div>}
           </div>

@@ -6,7 +6,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fromAgorot } from '@/lib/finance'
-import { vatAgorot } from '@/lib/paperlessBill'
+import { allocationMissing, vatAgorot } from '@/lib/paperlessBill'
+import { AllocationAck, AllocationLine } from '@/components/AllocationNumber'
 import {
   callPaperlessInvoice, downloadStoredInvoice,
   type IssueData, type PreviewData, type ReconcileMatch,
@@ -47,8 +48,9 @@ export default function PaperlessIssueDialog({
   itemLine: string
   amountAgorot: number
   onChanged: () => void | Promise<unknown>
-  /** Repair 46: after a successful issue, "שלח ללקוח" opens the e-mail dialog (needs the stored PDF). */
-  onSendToClient?: (invoiceNumber: string) => void
+  /** Repair 46: after a successful issue, "שלח ללקוח" opens the e-mail dialog (needs the stored PDF).
+   *  Repair 58: allocationAcked = the admin already ticked "בדקתי בפייפרלס" here (the send dialog does not ask again). */
+  onSendToClient?: (invoiceNumber: string, allocationAcked?: boolean) => void
 }) {
   const [phase, setPhase] = useState<Phase>(mode === 'issue' ? 'previewing' : 'rec_idle')
   const [preview, setPreview] = useState<PreviewData | null>(null)
@@ -58,6 +60,7 @@ export default function PaperlessIssueDialog({
   const [recWarning, setRecWarning] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionMsg, setActionMsg] = useState<string | null>(null)
+  const [allocAck, setAllocAck] = useState(false) // Repair 58 — R2 guard confirm
   const startedFor = useRef<string | null>(null)
 
   const runPreview = async () => {
@@ -72,7 +75,7 @@ export default function PaperlessIssueDialog({
     const key = `${mode}:${event.id}`
     if (startedFor.current === key) return
     startedFor.current = key
-    setPreview(null); setMessage(null); setDone(null); setMatches([]); setRecWarning(null); setActionMsg(null)
+    setPreview(null); setMessage(null); setDone(null); setMatches([]); setRecWarning(null); setActionMsg(null); setAllocAck(false)
     if (mode === 'issue') { setPhase('previewing'); void runPreview() } else setPhase('rec_idle')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, event.id])
@@ -96,7 +99,7 @@ export default function PaperlessIssueDialog({
     setBusyAction('confirm:' + m.number); setMessage(null)
     const r = await callPaperlessInvoice<IssueData>({
       action: 'reconcile', event_id: event.id, resolution: 'confirm',
-      number: m.number, document_id: m.document_id, amount_agorot: m.amount_agorot, doc_date: m.date, url: m.url,
+      number: m.number, document_id: m.document_id, amount_agorot: m.amount_agorot, doc_date: m.date, url: m.url, tax_confirm: m.tax_confirm ?? null,
     })
     setBusyAction(null)
     if (r.ok) { setDone(r.data); setPhase('done'); await onChanged() } else setMessage(r.error)
@@ -138,6 +141,7 @@ export default function PaperlessIssueDialog({
   }
 
   const vat = vatAgorot(amountAgorot)
+  const allocMissing = !!done && allocationMissing(amountAgorot, done.tax_confirm)
   const closeLocked = phase === 'issuing' || phase === 'rec_searching'
 
   return (
@@ -233,6 +237,7 @@ export default function PaperlessIssueDialog({
               <p className="font-semibold">חשבון עסקה {done.invoice_number} הופק בפייפרלס</p>
               <p>תאריך הפקה {dmy(done.invoice_date)} · המספר והתאריך נשמרו בשורה · המסמך לא נשלח ללקוח</p>
             </div>
+            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} />
             {!done.pdf_path && (
               <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="paperless-pdf-missing">
                 קובץ ה-PDF עדיין לא נשמר בקונסול{done.pdf_message ? ` (${done.pdf_message})` : ''}.
@@ -252,11 +257,12 @@ export default function PaperlessIssueDialog({
                 {busyAction === 'report' ? 'מכין…' : 'דוח חיוב ללקוח'}
               </Button>
               {onSendToClient && done.pdf_path && (
-                <Button size="sm" disabled={busyAction !== null} onClick={() => onSendToClient(done.invoice_number)} data-testid="paperless-send-to-client" className="bg-purple-600 hover:bg-purple-700 text-white">
+                <Button size="sm" disabled={busyAction !== null || (allocMissing && !allocAck)} onClick={() => onSendToClient(done.invoice_number, allocMissing && allocAck)} data-testid="paperless-send-to-client" className="bg-purple-600 hover:bg-purple-700 text-white">
                   שלח ללקוח
                 </Button>
               )}
             </div>
+            {allocMissing && onSendToClient && done.pdf_path && <AllocationAck checked={allocAck} onChange={setAllocAck} />}
             {actionMsg && <p className="text-sm text-red-700" role="alert" data-testid="paperless-action-error">{actionMsg}</p>}
           </div>
         )}

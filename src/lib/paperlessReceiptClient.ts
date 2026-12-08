@@ -22,8 +22,11 @@ export type ReceiptIssueData = {
   pdf_path: string | null
   pdf_message: string | null
   bill_document_id: string | null
+  /** Repair 58 — מספר הקצאה + the R2 guard flag (above ₪5,000 before VAT and none returned). */
+  tax_confirm?: string | null
+  allocation_missing?: boolean
 }
-export type ReceiptMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null }
+export type ReceiptMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null; tax_confirm?: string | null }
 export type ReceiptResult<T> = { ok: true; data: T } | { ok: false; code: string; error: string; iCode?: number | null }
 
 const BUCKET = 'paperless-invoices'

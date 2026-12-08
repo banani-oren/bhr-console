@@ -15,6 +15,8 @@ import { buildReceiptBody, receiptAttachmentName, receiptLine, receiptLineKind, 
 import { sendReceiptEmail } from '@/lib/paperlessReceiptClient'
 import { ConnectOutlookButton, useMailConnection } from '@/components/OutlookConnectionSection'
 import { fetchLastReceiptSend, fetchLastUpsell, jerusalemDmy } from '@/lib/emailLog'
+import { AllocationAck } from '@/components/AllocationNumber'
+import { MSG_NO_ALLOCATION } from '@/lib/paperlessBill'
 
 export type ReceiptSendEvent = { id: string; transaction_id: string; event_index: number; advance_applied: number | string | null; receipt_number: string | null }
 
@@ -58,12 +60,14 @@ async function loadContext(ev: ReceiptSendEvent): Promise<Loaded> {
 }
 
 export default function SendReceiptEmailDialog({
-  open, onOpenChange, event, onSent,
+  open, onOpenChange, event, onSent, allocationMissing = false,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
   event: ReceiptSendEvent
   onSent: () => void | Promise<unknown>
+  /** Repair 58 (R2 guard): the receipt has no מספר הקצאה although it is above the threshold → warning + explicit confirm. */
+  allocationMissing?: boolean
 }) {
   const { data: conn, isLoading: connLoading } = useMailConnection(open)
   const [ctx, setCtx] = useState<Loaded | null>(null)
@@ -77,6 +81,7 @@ export default function SendReceiptEmailDialog({
   const [dirty, setDirty] = useState(false)
   const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle')
   const [error, setError] = useState<string | null>(null)
+  const [allocAck, setAllocAck] = useState(false)
   const startedFor = useRef<string | null>(null)
   const number = event.receipt_number ?? ''
 
@@ -110,7 +115,7 @@ export default function SendReceiptEmailDialog({
   }
 
   const connected = !!conn?.connected && !conn.last_error
-  const canSend = phase === 'idle' && !!ctx && connected && recipients.length > 0 && body.trim().length > 0
+  const canSend = phase === 'idle' && !!ctx && connected && recipients.length > 0 && body.trim().length > 0 && (!allocationMissing || allocAck)
 
   const send = async () => {
     let list = recipients
@@ -205,6 +210,12 @@ export default function SendReceiptEmailDialog({
                   <Textarea dir="rtl" rows={12} value={body} onChange={(e) => { setBody(e.target.value); setDirty(true) }} data-testid="receipt-send-body" className="text-sm leading-relaxed" />
                 </div>
               </>
+            )}
+            {allocationMissing && (
+              <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5" data-testid="receipt-send-allocation-missing">
+                <p className="font-medium text-amber-900">{MSG_NO_ALLOCATION}</p>
+                <AllocationAck checked={allocAck} onChange={setAllocAck} testId="receipt-send-allocation-ack" />
+              </div>
             )}
             {error && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-red-800" role="alert" data-testid="receipt-send-error">{error}</div>}
           </div>

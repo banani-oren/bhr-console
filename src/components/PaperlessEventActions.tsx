@@ -5,7 +5,7 @@ import { Fragment, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { FileDown, FilePlus, Ban, Send, SearchCheck, BellRing } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
+import { allocationMissing, billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
 import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { toAgorot } from '@/lib/finance'
 import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
@@ -30,6 +30,8 @@ export type PaperlessActionEvent = {
   paperless_issue_started_at?: string | null
   paperless_pdf_path?: string | null
   paperless_issue_error?: string | null
+  /** Repair 58 — מספר הקצאה of the חשבון עסקה */
+  paperless_tax_confirm?: string | null
   // Repair 50 (reminder eligibility — only read when the host passes `reminder`)
   invoice_date?: string | null
   due_date?: string | null
@@ -70,6 +72,7 @@ export default function PaperlessEventActions({
   const [releaseOpen, setReleaseOpen] = useState(false)
   const [sendOpen, setSendOpen] = useState(false)
   const [sendNumber, setSendNumber] = useState<string | null>(null)
+  const [sendAcked, setSendAcked] = useState(false) // Repair 58: already confirmed in the issue dialog's success step
   const [remindOpen, setRemindOpen] = useState(false)
 
   if (!isAdmin) return null
@@ -123,7 +126,10 @@ export default function PaperlessEventActions({
     await changed()
     setBusy(null)
   }
-  const openSend = (n: string | null) => { setSendNumber(n ?? event.invoice_number); setSendOpen(true) }
+  const openSend = (n: string | null, acked = false) => { setSendNumber(n ?? event.invoice_number); setSendAcked(acked); setSendOpen(true) }
+  // Repair 58 (R2 guard): a bill issued from the console above ₪5,000 before VAT with no מספר הקצאה → the send dialog
+  // shows the warning and needs the explicit confirm (unless it was already given in the success step).
+  const sendAllocMissing = issueStatus === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_tax_confirm)
 
   return (
     <Fragment>
@@ -191,7 +197,7 @@ export default function PaperlessEventActions({
           itemLine={itemLineText}
           amountAgorot={toAgorot(event.amount)}
           onChanged={changed}
-          onSendToClient={(n) => { setPdOpen(false); openSend(n) }}
+          onSendToClient={(n, acked) => { setPdOpen(false); openSend(n, !!acked) }}
         />
       )}
       {releaseOpen && (
@@ -210,6 +216,7 @@ export default function PaperlessEventActions({
           onOpenChange={setSendOpen}
           event={{ id: event.id, transaction_id: event.transaction_id, event_index: event.event_index, amount: event.amount, description: event.description, advance_applied: event.advance_applied, invoice_number: sendNumber }}
           onSent={changed}
+          allocationMissing={sendAllocMissing && !sendAcked}
         />
       )}
     </Fragment>

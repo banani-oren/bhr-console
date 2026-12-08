@@ -10,13 +10,14 @@ import { Ban, ExternalLink, FileDown, FilePlus, SearchCheck, Send } from 'lucide
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
+import { allocationMissing, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
 import { awaitsReceipt, billNotClosed, paperlessBillLink, receiptEligibility } from '@/lib/paperlessReceipt'
 import { callPaperlessReceipt, downloadStoredReceipt, setBillClosedManually } from '@/lib/paperlessReceiptClient'
 import { useReceiptSends, RECEIPT_SENDS_KEY } from '@/hooks/useReceiptSends'
 import { jerusalemDmy } from '@/lib/emailLog'
 import PaperlessReceiptDialog from '@/components/PaperlessReceiptDialog'
 import SendReceiptEmailDialog from '@/components/SendReceiptEmailDialog'
+import { toAgorot } from '@/lib/finance'
 import type { PaperlessActionDeal, PaperlessLink } from '@/components/PaperlessEventActions'
 import { cn } from '@/lib/utils'
 
@@ -36,6 +37,8 @@ export type ReceiptActionEvent = {
   paperless_receipt_pdf_path?: string | null
   paperless_receipt_error?: string | null
   paperless_bill_closed_manually_at?: string | null
+  /** Repair 58 — מספר הקצאה of the חשבונית מס/קבלה */
+  paperless_receipt_tax_confirm?: string | null
 }
 
 const jerusalemToday = () =>
@@ -63,6 +66,7 @@ export default function PaperlessReceiptActions({
   const [dlgMode, setDlgMode] = useState<'issue' | 'reconcile'>('issue')
   const [sendOpen, setSendOpen] = useState(false)
   const [sendNumber, setSendNumber] = useState<string | null>(null)
+  const [sendAcked, setSendAcked] = useState(false) // Repair 58: already confirmed in the success step
   const [releaseOpen, setReleaseOpen] = useState(false)
   const [closeOpen, setCloseOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -127,7 +131,9 @@ export default function PaperlessReceiptActions({
     await changed()
     setBusy(null)
   }
-  const openSend = (n: string | null) => { setSendNumber(n ?? event.receipt_number); setSendOpen(true) }
+  const openSend = (n: string | null, acked = false) => { setSendNumber(n ?? event.receipt_number); setSendAcked(acked); setSendOpen(true) }
+  // Repair 58 (R2 guard): a console-issued receipt above ₪5,000 before VAT with no מספר הקצאה → warning + confirm in the send dialog.
+  const sendAllocMissing = st === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_receipt_tax_confirm)
 
   // Opened by the host after a payment date was saved on a row without a חשבון עסקה number (should not happen — the input
   // is disabled there — but the dialog then says why instead of offering anything).
@@ -199,7 +205,7 @@ export default function PaperlessReceiptActions({
           itemLine={itemLine}
           blockedReason={blockedReason}
           onChanged={changed}
-          onSendToClient={(n) => { setDlgOpen(false); openSend(n) }}
+          onSendToClient={(n, acked) => { setDlgOpen(false); openSend(n, !!acked) }}
         />
       )}
       {sendOpen && sendNumber && (
@@ -208,6 +214,7 @@ export default function PaperlessReceiptActions({
           onOpenChange={setSendOpen}
           event={{ id: event.id, transaction_id: event.transaction_id, event_index: event.event_index, advance_applied: event.advance_applied, receipt_number: sendNumber }}
           onSent={changed}
+          allocationMissing={sendAllocMissing && !sendAcked}
         />
       )}
       {releaseOpen && (

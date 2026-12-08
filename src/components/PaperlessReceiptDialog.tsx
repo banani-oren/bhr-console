@@ -11,7 +11,8 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fromAgorot, toAgorot } from '@/lib/finance'
-import { vatAgorot } from '@/lib/paperlessBill'
+import { allocationMissing, vatAgorot } from '@/lib/paperlessBill'
+import { AllocationAck, AllocationLine } from '@/components/AllocationNumber'
 import {
   APP_TYPES, CREDIT_TYPES, PAYMENT_METHODS, defaultPaymentLines, normalizePaymentLines, paperlessBillLink,
   totalWithVatAgorot, validatePaymentLines, type PaymentLines, type PaymentMethod,
@@ -64,7 +65,8 @@ export default function PaperlessReceiptDialog({
   /** When set (e.g. "יש להפיק חשבון עסקה תחילה"), the dialog explains it and offers nothing else. */
   blockedReason?: string | null
   onChanged: () => void | Promise<unknown>
-  onSendToClient?: (receiptNumber: string) => void
+  /** Repair 58: allocationAcked = the admin already ticked "בדקתי בפייפרלס" in the success step. */
+  onSendToClient?: (receiptNumber: string, allocationAcked?: boolean) => void
 }) {
   const amountAgorot = toAgorot(event.amount)
   const totalAgorot = totalWithVatAgorot(amountAgorot)
@@ -77,6 +79,7 @@ export default function PaperlessReceiptDialog({
   const [recWarning, setRecWarning] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionMsg, setActionMsg] = useState<string | null>(null)
+  const [allocAck, setAllocAck] = useState(false) // Repair 58 — R2 guard confirm
   const [closedChecked, setClosedChecked] = useState(false)
   const startedFor = useRef<string | null>(null)
 
@@ -128,7 +131,7 @@ export default function PaperlessReceiptDialog({
     const key = `${mode}:${event.id}`
     if (startedFor.current === key) return
     startedFor.current = key
-    setPreview(null); setPreviewedLines(null); setMessage(null); setDone(null); setMatches([]); setRecWarning(null); setActionMsg(null); setClosedChecked(false)
+    setPreview(null); setPreviewedLines(null); setMessage(null); setDone(null); setMatches([]); setRecWarning(null); setActionMsg(null); setClosedChecked(false); setAllocAck(false)
     resetForm()
     if (blockedReason) { setPhase('blocked'); return }
     if (mode === 'issue') void runPreview(defaultPaymentLines(amountAgorot))
@@ -164,7 +167,7 @@ export default function PaperlessReceiptDialog({
     setBusyAction('confirm:' + m.number); setMessage(null)
     const r = await callPaperlessReceipt<ReceiptIssueData>({
       action: 'reconcile', event_id: event.id, resolution: 'confirm',
-      number: m.number, document_id: m.document_id, amount_agorot: m.amount_agorot, doc_date: m.date, url: m.url,
+      number: m.number, document_id: m.document_id, amount_agorot: m.amount_agorot, doc_date: m.date, url: m.url, tax_confirm: m.tax_confirm ?? null,
     })
     setBusyAction(null)
     if (r.ok) { setDone(r.data); setPhase('done'); await onChanged() } else setMessage(r.error)
@@ -199,6 +202,7 @@ export default function PaperlessReceiptDialog({
   }
 
   const vat = vatAgorot(amountAgorot)
+  const allocMissing = !!done && allocationMissing(amountAgorot, done.tax_confirm)
   const closeLocked = phase === 'issuing' || phase === 'rec_searching'
   const showForm = mode === 'issue' && ['previewing', 'ready', 'preview_error', 'issuing', 'issue_error'].includes(phase)
   const bill = paperlessBillLink(done?.bill_document_id ?? event.paperless_document_id ?? null)
@@ -358,6 +362,7 @@ export default function PaperlessReceiptDialog({
               <p className="font-semibold">חשבונית מס/קבלה {done.receipt_number} הופקה בפייפרלס</p>
               <p>תאריך המסמך {dmy(done.receipt_date)} · תאריך תשלום {dmy(done.payment_date)} · החיוב סומן "שולם" · המסמך לא נשלח ללקוח</p>
             </div>
+            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} testId="receipt-allocation-line" />
             {!done.pdf_path && (
               <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="receipt-pdf-missing">
                 קובץ ה-PDF עדיין לא נשמר בקונסול{done.pdf_message ? ` (${done.pdf_message})` : ''}.
@@ -374,11 +379,12 @@ export default function PaperlessReceiptDialog({
                 </Button>
               )}
               {onSendToClient && done.pdf_path && (
-                <Button size="sm" disabled={busyAction !== null} onClick={() => onSendToClient(done.receipt_number)} data-testid="receipt-send-to-client" className="bg-purple-600 hover:bg-purple-700 text-white">
+                <Button size="sm" disabled={busyAction !== null || (allocMissing && !allocAck)} onClick={() => onSendToClient(done.receipt_number, allocMissing && allocAck)} data-testid="receipt-send-to-client" className="bg-purple-600 hover:bg-purple-700 text-white">
                   שלח ללקוח
                 </Button>
               )}
             </div>
+            {allocMissing && onSendToClient && done.pdf_path && <AllocationAck checked={allocAck} onChange={setAllocAck} testId="receipt-allocation-ack" />}
             {/* Phase 0: the public API cannot issue the receipt "from within" the bill, so Oren closes the bill in Paperless. */}
             <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2" data-testid="receipt-close-bill">
               <p className="font-medium">נשאר לסגור את חשבון העסקה {event.invoice_number} בפייפרלס</p>

@@ -6,6 +6,7 @@ import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import PaperlessEventActions, { type PaperlessLink } from '@/components/PaperlessEventActions'
 import PaperlessReceiptActions from '@/components/PaperlessReceiptActions'
+import { AllocationLine } from '@/components/AllocationNumber'
 import { useReminderStats } from '@/hooks/useReminderStats'
 import { useSaveWatchdog } from '@/hooks/useSaveWatchdog'
 import type {
@@ -50,7 +51,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Card } from '@/components/ui/card'
-import { computeHoursInvoiceAmount, isGiyusName, sumEventInvoice } from '@/lib/finance'
+import { computeHoursInvoiceAmount, isGiyusName, sumEventInvoice, toAgorot } from '@/lib/finance'
 import { buildDealEvents } from '@/lib/dealEvents'
 import { HOURS_SERVICE_NAME, hoursCloseFields, isHoursServiceName } from '@/lib/hoursService'
 import { Badge } from '@/components/ui/badge'
@@ -1858,6 +1859,10 @@ function BillingEventRow({
               />
             </div>
           </div>
+          {/* Repair 58 — מספר הקצאה of the חשבון עסקה (admin only): the stored value, or — for a console-issued bill — the R2 state. */}
+          {paperless.isAdmin && event.invoice_number && (event.paperless_tax_confirm || event.paperless_issue_status === 'issued') && (
+            <AllocationLine value={event.paperless_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-bill-allocation" />
+          )}
           {paperless.isAdmin && reminderStat && reminderStat.count > 0 && reminderLast && (
             <p className="text-xs text-muted-foreground" data-testid="reminder-summary">תזכורות תשלום: {reminderStat.count} · אחרונה {reminderLast}</p>
           )}
@@ -2033,6 +2038,10 @@ function BillingEventRow({
             onError={setRowError}
             openIssueSignal={receiptSignal}
           />
+          {/* Repair 58 — מספר הקצאה of the חשבונית מס/קבלה (admin only). */}
+          {paperless.isAdmin && event.receipt_number && (event.paperless_receipt_tax_confirm || event.paperless_receipt_status === 'issued') && (
+            <AllocationLine value={event.paperless_receipt_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-receipt-allocation" />
+          )}
         </div>
       </div>
     </Card>

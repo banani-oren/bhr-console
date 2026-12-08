@@ -1001,7 +1001,9 @@ function BillingEventDashRow({
           onBlur={() => invoice !== (event.invoice_number ?? '') && void saveField('invoice_number', invoice)}
           className="h-7 w-[4.5rem] px-1.5 text-xs"
           disabled={!transactionApproved}
-          title={awaitingApprovalTitle}
+          title={awaitingApprovalTitle ?? (paperless.isAdmin && event.invoice_number && event.paperless_tax_confirm ? `מספר הקצאה: ${event.paperless_tax_confirm}` : undefined)}
+          data-allocation={paperless.isAdmin && event.invoice_number ? event.paperless_tax_confirm ?? '' : undefined}
+          data-testid="row-invoice-number"
           placeholder={busy === 'invoice_number' ? 'שומר...' : ''}
         />
         <PaperlessEventActions
@@ -1066,7 +1068,9 @@ function BillingEventDashRow({
           onBlur={() => receipt !== (event.receipt_number ?? '') && void saveField('receipt_number', receipt)}
           className="h-7 w-[4.5rem] px-1.5 text-xs"
           disabled={!transactionApproved || receiptLocked}
-          title={awaitingApprovalTitle ?? (receiptLocked ? RECEIPT_LOCKED_TITLE : undefined)}
+          title={awaitingApprovalTitle ?? ([receiptLocked ? RECEIPT_LOCKED_TITLE : null, paperless.isAdmin && event.receipt_number && event.paperless_receipt_tax_confirm ? `מספר הקצאה: ${event.paperless_receipt_tax_confirm}` : null].filter(Boolean).join(' · ') || undefined)}
+          data-allocation={paperless.isAdmin && event.receipt_number ? event.paperless_receipt_tax_confirm ?? '' : undefined}
+          data-testid="row-receipt-number"
           placeholder={busy === 'receipt_number' ? 'שומר...' : ''}
         />
         <PaperlessReceiptActions
