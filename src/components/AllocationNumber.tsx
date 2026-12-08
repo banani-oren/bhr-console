@@ -133,7 +133,7 @@ export function AllocationRowAction({ kind, eventId, documentId, missing, onRefr
           )}
         </div>
       )}
-      {msg && <div className={cn('mt-0.5 text-[10px] leading-tight', toneCls[msg.tone])} data-testid={testId + '-msg'}>{msg.text}</div>}
+      {msg && <div className={cn('mt-0.5 max-w-[5.5rem] whitespace-normal break-words text-[10px] leading-tight', toneCls[msg.tone])} data-testid={testId + '-msg'}>{msg.text}</div>}
     </div>
   )
 }

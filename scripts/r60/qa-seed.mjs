@@ -1,4 +1,4 @@
-// Repair 58 UI QA data — [TEST-R60] deals on the fake-card client; the scenario label is in the event description
+// Repair 60 UI QA data (from Repair 58) — [TEST-R60] deals on the fake-card client; the scenario label is in the event description
 // ("[TEST-R60] <label> אירוע 2" = the ₪6,000 / ₪3,000 event under test). Only DB rows + stored PDFs; every Paperless /
 // Microsoft call of the UI run is scripted by the cdp.mjs guard.
 import { svc, makeDeal, state, saveState } from './lib.mjs'
@@ -19,7 +19,7 @@ async function billRow(label, amount, inv, tax) {
   if (error) throw new Error(error.message)
   return { id: ev.id, dealId: d.dealId, clientId: d.clientId }
 }
-async function receiptRow(label, amount, inv, num, tax) {
+async function receiptRow(label, amount, inv, num, tax, closed = true) {
   const b = await billRow(label, amount, inv, null)
   const path = `receipts/${b.clientId}/${num}.pdf`
   await svc.storage.from('paperless-invoices').upload(path, PDF, { contentType: 'application/pdf', upsert: true })
@@ -27,16 +27,17 @@ async function receiptRow(label, amount, inv, num, tax) {
     receipt_number: String(num), payment_date: '2026-12-07', status: 'paid', paperless_receipt_status: 'issued',
     paperless_receipt_pdf_path: path, paperless_receipt_date: '2026-12-08', paperless_receipt_document_id: 'qa' + num,
     paperless_receipt_payments: { main: { method: 2, amount_agorot: Math.round(amount * 118) }, withholding_agorot: null },
-    paperless_receipt_tax_confirm: tax, paperless_bill_closed_manually_at: new Date().toISOString(),
+    paperless_receipt_tax_confirm: tax, paperless_bill_closed_manually_at: closed ? new Date().toISOString() : null,
   }).eq('id', b.id)
   if (error) throw new Error(error.message)
   return b
 }
 qa.BOK = await billRow('BOK', 6000, 58101, TAX_BILL)        // bill with an allocation → line + tooltip
-qa.BMISS = await billRow('BMISS', 6000, 58102, null)        // console bill above ₪5,000 without one → send gate
+qa.BMISS = await billRow('BMISS', 10080, 58102, null)       // console bill above ₪5,000 without one (like 10184) → row action + gate
 qa.BLOW = await billRow('BLOW', 3000, 58103, null)          // ≤ ₪5,000 → "לא נדרש", no gate
 qa.RCOK = await receiptRow('RCOK', 6000, 58104, 39201, TAX_RCPT)
 qa.RMISS = await receiptRow('RMISS', 6000, 58105, 39202, null)
+qa.RCLOSE = await receiptRow('RCLOSE', 6000, 58107, 39203, TAX_RCPT, false) // bill not marked closed → amber marker
 { const d = await deal('NEW', 6000); qa.NEW = { id: d.events[1].id, dealId: d.dealId } }   // issue → no allocation → success warning
 { const d = await deal('NEW2', 6000); qa.NEW2 = { id: d.events[1].id, dealId: d.dealId } } // issue → allocation → success line
 { const d = await deal('NEWR', 6000); qa.NEWR = { id: d.events[1].id, dealId: d.dealId } } // receipt issue (set below)
