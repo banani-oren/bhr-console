@@ -117,6 +117,19 @@ export type BillingEvent = {
   paperless_document_id?: string | null
   paperless_pdf_path?: string | null
   paperless_issue_error?: string | null
+  /** Repair 56 — the חשבונית מס/קבלה issued from the console. Written ONLY by the claim/release RPCs and the paperless-receipt edge function. */
+  paperless_receipt_status?: 'issuing' | 'issued' | 'failed' | 'unknown' | null
+  paperless_receipt_started_at?: string | null
+  paperless_receipt_document_id?: string | null
+  paperless_receipt_pdf_path?: string | null
+  paperless_receipt_error?: string | null
+  paperless_receipt_date?: string | null
+  paperless_receipt_payments?: unknown
+  /** Repair 56 — "סגרתי בפייפרלס": Oren closed the חשבון עסקה in Paperless by hand (RPC bhr_set_bill_closed_manually). */
+  paperless_bill_closed_manually_at?: string | null
+  /** Repair 58 — מספר הקצאה (Paperless sTaxConfirm) of the חשבון עסקה / the חשבונית מס/קבלה. Server-only (guard trigger); cleared by a trigger when the document number changes. */
+  paperless_tax_confirm?: string | null
+  paperless_receipt_tax_confirm?: string | null
   created_at: string
   updated_at: string
 }

@@ -1861,7 +1861,8 @@ function BillingEventRow({
           </div>
           {/* Repair 58 — מספר הקצאה of the חשבון עסקה (admin only): the stored value, or — for a console-issued bill — the R2 state. */}
           {paperless.isAdmin && event.invoice_number && (event.paperless_tax_confirm || event.paperless_issue_status === 'issued') && (
-            <AllocationLine value={event.paperless_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-bill-allocation" />
+            <AllocationLine value={event.paperless_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-bill-allocation"
+              refresh={event.paperless_issue_status === 'issued' ? { kind: 'bill', eventId: event.id, documentId: event.paperless_document_id, onRefreshed: () => onSaved() } : undefined} />
           )}
           {paperless.isAdmin && reminderStat && reminderStat.count > 0 && reminderLast && (
             <p className="text-xs text-muted-foreground" data-testid="reminder-summary">תזכורות תשלום: {reminderStat.count} · אחרונה {reminderLast}</p>
@@ -2040,7 +2041,8 @@ function BillingEventRow({
           />
           {/* Repair 58 — מספר הקצאה of the חשבונית מס/קבלה (admin only). */}
           {paperless.isAdmin && event.receipt_number && (event.paperless_receipt_tax_confirm || event.paperless_receipt_status === 'issued') && (
-            <AllocationLine value={event.paperless_receipt_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-receipt-allocation" />
+            <AllocationLine value={event.paperless_receipt_tax_confirm} amountAgorot={toAgorot(event.amount)} testId="deal-receipt-allocation"
+              refresh={event.paperless_receipt_status === 'issued' ? { kind: 'receipt', eventId: event.id, documentId: event.paperless_receipt_document_id, onRefreshed: () => onSaved() } : undefined} />
           )}
         </div>
       </div>

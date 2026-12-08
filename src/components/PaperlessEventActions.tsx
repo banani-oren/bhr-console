@@ -9,6 +9,7 @@ import { allocationMissing, billEligibility, buildItemLine, chargeTypeOf, isStal
 import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { toAgorot } from '@/lib/finance'
 import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
+import { AllocationRowAction } from '@/components/AllocationNumber'
 import ReleaseIssueDialog from '@/components/ReleaseIssueDialog'
 import SendBillingEmailDialog from '@/components/SendBillingEmailDialog'
 import SendReminderDialog from '@/components/SendReminderDialog'
@@ -32,6 +33,8 @@ export type PaperlessActionEvent = {
   paperless_issue_error?: string | null
   /** Repair 58 — מספר הקצאה of the חשבון עסקה */
   paperless_tax_confirm?: string | null
+  /** Repair 60 — Paperless sDocumentID of the bill ("פתח בפייפרלס") */
+  paperless_document_id?: string | null
   // Repair 50 (reminder eligibility — only read when the host passes `reminder`)
   invoice_date?: string | null
   due_date?: string | null
@@ -49,7 +52,7 @@ export type ReminderCtx = { clientId: string | null; today: string; stat?: Remin
 export type PaperlessLink = { paperless_client_id: string | null; paperless_client_name: string | null; company_id: string | null } | null
 
 export default function PaperlessEventActions({
-  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder,
+  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder, allocationRow = false,
 }: {
   isAdmin: boolean
   event: PaperlessActionEvent
@@ -64,6 +67,8 @@ export default function PaperlessEventActions({
   showLabels?: boolean
   /** Repair 50: when given, an eligible billed row also gets "שלח תזכורת" (admin only; דוחות חיוב passes it). */
   reminder?: ReminderCtx
+  /** Repair 60: דוחות חיוב passes true → "רענן מספר הקצאה" + "פתח בפייפרלס" while a console-issued bill has no value. */
+  allocationRow?: boolean
 }) {
   const qc = useQueryClient()
   const [pdOpen, setPdOpen] = useState(false)
@@ -180,6 +185,10 @@ export default function PaperlessEventActions({
           </span>
         )}
       </div>
+      {allocationRow && hasInvoiceNumber && issueStatus === 'issued' && (
+        <AllocationRowAction kind="bill" eventId={event.id} documentId={event.paperless_document_id} missing={sendAllocMissing}
+          onRefreshed={changed} testId="row-bill-allocation" />
+      )}
       {remindedText && <div className="mt-0.5 text-[10px] leading-tight text-muted-foreground" data-testid="row-last-reminder">{remindedText}</div>}
 
       {remindOpen && reminder?.clientId && (
@@ -217,6 +226,7 @@ export default function PaperlessEventActions({
           event={{ id: event.id, transaction_id: event.transaction_id, event_index: event.event_index, amount: event.amount, description: event.description, advance_applied: event.advance_applied, invoice_number: sendNumber }}
           onSent={changed}
           allocationMissing={sendAllocMissing && !sendAcked}
+          allocationRefresh={{ kind: 'bill', eventId: event.id, documentId: event.paperless_document_id, onRefreshed: changed }}
         />
       )}
     </Fragment>

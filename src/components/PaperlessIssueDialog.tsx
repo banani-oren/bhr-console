@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fromAgorot } from '@/lib/finance'
-import { allocationMissing, vatAgorot } from '@/lib/paperlessBill'
+import { MSG_ALLOCATION_AFTER_ISSUE, allocationMissing, vatAgorot } from '@/lib/paperlessBill'
 import { AllocationAck, AllocationLine } from '@/components/AllocationNumber'
 import {
   callPaperlessInvoice, downloadStoredInvoice,
@@ -29,6 +29,8 @@ export type IssueDialogEvent = {
   amount: number | string
   description: string | null
   advance_applied: number | string | null
+  /** Repair 60 — the Paperless document id already on the row (reconcile / success step "פתח בפייפרלס"). */
+  paperless_document_id?: string | null
 }
 
 type Phase =
@@ -164,6 +166,9 @@ export default function PaperlessIssueDialog({
           <div className="flex justify-between gap-3"><span className="text-muted-foreground">מע&quot;מ 18%</span><span>{money(vat)}</span></div>
           <div className="flex justify-between gap-3 border-t pt-1.5"><span className="font-medium">סה&quot;כ כולל מע&quot;מ</span><span className="font-semibold">{money(amountAgorot + vat)}</span></div>
           <p className="text-xs text-muted-foreground pt-1">המסמך יופק בפייפרלס ולא יישלח ללקוח</p>
+          {mode === 'issue' && allocationMissing(amountAgorot, null) && (
+            <p className="text-xs text-muted-foreground" data-testid="paperless-allocation-hint">{MSG_ALLOCATION_AFTER_ISSUE}</p>
+          )}
         </div>
 
         {/* ISSUE: preview */}
@@ -237,7 +242,10 @@ export default function PaperlessIssueDialog({
               <p className="font-semibold">חשבון עסקה {done.invoice_number} הופק בפייפרלס</p>
               <p>תאריך הפקה {dmy(done.invoice_date)} · המספר והתאריך נשמרו בשורה · המסמך לא נשלח ללקוח</p>
             </div>
-            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} />
+            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} refresh={{
+              kind: 'bill', eventId: event.id, documentId: done.document_id ?? event.paperless_document_id ?? null,
+              onRefreshed: async (d) => { setDone({ ...done, tax_confirm: d.tax_confirm, pdf_path: d.pdf_path ?? done.pdf_path }); await onChanged() },
+            }} />
             {!done.pdf_path && (
               <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="paperless-pdf-missing">
                 קובץ ה-PDF עדיין לא נשמר בקונסול{done.pdf_message ? ` (${done.pdf_message})` : ''}.

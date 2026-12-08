@@ -127,6 +127,9 @@ export type BillingEvent = {
   paperless_receipt_payments?: unknown
   /** Repair 56 — "סגרתי בפייפרלס": Oren closed the חשבון עסקה in Paperless by hand (RPC bhr_set_bill_closed_manually). */
   paperless_bill_closed_manually_at?: string | null
+  /** Repair 58 — מספר הקצאה (Paperless sTaxConfirm) of the חשבון עסקה / the חשבונית מס/קבלה. Server-only (guard trigger); cleared by a trigger when the document number changes. */
+  paperless_tax_confirm?: string | null
+  paperless_receipt_tax_confirm?: string | null
   created_at: string
   updated_at: string
 }

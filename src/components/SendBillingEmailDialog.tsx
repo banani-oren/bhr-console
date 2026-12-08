@@ -19,7 +19,8 @@ import { generateBillingReportPdf } from '@/lib/billingReportPdf'
 import { bytesToBase64, sendBillingEmail } from '@/lib/outlookMail'
 import { ConnectOutlookButton, useMailConnection } from '@/components/OutlookConnectionSection'
 import { fetchLastInvoiceSend, fetchLastUpsell } from '@/lib/emailLog'
-import { AllocationAck } from '@/components/AllocationNumber'
+import { AllocationAck, AllocationRefreshControls, type AllocationRefresh } from '@/components/AllocationNumber'
+import { msgAllocationSaved } from '@/lib/paperlessBill'
 import { MSG_NO_ALLOCATION } from '@/lib/paperlessBill'
 
 export type SendDialogEvent = {
@@ -71,7 +72,7 @@ async function loadContext(ev: SendDialogEvent): Promise<Loaded> {
 }
 
 export default function SendBillingEmailDialog({
-  open, onOpenChange, event, onSent, allocationMissing = false,
+  open, onOpenChange, event, onSent, allocationMissing = false, allocationRefresh,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
@@ -79,7 +80,10 @@ export default function SendBillingEmailDialog({
   onSent: () => void | Promise<unknown>
   /** Repair 58 (R2 guard): the bill has no מספר הקצאה although it is above the threshold → warning + explicit confirm. */
   allocationMissing?: boolean
+  /** Repair 60: "פתח בפייפרלס" + "רענן מספר הקצאה" inside the warning (the host refetches → the gate disappears). */
+  allocationRefresh?: AllocationRefresh
 }) {
+  const [allocSaved, setAllocSaved] = useState<string | null>(null)
   const { data: conn, isLoading: connLoading } = useMailConnection(open)
   const [ctx, setCtx] = useState<Loaded | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -242,9 +246,13 @@ export default function SendBillingEmailDialog({
             {allocationMissing && (
               <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5" data-testid="send-allocation-missing">
                 <p className="font-medium text-amber-900">{MSG_NO_ALLOCATION}</p>
+                {allocationRefresh && (
+                  <AllocationRefreshControls testId="send-allocation-controls" refresh={{ ...allocationRefresh, onRefreshed: async (d) => { if (d.tax_confirm) setAllocSaved(msgAllocationSaved(d.tax_confirm)); await allocationRefresh.onRefreshed?.(d) } }} />
+                )}
                 <AllocationAck checked={allocAck} onChange={setAllocAck} testId="send-allocation-ack" />
               </div>
             )}
+            {!allocationMissing && allocSaved && <p className="text-xs text-emerald-700" data-testid="send-allocation-saved">{allocSaved}</p>}
             {error && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-red-800" role="alert" data-testid="send-error">{error}</div>}
           </div>
         )}

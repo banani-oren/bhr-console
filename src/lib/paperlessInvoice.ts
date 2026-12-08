@@ -3,7 +3,7 @@
 import { supabase } from '@/lib/supabase'
 import { pdfDownloadName } from '@/lib/paperlessBill'
 
-export type InvoiceAction = 'preview' | 'issue' | 'reconcile' | 'fetch_pdf'
+export type InvoiceAction = 'preview' | 'issue' | 'reconcile' | 'fetch_pdf' | 'refresh_allocation'
 
 export type PreviewData = {
   preview_url: string
@@ -12,7 +12,7 @@ export type PreviewData = {
   amount_agorot: number
   vat_agorot: number
 }
-export type IssueData = { invoice_number: string; invoice_date: string; pdf_path: string | null; pdf_message: string | null; tax_confirm?: string | null; allocation_missing?: boolean }
+export type IssueData = { invoice_number: string; invoice_date: string; document_id?: string | null; pdf_path: string | null; pdf_message: string | null; tax_confirm?: string | null; allocation_missing?: boolean }
 export type ReconcileMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null; tax_confirm?: string | null }
 
 export type InvoiceResult<T> =

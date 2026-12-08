@@ -16,6 +16,7 @@ import { callPaperlessReceipt, downloadStoredReceipt, setBillClosedManually } fr
 import { useReceiptSends, RECEIPT_SENDS_KEY } from '@/hooks/useReceiptSends'
 import { jerusalemDmy } from '@/lib/emailLog'
 import PaperlessReceiptDialog from '@/components/PaperlessReceiptDialog'
+import { AllocationRowAction } from '@/components/AllocationNumber'
 import SendReceiptEmailDialog from '@/components/SendReceiptEmailDialog'
 import { toAgorot } from '@/lib/finance'
 import type { PaperlessActionDeal, PaperlessLink } from '@/components/PaperlessEventActions'
@@ -39,13 +40,15 @@ export type ReceiptActionEvent = {
   paperless_bill_closed_manually_at?: string | null
   /** Repair 58 — מספר הקצאה of the חשבונית מס/קבלה */
   paperless_receipt_tax_confirm?: string | null
+  /** Repair 60 — Paperless sDocumentID of the receipt ("פתח בפייפרלס") */
+  paperless_receipt_document_id?: string | null
 }
 
 const jerusalemToday = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 
 export default function PaperlessReceiptActions({
-  role, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, openIssueSignal = 0,
+  role, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, openIssueSignal = 0, allocationRow = false,
 }: {
   role: string | null | undefined
   event: ReceiptActionEvent
@@ -58,6 +61,8 @@ export default function PaperlessReceiptActions({
   showLabels?: boolean
   /** Bumped by the host after it saved a payment date on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only). */
   openIssueSignal?: number
+  /** Repair 60: דוחות חיוב passes true → "רענן מספר הקצאה" + "פתח בפייפרלס" while a console-issued receipt has no value. */
+  allocationRow?: boolean
 }) {
   const isAdmin = role === 'admin'
   const qc = useQueryClient()
@@ -191,6 +196,10 @@ export default function PaperlessReceiptActions({
           )}
         </div>
       )}
+      {allocationRow && issued && (
+        <AllocationRowAction kind="receipt" eventId={event.id} documentId={event.paperless_receipt_document_id} missing={sendAllocMissing}
+          onRefreshed={changed} testId="row-receipt-allocation" />
+      )}
       {sentAt && <div className="mt-0.5 text-[10px] leading-tight text-muted-foreground" data-testid="receipt-sent-line">נשלח ללקוח ב-{jerusalemDmy(sentAt)}</div>}
 
       {dlgOpen && (
@@ -215,6 +224,7 @@ export default function PaperlessReceiptActions({
           event={{ id: event.id, transaction_id: event.transaction_id, event_index: event.event_index, advance_applied: event.advance_applied, receipt_number: sendNumber }}
           onSent={changed}
           allocationMissing={sendAllocMissing && !sendAcked}
+          allocationRefresh={{ kind: 'receipt', eventId: event.id, documentId: event.paperless_receipt_document_id, onRefreshed: changed }}
         />
       )}
       {releaseOpen && (
@@ -303,8 +313,9 @@ function BillClosedDialog({ open, onOpenChange, eventId, invoiceNumber, document
         </DialogHeader>
         <div className="space-y-3 text-sm">
           <a href={bill.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-purple-700 underline" data-testid="bill-closed-link">
-            <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח את חשבון העסקה בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${invoiceNumber}`}
+            <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${invoiceNumber}`}
           </a>
+          {bill.deep && <p className="text-xs text-muted-foreground" data-testid="bill-closed-hint">תפריט הפעולות ← 'סגירת עסקה'</p>}
           {error && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-red-800" role="alert">{error}</div>}
         </div>
         <DialogFooter className="sm:justify-start gap-2">

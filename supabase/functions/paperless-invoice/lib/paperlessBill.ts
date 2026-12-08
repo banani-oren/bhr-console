@@ -161,5 +161,33 @@ export function allocationMissing(beforeVatAgorot: number, taxConfirm: unknown):
   return beforeVatAgorot > ALLOCATION_THRESHOLD_AGOROT && cleanTaxConfirm(taxConfirm) == null
 }
 
-export const MSG_NO_ALLOCATION = 'לא התקבל מספר הקצאה — יש לבדוק בפייפרלס לפני שליחה ללקוח'
+// Repair 60 (2026-12-09): a document created THROUGH THE API gets no allocation number at create (bill 10184). Oren requests
+// it per document in the Paperless UI ("שיוך מספר הקצאה" → "לקבל מרשות המיסים") and then refreshes it in the console.
+export const MSG_NO_ALLOCATION =
+  "לא התקבל מספר הקצאה. יש לבקש אותו בפייפרלס: פתח את המסמך ← תפריט הפעולות ← 'שיוך מספר הקצאה' ← 'לקבל מרשות המיסים', ואז ללחוץ כאן 'רענן מספר הקצאה'."
 export const ALLOCATION_LABEL = 'מספר הקצאה'
+export const REFRESH_ALLOCATION_LABEL = 'רענן מספר הקצאה'
+export const MSG_ALLOCATION_STILL_EMPTY = 'פייפרלס עדיין לא החזיר מספר הקצאה — נסה שוב בעוד כמה דקות'
+export const msgAllocationSaved = (n: string) => `מספר הקצאה ${n} נשמר`
+/** Quiet line of the issue dialogs above the threshold. */
+export const MSG_ALLOCATION_AFTER_ISSUE = 'מעל ₪5,000 לפני מע"מ — אחרי ההפקה יש לבקש מספר הקצאה בפייפרלס'
+
+/** Repair 60 — the Paperless web app's page of one document (verified by Cowork in the UI, 2026-12-09); null without an id. */
+export const PAPERLESS_WEB = 'https://www.paperless.tax'
+export function paperlessDocumentUrl(documentId: string | null | undefined): string | null {
+  const id = documentId == null ? '' : String(documentId).trim()
+  return id ? `${PAPERLESS_WEB}/admin/document;sDocumentID=${encodeURIComponent(id)}` : null
+}
+
+/** Repair 60 — a NEW storage path for the copy that prints the allocation: `<path without .pdf>-alloc-<yyyymmddhhmmss>.pdf`. */
+export function allocationPdfPath(basePath: string, now: Date): string {
+  const ts = now.toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  return basePath.replace(/\.pdf$/i, '') + `-alloc-${ts}.pdf`
+}
+
+/** Byte-for-byte equality of two files. */
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}

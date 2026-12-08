@@ -30,6 +30,7 @@ import CollectionForecastDialog from '@/components/CollectionForecastDialog'
 import TransactionDialog from '@/components/TransactionDialog'
 import PaperlessEventActions from '@/components/PaperlessEventActions'
 import PaperlessReceiptActions from '@/components/PaperlessReceiptActions'
+import { MSG_NO_ALLOCATION, allocationMissing } from '@/lib/paperlessBill'
 import { useReminderStats } from '@/hooks/useReminderStats'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
 import { Button } from '@/components/ui/button'
@@ -1001,7 +1002,8 @@ function BillingEventDashRow({
           onBlur={() => invoice !== (event.invoice_number ?? '') && void saveField('invoice_number', invoice)}
           className="h-7 w-[4.5rem] px-1.5 text-xs"
           disabled={!transactionApproved}
-          title={awaitingApprovalTitle ?? (paperless.isAdmin && event.invoice_number && event.paperless_tax_confirm ? `מספר הקצאה: ${event.paperless_tax_confirm}` : undefined)}
+          title={awaitingApprovalTitle ?? (paperless.isAdmin && event.invoice_number && event.paperless_tax_confirm ? `מספר הקצאה: ${event.paperless_tax_confirm}`
+            : paperless.isAdmin && event.invoice_number && event.paperless_issue_status === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_tax_confirm) ? MSG_NO_ALLOCATION : undefined)}
           data-allocation={paperless.isAdmin && event.invoice_number ? event.paperless_tax_confirm ?? '' : undefined}
           data-testid="row-invoice-number"
           placeholder={busy === 'invoice_number' ? 'שומר...' : ''}
@@ -1016,6 +1018,7 @@ function BillingEventDashRow({
           onChanged={onChanged}
           onError={setRowError}
           reminder={paperless.reminder}
+          allocationRow
         />
         <Button
           type="button" size="sm" variant="ghost"
@@ -1068,7 +1071,8 @@ function BillingEventDashRow({
           onBlur={() => receipt !== (event.receipt_number ?? '') && void saveField('receipt_number', receipt)}
           className="h-7 w-[4.5rem] px-1.5 text-xs"
           disabled={!transactionApproved || receiptLocked}
-          title={awaitingApprovalTitle ?? ([receiptLocked ? RECEIPT_LOCKED_TITLE : null, paperless.isAdmin && event.receipt_number && event.paperless_receipt_tax_confirm ? `מספר הקצאה: ${event.paperless_receipt_tax_confirm}` : null].filter(Boolean).join(' · ') || undefined)}
+          title={awaitingApprovalTitle ?? ([receiptLocked ? RECEIPT_LOCKED_TITLE : null, paperless.isAdmin && event.receipt_number && event.paperless_receipt_tax_confirm ? `מספר הקצאה: ${event.paperless_receipt_tax_confirm}`
+            : paperless.isAdmin && event.receipt_number && event.paperless_receipt_status === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_receipt_tax_confirm) ? MSG_NO_ALLOCATION : null].filter(Boolean).join(' · ') || undefined)}
           data-allocation={paperless.isAdmin && event.receipt_number ? event.paperless_receipt_tax_confirm ?? '' : undefined}
           data-testid="row-receipt-number"
           placeholder={busy === 'receipt_number' ? 'שומר...' : ''}
@@ -1083,6 +1087,7 @@ function BillingEventDashRow({
           onChanged={onChanged}
           onError={setRowError}
           openIssueSignal={receiptSignal}
+          allocationRow
         />
       </TableCell>
       <TableCell className={CELL}>

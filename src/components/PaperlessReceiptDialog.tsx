@@ -11,7 +11,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fromAgorot, toAgorot } from '@/lib/finance'
-import { allocationMissing, vatAgorot } from '@/lib/paperlessBill'
+import { MSG_ALLOCATION_AFTER_ISSUE, allocationMissing, vatAgorot } from '@/lib/paperlessBill'
 import { AllocationAck, AllocationLine } from '@/components/AllocationNumber'
 import {
   APP_TYPES, CREDIT_TYPES, PAYMENT_METHODS, defaultPaymentLines, normalizePaymentLines, paperlessBillLink,
@@ -232,6 +232,9 @@ export default function PaperlessReceiptDialog({
             <div className="flex justify-between gap-3"><span className="text-muted-foreground">סכום לפני מע&quot;מ</span><span className="font-medium">{money(amountAgorot)}</span></div>
             <div className="flex justify-between gap-3"><span className="text-muted-foreground">מע&quot;מ 18%</span><span>{money(vat)}</span></div>
             <div className="flex justify-between gap-3 border-t pt-1.5"><span className="font-medium">סה&quot;כ כולל מע&quot;מ</span><span className="font-semibold" data-testid="receipt-total">{money(totalAgorot)}</span></div>
+            {mode === 'issue' && allocationMissing(amountAgorot, null) && (
+              <p className="text-xs text-muted-foreground pt-1" data-testid="receipt-allocation-hint">{MSG_ALLOCATION_AFTER_ISSUE}</p>
+            )}
           </div>
         )}
 
@@ -362,7 +365,10 @@ export default function PaperlessReceiptDialog({
               <p className="font-semibold">חשבונית מס/קבלה {done.receipt_number} הופקה בפייפרלס</p>
               <p>תאריך המסמך {dmy(done.receipt_date)} · תאריך תשלום {dmy(done.payment_date)} · החיוב סומן "שולם" · המסמך לא נשלח ללקוח</p>
             </div>
-            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} testId="receipt-allocation-line" />
+            <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} testId="receipt-allocation-line" refresh={{
+              kind: 'receipt', eventId: event.id, documentId: done.document_id ?? null,
+              onRefreshed: async (d) => { setDone({ ...done, tax_confirm: d.tax_confirm, pdf_path: d.pdf_path ?? done.pdf_path }); await onChanged() },
+            }} />
             {!done.pdf_path && (
               <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="receipt-pdf-missing">
                 קובץ ה-PDF עדיין לא נשמר בקונסול{done.pdf_message ? ` (${done.pdf_message})` : ''}.
@@ -389,8 +395,9 @@ export default function PaperlessReceiptDialog({
             <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2" data-testid="receipt-close-bill">
               <p className="font-medium">נשאר לסגור את חשבון העסקה {event.invoice_number} בפייפרלס</p>
               <a href={bill.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-purple-700 underline" data-testid="receipt-bill-link">
-                <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח את חשבון העסקה בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${event.invoice_number}`}
+                <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${event.invoice_number}`}
               </a>
+              {bill.deep && <p className="text-xs" data-testid="receipt-bill-hint">תפריט הפעולות ← 'סגירת עסקה'</p>}
               <label className={cn('flex items-center gap-2', busyAction === 'closed' ? 'opacity-60' : 'cursor-pointer')}>
                 <Checkbox checked={closedChecked} disabled={busyAction !== null} onCheckedChange={(v) => void toggleClosed(!!v)} data-testid="receipt-bill-closed" />
                 <span>סגרתי בפייפרלס</span>

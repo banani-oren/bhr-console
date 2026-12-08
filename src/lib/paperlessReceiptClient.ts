@@ -4,7 +4,7 @@ import { supabase } from '@/lib/supabase'
 import type { PaymentLines } from '@/lib/paperlessReceipt'
 import { receiptDownloadName } from '@/lib/paperlessReceipt'
 
-export type ReceiptAction = 'preview' | 'issue' | 'reconcile' | 'fetch_pdf' | 'release'
+export type ReceiptAction = 'preview' | 'issue' | 'reconcile' | 'fetch_pdf' | 'release' | 'refresh_allocation'
 export type ReceiptPreviewData = {
   preview_url: string
   expected_number: string | null
@@ -22,6 +22,8 @@ export type ReceiptIssueData = {
   pdf_path: string | null
   pdf_message: string | null
   bill_document_id: string | null
+  /** Repair 60 — the receipt's own Paperless sDocumentID ("פתח בפייפרלס") */
+  document_id?: string | null
   /** Repair 58 — מספר הקצאה + the R2 guard flag (above ₪5,000 before VAT and none returned). */
   tax_confirm?: string | null
   allocation_missing?: boolean

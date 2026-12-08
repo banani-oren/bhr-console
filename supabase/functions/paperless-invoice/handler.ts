@@ -9,8 +9,11 @@
 //   issue     → claim (RPC) → ONE real create → write number/date (same patch builder as manual entry) → store PDF.
 //   reconcile → for 'unknown': ONE documents.search (today ±1 day) | confirm a match | mark failed.
 //   fetch_pdf → for 'issued' without a stored PDF: ONE documents.search by number → store.
+//   refresh_allocation → Repair 60: for 'issued' without a מספר הקצאה: ONE documents.search (number + Bill + client) →
+//               fill paperless_tax_confirm; when it arrived, re-download the PDF (Paperless issues a copy that prints it) and,
+//               if the bytes differ, store it under a NEW path (the previous file is kept) and point the event at it.
 // The Paperless API key never appears in a response or log; `aParams` is never echoed.
-import { allocationMissing, billEligibility, buildBillPayload, chargeTypeOf, cleanTaxConfirm, isStaleIssuing, pdfStoragePath, vatAgorot } from './lib/paperlessBill.ts'
+import { MSG_ALLOCATION_STILL_EMPTY, allocationMissing, allocationPdfPath, billEligibility, buildBillPayload, chargeTypeOf, cleanTaxConfirm, isStaleIssuing, pdfStoragePath, sameBytes, vatAgorot } from './lib/paperlessBill.ts'
 import { buildBillingEventPatch } from './lib/billingEvents.ts'
 import { toAgorot } from './lib/finance.ts'
 import { PaperlessError, isDefiniteRefusal, paperlessIssueMessage } from './lib/paperless.ts'
@@ -312,7 +315,7 @@ async function issueAfterClaim(deps: Deps, c: Ctx, el: Extract<ReturnType<typeof
   // PDF: never blocks the number write (already done above).
   const pdf = await storePdf(deps, c, number, [inv?.sURL], true)
   if (!tax && pdf.taxConfirm) { tax = pdf.taxConfirm; await fillTaxConfirm(deps, c.ev.id, tax) }
-  return ok({ invoice_number: number, invoice_date: today, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
+  return ok({ invoice_number: number, invoice_date: today, document_id: inv?.sDocumentID ? String(inv.sDocumentID) : null, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
 }
 
 async function fetchPdf(deps: Deps, c: Ctx): Promise<HandlerResult> {
@@ -363,7 +366,7 @@ async function reconcile(deps: Deps, c: Ctx, body: Record<string, unknown>): Pro
     const saved = await finalize(deps, c, number, docId, docDate, from, tax)
     if (!saved) return fail('db_error', 'שמירת המסמך בקונסול נכשלה')
     const pdf = await storePdf(deps, c, number, [body.url], false)
-    return ok({ invoice_number: number, invoice_date: docDate, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
+    return ok({ invoice_number: number, invoice_date: docDate, document_id: docId, pdf_path: pdf.path, pdf_message: pdf.message, ...allocationOut(c, tax) })
   }
 
   // resolution === 'search' — ONE documents.search; Bills of this client for exactly this amount (before VAT).
@@ -389,11 +392,69 @@ async function reconcile(deps: Deps, c: Ctx, body: Record<string, unknown>): Pro
   }
 }
 
+/**
+ * Repair 60 — "רענן מספר הקצאה". An API-issued bill gets NO allocation number at create (verified on 10184, 2026-12-09);
+ * Oren requests it in the Paperless UI ("שיוך מספר הקצאה" → "לקבל מרשות המיסים") and then clicks here. ONE documents.search.
+ */
+async function refreshAllocation(deps: Deps, c: Ctx): Promise<HandlerResult> {
+  const number = String(c.ev.invoice_number ?? '').trim()
+  if (c.ev.paperless_issue_status !== 'issued' || !number) return fail('not_issued', 'אין מסמך שהופק מפייפרלס באירוע זה')
+  const existing = cleanTaxConfirm(c.ev.paperless_tax_confirm)
+  if (existing) return ok({ tax_confirm: existing, allocation_missing: false, pdf_path: c.ev.paperless_pdf_path ?? null, pdf_replaced: false, already: true })
+  if (!c.client?.paperless_client_id) return fail('unlinked', 'הלקוח אינו מקושר לפייפרלס')
+  const today = jerusalemToday(deps.now())
+  const docDate = typeof c.ev.invoice_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(c.ev.invoice_date) ? c.ev.invoice_date.slice(0, 10) : today
+  let hit: PaperlessDoc | undefined
+  try {
+    const out = await deps.put<{ documents?: PaperlessDoc[] }>('/api/documents/search', {
+      sClientID: c.client.paperless_client_id,
+      sDocNumber: number,
+      dtStart: addDaysIso(docDate < today ? docDate : today, -1) + 'T00:00:00',
+      dtEnd: addDaysIso(today, 1) + 'T23:59:59',
+    })
+    hit = (out.documents ?? []).find((d) => d.sInvoiceType === 'Bill' && String(d.sDocNumber) === number)
+  } catch (e) {
+    if (e instanceof PaperlessError) return fail('paperless_error', paperlessIssueMessage(e), { iCode: e.iCode })
+    return fail('internal', 'שגיאה פנימית')
+  }
+  if (!hit) return fail('not_found_in_paperless', `חשבון עסקה ${number} לא נמצא בפייפרלס`)
+  const tax = cleanTaxConfirm(hit.sTaxConfirm)
+  if (!tax) {
+    return ok({ tax_confirm: null, allocation_missing: allocationMissing(toAgorot(c.ev.amount), null), pdf_path: c.ev.paperless_pdf_path ?? null, pdf_replaced: false, message: MSG_ALLOCATION_STILL_EMPTY })
+  }
+  await fillTaxConfirm(deps, c.ev.id, tax)
+  const pdf = await replacePdfIfChanged(
+    deps, c.ev.paperless_pdf_path ?? null, hit.sURL, allocationPdfPath(pdfStoragePath(c.client.id ?? c.deal.client_id, number), deps.now()),
+    (path) => setStatus(deps.admin, c.ev.id, { paperless_pdf_path: path }),
+  )
+  return ok({ tax_confirm: tax, allocation_missing: false, pdf_path: pdf.path, pdf_replaced: pdf.replaced, pdf_message: pdf.message })
+}
+
+/** Repair 60 — download the PDF from a presigned URL; if it differs from the stored one, upload it to `newPath` (never upsert,
+ *  never delete the old file) and point the event at it. A failure here never undoes the allocation value. */
+export async function replacePdfIfChanged(
+  deps: Pick<Deps, 'admin' | 'download'>, oldPath: string | null, url: unknown, newPath: string, point: (p: string) => Promise<{ ok: boolean }>,
+): Promise<{ path: string | null; replaced: boolean; message: string | null }> {
+  const noPdf = { path: oldPath, replaced: false, message: 'ה-PDF המעודכן לא התקבל מפייפרלס' }
+  if (!isAllowedPdfUrl(url)) return noPdf
+  let bytes: Uint8Array
+  try { bytes = await deps.download(url) } catch { return noPdf }
+  if (!isPdf(bytes)) return noPdf
+  if (oldPath) {
+    const { data: blob } = await deps.admin.storage.from(BUCKET).download(oldPath)
+    if (blob && sameBytes(new Uint8Array(await blob.arrayBuffer()), bytes)) return { path: oldPath, replaced: false, message: null }
+  }
+  const { error } = await deps.admin.storage.from(BUCKET).upload(newPath, bytes, { contentType: 'application/pdf', upsert: false })
+  if (error) return { path: oldPath, replaced: false, message: 'שמירת ה-PDF המעודכן נכשלה' }
+  const r = await point(newPath)
+  return r.ok ? { path: newPath, replaced: true, message: null } : { path: oldPath, replaced: false, message: 'שמירת ה-PDF המעודכן נכשלה' }
+}
+
 export async function handle(body: Record<string, unknown>, userId: string, deps: Deps): Promise<HandlerResult> {
   const { data: p } = await deps.admin.from('profiles').select('role').eq('id', userId).maybeSingle()
   if (!p || p.role !== 'admin') return { status: 403, json: { ok: false, code: 'forbidden', error: 'Forbidden' } }
   const action = body?.action
-  if (!['preview', 'issue', 'reconcile', 'fetch_pdf'].includes(String(action))) return { status: 400, json: { ok: false, error: 'Unknown action' } }
+  if (!['preview', 'issue', 'reconcile', 'fetch_pdf', 'refresh_allocation'].includes(String(action))) return { status: 400, json: { ok: false, error: 'Unknown action' } }
   const c = await loadCtx(deps.admin, body.event_id)
   if (!('ev' in c)) return c
   try {
@@ -401,6 +462,7 @@ export async function handle(body: Record<string, unknown>, userId: string, deps
       case 'preview': return await preview(deps, c)
       case 'issue': return await issue(deps, c)
       case 'reconcile': return await reconcile(deps, c, body)
+      case 'refresh_allocation': return await refreshAllocation(deps, c)
       default: return await fetchPdf(deps, c)
     }
   } catch (e) {

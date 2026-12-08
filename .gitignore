@@ -48,3 +48,5 @@ scripts/r43/out/
 scripts/r56/out/
 # Repair 58 QA output (Paperless search snapshot with real client data, real PDFs, screenshots)
 scripts/r58/out/
+# Repair 60 QA output (real 10184 PDFs, Paperless call log, screenshots)
+scripts/r60/out/

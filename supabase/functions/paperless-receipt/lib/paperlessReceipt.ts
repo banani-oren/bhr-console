@@ -218,5 +218,6 @@ export const receiptDownloadName = (n: string, clientName: string) => `חשבו�
 export const PAPERLESS_APP = 'https://www.paperless.tax'
 export function paperlessBillLink(documentId: string | null | undefined): { url: string; deep: boolean } {
   const id = nonEmpty(documentId)
+  // Repair 60: the document page was verified in the Paperless UI by Cowork (2026-12-09) — same pattern as paperlessDocumentUrl.
   return id ? { url: `${PAPERLESS_APP}/admin/document;sDocumentID=${encodeURIComponent(id)}`, deep: true } : { url: `${PAPERLESS_APP}/admin/documents`, deep: false }
 }
