@@ -1,3 +1,5 @@
+// ⚠ Repair 61 (2026-12-09): the receipt preview/issue flow this script walks was REMOVED (receipts are linked "מסמך המשך").
+// The receipt UI is now covered by scripts/r61/qa-ui.mjs; kept for history only.
 // Repair 56 — browser QA on the LIVE app with throwaway [TEST-R56] users/data. Paperless + Microsoft calls are scripted
 // in the page (cdp.mjs guard); only the receipt "release" passes through (TEST rows only, never calls Paperless).
 import { launch, sleep } from './cdp.mjs'
@@ -193,7 +195,7 @@ console.log('═══ ADMIN @1024 — דוחות חיוב + deal-dialog entry p
   await p.shot('r56-dealdialog-1024')
   check('receipt dialog RTL @1024', await p.ev(`document.querySelector('[data-testid=receipt-dialog]').getAttribute('dir')==='rtl'`))
   await p.clickTid('receipt-close'); await sleep(500)
-  check('deal dialog: receipt "הפק חשבונית מס/קבלה" label shown', await p.wait(`[...document.querySelectorAll('[data-testid=receipt-issue-btn]')].some(b=>b.innerText.includes('הפק חשבונית מס/קבלה'))`, 6000))
+  check('deal dialog: receipt "קשר חשבונית מס/קבלה" label (Repair 61) shown', await p.wait(`[...document.querySelectorAll('[data-testid=receipt-issue-btn]')].some(b=>b.innerText.includes('קשר חשבונית מס/קבלה'))`, 6000))
   check('deal dialog: bill actions block still present (PaperlessEventActions)', (await p.count('[data-testid=paperless-actions]')) > 0)
   await p.close()
 }
