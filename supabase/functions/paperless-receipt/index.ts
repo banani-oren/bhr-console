@@ -1,4 +1,5 @@
-// Repair 56 — paperless-receipt (deployed entry). POST { action: preview|issue|reconcile|fetch_pdf|release, event_id, payments?, ... }
+// Repair 56 / 61 — paperless-receipt (deployed entry). POST { action: link_search|link_confirm|fetch_pdf|release|refresh_allocation, event_id, token?, ... }
+// (preview / issue / reconcile are refused since Repair 61: a חשבונית מס/קבלה is made only as a "מסמך המשך" in Paperless.)
 // Auth: verify_jwt=true + profiles.role = 'admin' (403 otherwise). All logic lives in handler.ts (testable with a mock
 // Paperless injected by the QA harness); THIS file wires only the REAL Paperless HTTP helper — the PAPERLESS_API_KEY
 // secret is read inside paperlessPut and never appears in a response or log.
@@ -34,7 +35,7 @@ Deno.serve(async (req) => {
     const admin = createClient(url, serviceKey)
 
     const body = await req.json().catch(() => ({}))
-    const r = await handle(body, me.user.id, { userClient, admin, put: paperlessPut, download, now: () => new Date() })
+    const r = await handle(body, me.user.id, { userClient, admin, put: paperlessPut, download, now: () => new Date(), signKey: serviceKey })
     return json(r.json, r.status)
   } catch (e) {
     console.error('paperless-receipt fatal:', e instanceof Error ? e.message : 'unknown')

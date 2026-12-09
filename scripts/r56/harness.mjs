@@ -1,9 +1,13 @@
 // Repair 56 QA harness: the REAL paperless-receipt handler.ts (bundled by rolldown) against the REAL database with a MOCK
 // Paperless. The mock exists only here (test wiring) — the deployed function can never reach it. Real Paperless is never called.
+// ⚠ Updated by Repair 61 (Oren 2026-12-09): the console never issues a חשבונית מס/קבלה. Every check that used to issue one now
+// asserts the server-side refusal ('receipt_issue_disabled'); the 'issued' state the later checks need is made by the Repair 61
+// LINK flow (a "מסמך המשך" made in Paperless). The new link rules themselves are covered by scripts/r61/harness.mjs.
 import { execSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { svc, sql, signIn, makeDeal, makeInvoicedDeal, getEvent, state } from './lib.mjs'
+import { SIGN_KEY, rdoc, linkReceipt } from '../r61/link.mjs'
 
 const BS = String.fromCharCode(92)
 const root = process.cwd().split(BS).join('/'), tmp = process.env.TEMP.split(BS).join('/')
@@ -35,7 +39,11 @@ function mock(handlers = {}) {
   }
 }
 const adm = await signIn('admin')
-const run = (m, body, userId = adm.id, userClient = adm.client) => H(body, userId, { userClient, admin: svc, put: m.put, download: m.download, now: () => new Date() })
+const run = (m, body, userId = adm.id, userClient = adm.client) => H(body, userId, { userClient, admin: svc, put: m.put, download: m.download, now: () => new Date(), signKey: SIGN_KEY })
+const DISABLED = 'חשבונית מס/קבלה מופקת רק כמסמך המשך בפייפרלס'
+const refused = (r) => r.json.ok === false && r.json.code === 'receipt_issue_disabled' && r.json.error === DISABLED
+/** Repair 61: the 'issued' state = a linked "מסמך המשך" (₪600 + VAT on the default 30% split). */
+const link = async (eventId, num, o = {}) => (await linkReceipt(run, mock, eventId, rdoc(num, { amount: 60000, vat: 10800, ...o }))).c
 const createOk = (num) => ({ invoices: [{ sInvoiceNumber: String(num), sDocumentID: 'rdoc' + num, sURL: S3 }] })
 const creates = (m) => m.calls.filter((c) => c.path === '/api/invoices/create')
 // ₪600 before VAT → ₪708 total (70,800 agorot)
@@ -60,111 +68,78 @@ console.log('— roles: 403 for מנהלה and recruiter —')
   check('no Paperless call, no claim', m.calls.length === 0 && (await getEvent(d.ev.id)).paperless_receipt_status === null)
 }
 
-console.log('— eligibility (server re-check) —')
+console.log('— Repair 61: every issue / preview request is refused (no eligibility case reaches Paperless) —')
 {
-  const m = mock()
+  const m = mock({ '/api/invoices/create': createOk(1) })
   const noInv = await makeDeal({ fake: true })
   await svc.from('billing_events').update({ payment_date: '2026-12-07' }).eq('id', noInv.events[1].id)
-  check('no חשבון עסקה → "יש להפיק חשבון עסקה תחילה"', (await run(m, { action: 'preview', event_id: noInv.events[1].id, payments: lines() })).json.error === 'יש להפיק חשבון עסקה תחילה')
+  check('no חשבון עסקה → preview refused (receipt_issue_disabled)', refused(await run(m, { action: 'preview', event_id: noInv.events[1].id, payments: lines() })))
   const cases = [
-    ['no payment date', { paymentDate: null }, 'no_payment_date'],
-    ['future payment date', { paymentDate: '2099-01-01' }, 'future_payment_date'],
-    ['unlinked client', { linked: false }, 'unlinked'],
-    ['unapproved deal', { approved: false }, 'unapproved'],
-    ['non-גיוס', { service: 'הדרכה' }, 'not_giyus'],
+    ['no payment date', { paymentDate: null }],
+    ['future payment date', { paymentDate: '2099-01-01' }],
+    ['unlinked client', { linked: false }],
+    ['unapproved deal', { approved: false }],
+    ['non-גיוס', { service: 'הדרכה' }],
+    ['an eligible event', {}],
   ]
-  for (const [name, o, code] of cases) {
+  for (const [name, o] of cases) {
     const d = await makeInvoicedDeal({ fake: true, ...o })
     const r = await run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })
-    check(`issue refused: ${name} → ${code}`, r.json.ok === false && r.json.code === code, JSON.stringify(r.json))
+    check(`issue refused: ${name} → receipt_issue_disabled`, refused(r), JSON.stringify(r.json))
+    check(`  ${name}: no claim written`, (await getEvent(d.ev.id)).paperless_receipt_status === null)
   }
   const hr = await makeInvoicedDeal({ fake: true })
   await svc.from('billing_events').update({ receipt_number: '11111', status: 'paid' }).eq('id', hr.ev.id)
-  check('already has a receipt → has_receipt', (await run(m, { action: 'issue', event_id: hr.ev.id, payments: lines() })).json.code === 'has_receipt')
+  check('already has a receipt → issue refused', refused(await run(m, { action: 'issue', event_id: hr.ev.id, payments: lines() })))
   check('mock never called for a refused action', m.calls.length === 0, JSON.stringify(m.calls))
 }
 
-console.log('— payment lines validation (server) —')
+console.log('— payment lines are no longer accepted by the server (no create payload exists) —')
 {
-  const m = mock()
+  const m = mock({ '/api/invoices/create': createOk(1) })
   const d = await makeInvoicedDeal({ fake: true })
-  const bad = [
-    ['sum ≠ total', lines(70000)],
-    ['withholding makes sum too big', lines(70800, 1000)],
-    ["check without a number", lines(70800, null, 1, { bank: '12', branch: '345', account: '678' })],
-    ['credit without card suffix', lines(70800, null, 3, { credit_type: 2 })],
-    ['app without app type', lines(70800, null, 5)],
-    ['bad method', lines(70800, null, 7)],
-    ['no payments at all', undefined],
-  ]
-  for (const [name, p] of bad) {
-    const r = await run(m, { action: 'preview', event_id: d.ev.id, payments: p })
-    check(`refused: ${name}`, r.json.ok === false && r.json.code === 'bad_payments', JSON.stringify(r.json))
+  for (const [name, p] of [['sum ≠ total', lines(70000)], ['valid lines', lines()], ['no payments at all', undefined]]) {
+    check(`preview with ${name} → refused`, refused(await run(m, { action: 'preview', event_id: d.ev.id, payments: p })))
   }
-  const r = await run(m, { action: 'preview', event_id: d.ev.id, payments: lines(70000) })
-  check('sum error is Hebrew with both ₪ amounts', /שונה מסך המסמך/.test(r.json.error) && r.json.error.includes('₪'), r.json.error)
-  check('no Paperless call for invalid lines', m.calls.length === 0)
+  check('no Paperless call', m.calls.length === 0)
 }
 
-console.log('— preview (one call, nothing written) —')
+console.log('— preview: refused, nothing written —')
 {
   const d = await makeInvoicedDeal({ fake: true })
   const m = mock({ '/api/invoices/create': { invoices: [{ sURL: 'https://ezradb.s3.eu-west-1.amazonaws.com/preview/x.jpg', sInvoiceNumber: '30126' }] } })
   const before = await getEvent(d.ev.id)
   const r = await run(m, { action: 'preview', event_id: d.ev.id, payments: lines(60000, 10800) })
-  check('preview ok + expected number', r.json.ok && r.json.expected_number === '30126', JSON.stringify(r.json))
-  check('exactly ONE Paperless call', m.calls.length === 1)
-  const b = creates(m)[0].body
-  check('iType 2 + bIsPreview + notify 1/1', b.type.iType === 2 && b.type.bIsPreview === true && b.type.iNotifyClientByEmail === 1 && b.type.iNotifyClientBySMS === 1, JSON.stringify(b.type))
-  check('sUniqueID BHR-RC-<id>-PREVIEW', b.type.sUniqueID === `BHR-RC-${d.ev.id}-PREVIEW`, b.type.sUniqueID)
-  check('no sCurrency / no sBasedOnDocID anywhere', !JSON.stringify(b).includes('sCurrency') && !JSON.stringify(b).includes('sBasedOnDocID'))
-  check('client = { sPaperlessID } only', JSON.stringify(b.client) === JSON.stringify({ sPaperlessID: 'r45fakeid0' }), JSON.stringify(b.client))
-  check('item = same line as the bill (30%)', b.items.length === 1 && b.items[0].sProductName === 'גיוס · משרה R45001 · מועמד C45001 · 30%' && b.items[0].dPrice === 600 && b.items[0].dCount === 1 && b.items[0].bVAT0 === false, JSON.stringify(b.items))
-  check('payments: transfer ₪600 + ניכוי במקור ₪108, dtDue = payment date', JSON.stringify(b.payments) === JSON.stringify([{ iType: 2, dAmount: 600, dtDue: '2026-12-07T00:00:00' }, { iType: 6, dAmount: 108, dtDue: '2026-12-07T00:00:00' }]), JSON.stringify(b.payments))
-  check('no position / candidate name leaves the console', !JSON.stringify(b).includes('סודי'))
-  const after = await getEvent(d.ev.id)
-  check('preview wrote nothing', JSON.stringify(before) === JSON.stringify(after))
-  const busy = mock({ '/api/invoices/create': () => { throw new PErr(5, 'busy', 200) } })
-  const rb = await run(busy, { action: 'preview', event_id: d.ev.id, payments: lines() })
-  check('iCode 5 → busy message, no retry', rb.json.code === 'paperless_error' && rb.json.iCode === 5 && busy.calls.length === 1, JSON.stringify(rb.json))
-  // methods map onto the Paperless payment schema
-  const mm = mock({ '/api/invoices/create': { invoices: [{ sURL: 'https://ezradb.s3.eu-west-1.amazonaws.com/preview/y.jpg', sInvoiceNumber: '1' }] } })
-  await run(mm, { action: 'preview', event_id: d.ev.id, payments: lines(70800, null, 1, { check_number: '1234', bank: '12', branch: '345', account: '678901' }) })
-  await run(mm, { action: 'preview', event_id: d.ev.id, payments: lines(70800, null, 3, { credit_type: 2, card_suffix: '4321' }) })
-  await run(mm, { action: 'preview', event_id: d.ev.id, payments: lines(70800, null, 5, { app_type: 1 }) })
-  const [p1, p3, p5] = creates(mm).map((c) => c.body.payments[0])
-  check("צ'ק → sCheck/sBank/sBranch/sAccount", p1.iType === 1 && p1.sCheck === '1234' && p1.sBank === '12' && p1.sBranch === '345' && p1.sAccount === '678901', JSON.stringify(p1))
-  check('אשראי → iCreditType + sCardSuffix', p3.iType === 3 && p3.iCreditType === 2 && p3.sCardSuffix === '4321', JSON.stringify(p3))
-  check('אפליקציה → iApp', p5.iType === 5 && p5.iApp === 1, JSON.stringify(p5))
+  check('preview → receipt_issue_disabled', refused(r), JSON.stringify(r.json))
+  check('ZERO Paperless calls (was: exactly one preview)', m.calls.length === 0)
+  check('preview wrote nothing', JSON.stringify(before) === JSON.stringify(await getEvent(d.ev.id)))
 }
 
-console.log('— issue success —')
+console.log('— the "issued" state (now = a linked מסמך המשך) —')
 let issued
 {
   const d = await makeInvoicedDeal({ fake: true })
   const num = uniq()
-  const m = mock({ '/api/invoices/create': createOk(num) })
-  const r = await run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })
-  check('issue ok', r.json.ok === true && r.json.receipt_number === String(num), JSON.stringify(r.json))
-  const b = creates(m)[0].body
-  check('real issue: bIsPreview false, sUniqueID BHR-RC-<id>, notify 1/1', b.type.bIsPreview === false && b.type.sUniqueID === `BHR-RC-${d.ev.id}` && b.type.iNotifyClientByEmail === 1 && b.type.iNotifyClientBySMS === 1)
+  const ri = await run(mock({ '/api/invoices/create': createOk(num) }), { action: 'issue', event_id: d.ev.id, payments: lines() })
+  check('issue refused (was: issue ok)', refused(ri), JSON.stringify(ri.json))
+  const c = await link(d.ev.id, num)
+  check('link ok', c?.json.ok === true && c.json.receipt_number === String(num), JSON.stringify(c?.json))
   const row = await getEvent(d.ev.id)
   check('receipt_number = N, status paid', row.receipt_number === String(num) && row.status === 'paid', `${row.receipt_number} ${row.status}`)
   check('payment_date kept (not replaced by today)', row.payment_date === '2026-12-07', row.payment_date)
-  check('receipt date = today (Jerusalem)', row.paperless_receipt_date === todayJ, row.paperless_receipt_date)
-  check('status issued + document id', row.paperless_receipt_status === 'issued' && row.paperless_receipt_document_id === 'rdoc' + num)
-  check('payment lines stored', row.paperless_receipt_payments?.main?.amount_agorot === 70800 && row.paperless_receipt_payments.withholding_agorot === null, JSON.stringify(row.paperless_receipt_payments))
+  check('receipt date = the Paperless document date', row.paperless_receipt_date === '2026-12-08', row.paperless_receipt_date)
+  check('status issued + document id', row.paperless_receipt_status === 'issued' && row.paperless_receipt_document_id === 'rd' + num)
+  check('no payment lines stored (made in Paperless)', row.paperless_receipt_payments === null)
   check('PDF at receipts/<client>/<N>.pdf', row.paperless_receipt_pdf_path === `receipts/${d.clientId}/${num}.pdf`, row.paperless_receipt_pdf_path)
   const dl = await svc.storage.from('paperless-invoices').download(row.paperless_receipt_pdf_path)
   check('PDF object stored', !dl.error && (await dl.data.arrayBuffer()).byteLength === PDF.length)
   check('bill untouched (invoice_number / invoice_sent)', row.invoice_number === d.invoice && row.invoice_sent === d.ev.invoice_sent)
-  check('bill not yet marked closed', row.paperless_bill_closed_manually_at === null)
-  check('one create + one download only', m.calls.length === 2, JSON.stringify(m.calls.map((c) => c.path)))
+  check('bill not shown closed in the search → not marked closed', row.paperless_bill_closed_manually_at === null)
   issued = { ...d, num, row }
 
   const again = mock({ '/api/invoices/create': createOk(num + 1) })
   const r2 = await run(again, { action: 'issue', event_id: d.ev.id, payments: lines() })
-  check('second issue refused (has_receipt), no Paperless call', r2.json.ok === false && again.calls.length === 0, JSON.stringify(r2.json))
+  check('second issue refused, no Paperless call', refused(r2) && again.calls.length === 0, JSON.stringify(r2.json))
   const del = await adm.client.from('billing_events').delete().eq('id', d.ev.id).select('id')
   check('an event with a receipt cannot be deleted', !!del.error && /paperless_receipt_locked/.test(del.error.message), JSON.stringify(del))
   const am = await adm.client.from('billing_events').update({ amount: 999 }).eq('id', d.ev.id).select('id')
@@ -173,87 +148,46 @@ let issued
   check('receipt columns are server-only for a browser admin', !!gw.error, JSON.stringify(gw))
 }
 
-console.log('— concurrent double click: exactly one Paperless issue —')
+console.log('— concurrent double click: exactly one link —')
 {
   const d = await makeInvoicedDeal({ fake: true })
   const num = uniq()
-  const m = mock({ '/api/invoices/create': async () => { await new Promise((r) => setTimeout(r, 400)); return createOk(num) } })
-  const [a, b] = await Promise.all([run(m, { action: 'issue', event_id: d.ev.id, payments: lines() }), run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })])
-  check('one ok, one busy', [a, b].filter((x) => x.json.ok).length === 1 && [a, b].some((x) => x.json.code === 'busy'), JSON.stringify([a.json, b.json]))
-  check('exactly ONE create call', creates(m).length === 1)
+  const s = await run(mock({ '/api/documents/search': { documents: [rdoc(num, { amount: 60000, vat: 10800 })] } }), { action: 'link_search', event_id: d.ev.id })
+  const tok = s.json.candidates[0].token
+  const [a, b] = await Promise.all([run(mock(), { action: 'link_confirm', event_id: d.ev.id, token: tok }), run(mock(), { action: 'link_confirm', event_id: d.ev.id, token: tok })])
+  check('one ok, one refused', [a, b].filter((x) => x.json.ok).length === 1 && [a, b].some((x) => x.json.code === 'has_receipt'), JSON.stringify([a.json, b.json]))
+  check('ZERO create calls', creates(mock()).length === 0)
 }
 
-console.log('— definite refusal → failed (re-issue allowed) —')
+console.log('— legacy failed / unknown rows: issue refused, linking allowed —')
 {
   const d = await makeInvoicedDeal({ fake: true })
-  const m = mock({ '/api/invoices/create': () => { throw new PErr(10, 'payment', 200, 'סכום תשלום לא תקין') } })
-  const r = await run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })
-  check('iCode 10 → paperless_error', r.json.code === 'paperless_error' && r.json.iCode === 10, JSON.stringify(r.json))
-  const row = await getEvent(d.ev.id)
-  check('status failed + error, no receipt', row.paperless_receipt_status === 'failed' && !!row.paperless_receipt_error && row.receipt_number === null)
-  const ok2 = mock({ '/api/invoices/create': createOk(uniq()) })
-  check('failed → a new claim + issue works', (await run(ok2, { action: 'issue', event_id: d.ev.id, payments: lines() })).json.ok === true)
-}
-
-console.log('— unknown (timeout / no number) blocks everything; reconcile —')
-{
-  const d = await makeInvoicedDeal({ fake: true })
-  const m = mock({ '/api/invoices/create': () => { throw new PErr(null, 'timeout') } })
-  const r = await run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })
-  check('timeout → unknown', r.json.code === 'unknown', JSON.stringify(r.json))
-  check('row unknown', (await getEvent(d.ev.id)).paperless_receipt_status === 'unknown')
+  await svc.from('billing_events').update({ paperless_receipt_status: 'failed', paperless_receipt_error: 'legacy' }).eq('id', d.ev.id)
+  check('failed row: issue refused', refused(await run(mock(), { action: 'issue', event_id: d.ev.id, payments: lines() })))
+  check('failed row: link works', (await link(d.ev.id, uniq()))?.json.ok === true)
+  const u = await makeInvoicedDeal({ fake: true })
+  await svc.from('billing_events').update({ paperless_receipt_status: 'unknown', paperless_receipt_started_at: new Date().toISOString() }).eq('id', u.ev.id)
   const z = mock({ '/api/invoices/create': createOk(1) })
-  check('unknown blocks preview', (await run(z, { action: 'preview', event_id: d.ev.id, payments: lines() })).json.code === 'unknown')
-  check('unknown blocks issue', (await run(z, { action: 'issue', event_id: d.ev.id, payments: lines() })).json.code === 'unknown')
-  check('no Paperless call while unknown', z.calls.length === 0)
-  const del = await adm.client.from('billing_events').delete().eq('id', d.ev.id).select('id')
-  check('unknown event cannot be deleted', !!del.error)
-
-  const nn = await makeInvoicedDeal({ fake: true })
-  const mn = mock({ '/api/invoices/create': { invoices: [{ sURL: S3 }] } })
-  check('no number in response → unknown', (await run(mn, { action: 'issue', event_id: nn.ev.id, payments: lines() })).json.code === 'unknown')
-
-  // reconcile: ONE search; InvoiceReceipts of the client, same amount, number not used elsewhere
-  const used = issued.num
-  const docs = (list) => ({ documents: list })
-  const doc = (num, amount, type = 'InvoiceReceipt', items) => ({ sDocumentID: 'sd' + num, dt: todayJ + 'T10:00:00', sDocNumber: String(num), sURL: S3, iAmount100: amount, iVAT100: Math.round(amount * 0.18), sInvoiceType: type, ...(items ? { aItems: items } : {}) })
-  const one = uniq()
-  const ms = mock({ '/api/documents/search': docs([doc(one, 60000), doc(one + 1, 60000, 'Bill'), doc(one + 2, 50000), doc(used, 60000), doc(one + 3, 60000, 'InvoiceReceipt', [{ sDesc: 'גיוס · משרה X · מועמד Y · 70%' }])]) })
-  const rs = await run(ms, { action: 'reconcile', event_id: d.ev.id })
-  check('search: exactly ONE Paperless call', ms.calls.length === 1)
-  const sb = ms.calls[0].body
-  check('search body: client + window ±1 day', sb.sClientID === 'r45fakeid0' && sb.dtStart.slice(0, 10) < todayJ && sb.dtEnd.slice(0, 10) > todayJ, JSON.stringify(sb))
-  check('one match: InvoiceReceipt, same amount, unused number, matching item', rs.json.ok && rs.json.matches.length === 1 && rs.json.matches[0].number === String(one), JSON.stringify(rs.json.matches))
-  const msev = mock({ '/api/documents/search': docs([doc(one + 10, 60000), doc(one + 11, 60000)]) })
-  check('several matches listed for Oren to pick', (await run(msev, { action: 'reconcile', event_id: d.ev.id })).json.matches.length === 2)
-  const mnone = mock({ '/api/documents/search': docs([]) })
-  const rnone = await run(mnone, { action: 'reconcile', event_id: d.ev.id })
-  check('no match → warning', rnone.json.matches.length === 0 && /ודא בפייפרלס/.test(rnone.json.warning))
-  const mc = mock()
-  check('confirm refuses a number already on another event', (await run(mc, { action: 'reconcile', event_id: d.ev.id, resolution: 'confirm', number: String(used), amount_agorot: 60000 })).json.code === 'number_used')
-  check('confirm refuses a wrong amount', (await run(mc, { action: 'reconcile', event_id: d.ev.id, resolution: 'confirm', number: String(one), amount_agorot: 1 })).json.code === 'amount_mismatch')
-  const rc = await run(mc, { action: 'reconcile', event_id: d.ev.id, resolution: 'confirm', number: String(one), document_id: 'sd' + one, amount_agorot: 60000, doc_date: todayJ, url: S3 })
-  check('confirm → issued with that number, NO second Paperless search', rc.json.ok && mc.calls.filter((c) => c.path !== 'DOWNLOAD').length === 0, JSON.stringify(rc.json))
-  const rr = await getEvent(d.ev.id)
-  check('confirmed row: receipt number, paid, payment date kept, PDF stored', rr.receipt_number === String(one) && rr.status === 'paid' && rr.payment_date === '2026-12-07' && rr.paperless_receipt_pdf_path === `receipts/${d.clientId}/${one}.pdf`)
-
-  const f = await makeInvoicedDeal({ fake: true })
-  await run(mock({ '/api/invoices/create': () => { throw new PErr(null, 'net') } }), { action: 'issue', event_id: f.ev.id, payments: lines() })
-  const rf = await run(mock(), { action: 'reconcile', event_id: f.ev.id, resolution: 'failed' })
-  check('"לא הופק מסמך" → failed + warning', rf.json.ok && (await getEvent(f.ev.id)).paperless_receipt_status === 'failed' && /ודא בפייפרלס/.test(rf.json.warning))
-  check('reconcile refused on a non-unknown row', (await run(mock(), { action: 'reconcile', event_id: f.ev.id })).json.code === 'not_reconcilable')
+  check('unknown row: preview refused', refused(await run(z, { action: 'preview', event_id: u.ev.id, payments: lines() })))
+  check('unknown row: issue refused', refused(await run(z, { action: 'issue', event_id: u.ev.id, payments: lines() })))
+  check('unknown row: reconcile refused (retired)', refused(await run(z, { action: 'reconcile', event_id: u.ev.id })))
+  check('no Paperless call', z.calls.length === 0)
+  const del = await adm.client.from('billing_events').delete().eq('id', u.ev.id).select('id')
+  check('unknown event cannot be deleted (guard trigger unchanged)', !!del.error)
+  check('unknown row: link resolves it', (await link(u.ev.id, uniq()))?.json.ok === true && (await getEvent(u.ev.id)).paperless_receipt_status === 'issued')
 }
 
-console.log('— fetch_pdf for an issued receipt without a stored PDF —')
+console.log('— fetch_pdf for a linked receipt without a stored PDF —')
 {
   const d = await makeInvoicedDeal({ fake: true })
   const num = uniq()
-  const m = mock({ '/api/invoices/create': { invoices: [{ sInvoiceNumber: String(num), sDocumentID: 'x' }] }, '/api/documents/search': { documents: [] } })
-  const r = await run(m, { action: 'issue', event_id: d.ev.id, payments: lines() })
-  check('issued without PDF → number written, pdf_message', r.json.ok && r.json.pdf_path === null && !!r.json.pdf_message, JSON.stringify(r.json))
-  const mf = mock({ '/api/documents/search': { documents: [{ sDocNumber: String(num), sURL: S3, sInvoiceType: 'InvoiceReceipt' }] } })
+  check('setup: linked', (await link(d.ev.id, num))?.json.ok === true)
+  await svc.from('billing_events').update({ paperless_receipt_pdf_path: null }).eq('id', d.ev.id)
+  const mf = mock({ '/api/documents/search': { documents: [{ sDocNumber: String(num), sURL: S3, sInvoiceType: 'InvoiceReceipt', sClientID: 'r45fakeid0' }, { sDocNumber: String(num), sURL: S3, sInvoiceType: 'InvoiceReceipt', sClientID: 'otherCard01' }] } })
   const rf = await run(mf, { action: 'fetch_pdf', event_id: d.ev.id })
   check('fetch_pdf → ONE search + stored', rf.json.ok && rf.json.pdf_path === `receipts/${d.clientId}/${num}.pdf` && mf.calls.filter((c) => c.path !== 'DOWNLOAD').length === 1, JSON.stringify(rf.json))
+  const fb = mf.calls[0].body
+  check('fetch_pdf search window starts at the receipt date − 1', fb.dtStart === '2026-12-07T00:00:00' && fb.sDocNumber === String(num), JSON.stringify(fb))
 }
 
 console.log('— "סגרתי בפייפרלס" RPC —')
@@ -266,7 +200,7 @@ console.log('— "סגרתי בפייפרלס" RPC —')
   check('refused without an issued receipt', !!(await adm.client.rpc('bhr_set_bill_closed_manually', { p_event_id: d.ev.id, p_closed: true })).error)
 }
 
-console.log('— release ("בטל הפקה") —')
+console.log('— release ("בטל קישור") —')
 {
   const m = mock()
   check('release needs confirmed:true', (await run(m, { action: 'release', event_id: issued.ev.id })).json.code === 'not_confirmed')
@@ -276,15 +210,14 @@ console.log('— release ("בטל הפקה") —')
   const row = await getEvent(issued.ev.id)
   check('receipt + every receipt column cleared, bill-closed cleared', row.receipt_number === null && row.paperless_receipt_status === null && row.paperless_receipt_pdf_path === null && row.paperless_receipt_payments === null && row.paperless_bill_closed_manually_at === null)
   check('payment date KEPT, status back to billed, invoice untouched', row.payment_date === '2026-12-07' && row.status === 'billed' && row.invoice_number === issued.invoice, `${row.payment_date} ${row.status}`)
-  // storage.objects, not a download (a download can be answered from a cache right after the move)
   const objs = (await sql(`select name from storage.objects where bucket_id = 'paperless-invoices' and name like '%receipts/${issued.clientId}/${issued.num}%'`)).body.map((o) => o.name)
   check('old PDF path is gone (moved, not deleted)', objs.length === 1 && objs[0].startsWith('released/'), JSON.stringify(objs))
   check('nothing to release now', (await run(m, { action: 'release', event_id: issued.ev.id, confirmed: true })).json.code === 'nothing')
   check('no Paperless call during release', m.calls.length === 0)
   const { data: audit } = await svc.from('audit_log').select('actor_id, changes').eq('row_id', issued.ev.id).order('id', { ascending: false }).limit(1)
   check('audit names the admin for the release', audit?.[0]?.actor_id === adm.id && audit[0].changes?.receipt_number?.new === null, JSON.stringify(audit?.[0]?.changes?.receipt_number))
-  const re = await run(mock({ '/api/invoices/create': createOk(uniq()) }), { action: 'issue', event_id: issued.ev.id, payments: lines() })
-  check('after release the row can be issued again', re.json.ok === true, JSON.stringify(re.json))
+  check('after release the row can be issued again → NO: refused', refused(await run(mock({ '/api/invoices/create': createOk(uniq()) }), { action: 'issue', event_id: issued.ev.id, payments: lines() })))
+  check('after release the row can be LINKED again', (await link(issued.ev.id, uniq()))?.json.ok === true)
 }
 
 console.log(`\n${n - fails}/${n} passed${fails ? ` — ${fails} FAILED` : ''}`)

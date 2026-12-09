@@ -7,6 +7,7 @@ import { execSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { svc, signIn, makeDeal, makeInvoicedDeal, getEvent } from './lib.mjs'
+import { SIGN_KEY, rdoc, linkReceipt } from '../r61/link.mjs'
 
 const BS = String.fromCharCode(92)
 const root = process.cwd().split(BS).join('/'), tmp = process.env.TEMP.split(BS).join('/')
@@ -45,7 +46,7 @@ function mock(handlers = {}, pdf = PDF1) {
   }
 }
 const adm = await signIn('admin')
-const deps = (m, userId = adm.id, client = adm.client) => ({ userClient: client, admin: svc, put: m.put, download: m.download, now: () => new Date() })
+const deps = (m, userId = adm.id, client = adm.client) => ({ userClient: client, admin: svc, put: m.put, download: m.download, now: () => new Date(), signKey: SIGN_KEY })
 const bill = (m, body) => INV.handle(body, adm.id, deps(m))
 const rcpt = (m, body) => RC.handle(body, adm.id, deps(m))
 const uniq = () => String(80000 + Math.floor(Math.random() * 15000))
@@ -141,14 +142,15 @@ console.log('— חשבונית מס/קבלה: רענן מספר הקצאה —'
 {
   const d = await makeInvoicedDeal({ fake: true, events: [{ amount: 12600, status: 'to_bill' }], eventIndex: 0, invoiceNumber: uniq() })
   const num = uniq(), docId = 'r60r' + num
-  const iss = await rcpt(mock({ '/api/invoices/create': { invoices: [{ sInvoiceNumber: num, sDocumentID: docId, sURL: S3 }] } }), { action: 'issue', event_id: d.ev.id, payments: lines(12600) })
+  // Repair 61: the receipt is a linked "מסמך המשך" (the console never issues one).
+  const iss = (await linkReceipt(rcpt, mock, d.ev.id, rdoc(num, { amount: 1260000, vat: 226800, docId, url: S3 }))).c
   const ev0 = await getEvent(d.ev.id)
-  check('setup: receipt issued without a value → allocation_missing + document_id', iss.json.ok === true && iss.json.allocation_missing === true && iss.json.document_id === docId && ev0.paperless_receipt_tax_confirm === null, JSON.stringify(iss.json))
+  check('setup: receipt linked without a value → allocation_missing + document_id', iss?.json.ok === true && iss.json.allocation_missing === true && iss.json.document_id === docId && ev0.paperless_receipt_tax_confirm === null, JSON.stringify(iss?.json))
   const busy = await rcpt(mock({ '/api/documents/search': () => { throw new RC.PaperlessError(5, MSG_BUSY, 400, 'x') } }), { action: 'refresh_allocation', event_id: d.ev.id })
   check('  receipt iCode 5 → busy, nothing changes', busy.json.ok === false && busy.json.error === MSG_BUSY && (await getEvent(d.ev.id)).paperless_receipt_tax_confirm === null)
-  const empty = await rcpt(mock({ '/api/documents/search': { documents: [{ sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3 }] } }), { action: 'refresh_allocation', event_id: d.ev.id })
+  const empty = await rcpt(mock({ '/api/documents/search': { documents: [{ sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3, sClientID: 'r45fakeid0' }] } }), { action: 'refresh_allocation', event_id: d.ev.id })
   check('  receipt still empty → message', empty.json.ok === true && empty.json.message === MSG_STILL)
-  const m = mock({ '/api/documents/search': { documents: [{ sInvoiceType: 'Bill', sDocNumber: num, sTaxConfirm: '1' }, { sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3, sTaxConfirm: TAX9 }] } }, PDF2)
+  const m = mock({ '/api/documents/search': { documents: [{ sInvoiceType: 'Bill', sDocNumber: num, sTaxConfirm: '1', sClientID: 'r45fakeid0' }, { sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3, sTaxConfirm: '2', sClientID: 'otherCard01' }, { sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3, sTaxConfirm: TAX9, sClientID: 'r45fakeid0' }] } }, PDF2)
   const r = await rcpt(m, { action: 'refresh_allocation', event_id: d.ev.id })
   const ev = await getEvent(d.ev.id)
   check('  receipt refresh → its OWN value stored (InvoiceReceipt row, not the Bill)', r.json.ok === true && ev.paperless_receipt_tax_confirm === TAX9 && r.json.tax_confirm === TAX9, JSON.stringify(r.json))

@@ -1645,7 +1645,7 @@ function BillingEventRow({
   const [invoiceNumber, setInvoiceNumber] = useState(event.invoice_number ?? '')
   const [invoiceDateInput, setInvoiceDateInput] = useState(event.invoice_date ?? '')
   const [receiptNumber, setReceiptNumber] = useState(event.receipt_number ?? '')
-  // Repair 56: bumped after a payment date is saved on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only).
+  // Repair 56: bumped after a payment date is saved on an invoiced row → opens the receipt dialog ("מסמך המשך", Repair 61) (admin only).
   const [receiptSignal, setReceiptSignal] = useState(0)
   // Part B3.1 (Repair 19, 2026-10-06): תאריך תשלום צפוי exists ONLY once a
   // חשבון עסקה has been issued — i.e. only when invoice_date is set. No more
@@ -2002,7 +2002,7 @@ function BillingEventRow({
                   }
                 }}
                 disabled={receiptLocked}
-                title={receiptLocked ? 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"' : undefined}
+                title={receiptLocked ? 'חשבונית המס/קבלה מקושרת מפייפרלס — לשינוי השתמש ב"בטל קישור"' : undefined}
                 placeholder={savingField === 'receipt_number' ? 'שומר...' : 'מספר חשבונית'}
               />
             </div>
@@ -2015,14 +2015,14 @@ function BillingEventRow({
                 onChange={(e) => setPaymentDateActual(e.target.value)}
                 onBlur={() => {
                   if (paymentDateActual !== (event.payment_date ?? '')) {
-                    // Repair 56: on an invoiced row with no receipt, saving the date opens "הפקת חשבונית מס/קבלה" (admin).
+                    // Repair 56: on an invoiced row with no receipt, saving the date opens the receipt dialog ("מסמך המשך", Repair 61) (admin).
                     const opensReceipt = !!paymentDateActual && paperless.role === 'admin' && event.status !== 'cancelled' && !!event.invoice_number && !event.receipt_number
                     void saveField('payment_date', paymentDateActual).then((ok) => { if (ok && opensReceipt) setReceiptSignal((n) => n + 1) })
                   }
                 }}
                 disabled={receiptLocked || (!event.receipt_number && !event.invoice_number)}
                 title={receiptLocked
-                  ? 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"'
+                  ? 'חשבונית המס/קבלה מקושרת מפייפרלס — לשינוי השתמש ב"בטל קישור"'
                   : !event.receipt_number && !event.invoice_number ? 'יש להפיק חשבון עסקה תחילה' : undefined}
               />
             </div>

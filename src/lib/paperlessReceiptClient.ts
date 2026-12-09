@@ -1,19 +1,31 @@
 // Repair 56 — browser side of the חשבונית מס/קבלה flow. ONE function per user click (no polling, no automatic retry).
+// Repair 61: the console never issues a receipt — it links the "מסמך המשך" made in Paperless (link_search → link_confirm).
 // Every Paperless call goes to the paperless-receipt edge function; the API key never reaches the browser.
 import { supabase } from '@/lib/supabase'
-import type { PaymentLines } from '@/lib/paperlessReceipt'
 import { receiptDownloadName } from '@/lib/paperlessReceipt'
 
-export type ReceiptAction = 'preview' | 'issue' | 'reconcile' | 'fetch_pdf' | 'release' | 'refresh_allocation'
-export type ReceiptPreviewData = {
-  preview_url: string
-  expected_number: string | null
-  item_line: string
+export type ReceiptAction = 'link_search' | 'link_confirm' | 'fetch_pdf' | 'release' | 'refresh_allocation'
+/** Repair 61: one candidate of link_search (the token is opaque — signed by the server over what Paperless returned). */
+export type LinkCandidateView = {
+  token: string
+  number: string
+  document_id: string | null
+  date: string | null
   amount_agorot: number
   vat_agorot: number
   total_agorot: number
-  payment_date: string
-  payments: PaymentLines
+  tax_confirm: string | null
+  exact: boolean
+  from_bill: boolean
+  has_pdf: boolean
+}
+export type LinkSearchData = {
+  candidates: LinkCandidateView[]
+  preselect: string | null
+  total_agorot: number
+  bill_closed: boolean | null
+  bill_document_id: string | null
+  message: string | null
 }
 export type ReceiptIssueData = {
   receipt_number: string
@@ -27,8 +39,11 @@ export type ReceiptIssueData = {
   /** Repair 58 — מספר הקצאה + the R2 guard flag (above ₪5,000 before VAT and none returned). */
   tax_confirm?: string | null
   allocation_missing?: boolean
+  /** Repair 61 — bClosed of the bill as the link search saw it (true → the console marked it closed). */
+  bill_closed?: boolean | null
+  /** Repair 61 — the linked document's total (incl. VAT) differs from the event's expected total. */
+  amount_mismatch?: boolean
 }
-export type ReceiptMatch = { document_id: string | null; number: string; date: string | null; amount_agorot: number; vat_agorot: number; url: string | null; tax_confirm?: string | null }
 export type ReceiptResult<T> = { ok: true; data: T } | { ok: false; code: string; error: string; iCode?: number | null }
 
 const BUCKET = 'paperless-invoices'
@@ -37,7 +52,7 @@ const NETWORK_ERROR = 'לא התקבלה תשובה מהשרת. ייתכן שה�
 /** Calls the edge function. Never throws: network / non-2xx become `{ ok:false }` with a Hebrew message. */
 export async function callPaperlessReceipt<T = Record<string, unknown>>(
   body: { action: ReceiptAction; event_id: string } & Record<string, unknown>,
-  timeoutMs = body.action === 'issue' ? 120000 : 60000,
+  timeoutMs = 60000,
 ): Promise<ReceiptResult<T>> {
   const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), timeoutMs))
   let res

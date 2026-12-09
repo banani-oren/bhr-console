@@ -1,4 +1,8 @@
 // Repair 56 — חשבונית מס/קבלה (Paperless iType 2, InvoiceReceipt) after a payment arrived.
+// ⚠ Repair 61 (Oren 2026-12-09, not negotiable): the console NEVER issues a חשבונית מס/קבלה. It is created only in the
+// Paperless web UI as a "מסמך המשך" of the חשבון עסקה (that closes the bill and carries its allocation); the console then
+// LINKS that document (number, allocation, PDF, status paid, thank-you send). The create payload builders of Repair 56
+// were removed so no code path can send iType 2 to invoices/create.
 // Everything that must be IDENTICAL in the browser (dialog + row action) and in the paperless-receipt edge function
 // (copied by `npm run sync:edge`): eligibility, the payment lines and their validation, the request payload, paths.
 // Pure: no supabase, no DOM, no Deno. Facts about the API: DOCS/PAPERLESS-API.md.
@@ -8,7 +12,7 @@
 // actually received INCLUDING VAT (Paperless derives the VAT itself). Notify flags 1/1 (= do NOT notify), no sCurrency,
 // never sBasedOnDocID (the swagger documents it only for cancelling a previous document — it would ignore items/payments).
 import { fromAgorot, isGiyus, toAgorot } from '@/lib/finance'
-import { DASH, buildItemLine, isStaleIssuing, vatAgorot, type PaperlessIssueStatus } from '@/lib/paperlessBill'
+import { DASH, buildItemLine, cleanTaxConfirm, isStaleIssuing, vatAgorot, type PaperlessIssueStatus } from '@/lib/paperlessBill'
 
 type Numish = number | string | null | undefined
 
@@ -90,19 +94,6 @@ export function validatePaymentLines(p: PaymentLines | null | undefined, beforeV
   return null
 }
 
-/** Paperless `payments` array for validated lines. dtDue = the payment date Oren entered (Asia/Jerusalem calendar date). */
-export function buildPaymentsPayload(p: PaymentLines, paymentDate: string) {
-  const dtDue = `${paymentDate}T00:00:00`
-  const m = p.main
-  const main: Record<string, unknown> = { iType: m.method, dAmount: fromAgorot(m.amount_agorot), dtDue }
-  if (m.method === 1) Object.assign(main, { sCheck: digits(m.check_number), sBank: digits(m.bank), sBranch: digits(m.branch), sAccount: digits(m.account) })
-  if (m.method === 3) Object.assign(main, { iCreditType: m.credit_type, sCardSuffix: digits(m.card_suffix) })
-  if (m.method === 5) Object.assign(main, { iApp: m.app_type })
-  const out = [main]
-  if (p.withholding_agorot != null) out.push({ iType: WITHHOLDING_TYPE, dAmount: fromAgorot(p.withholding_agorot), dtDue })
-  return out
-}
-
 /** Only the fields of the chosen method survive (what is stored and sent). */
 export function normalizePaymentLines(p: PaymentLines): PaymentLines {
   const m = p.main
@@ -111,24 +102,6 @@ export function normalizePaymentLines(p: PaymentLines): PaymentLines {
   if (m.method === 3) Object.assign(main, { credit_type: m.credit_type, card_suffix: digits(m.card_suffix) })
   if (m.method === 5) Object.assign(main, { app_type: m.app_type })
   return { main, withholding_agorot: p.withholding_agorot ?? null }
-}
-
-/** The request body of PUT /api/invoices/create for a חשבונית מס/קבלה. ⚠ notify 1 = DON'T notify; no sCurrency; no sBasedOnDocID. */
-export function buildReceiptPayload(p: {
-  preview: boolean; eventId: string; paperlessClientId: string; itemLine: string; amountAgorot: number; lines: PaymentLines; paymentDate: string
-}) {
-  return {
-    type: {
-      iType: 2,
-      bIsPreview: p.preview,
-      sUniqueID: p.preview ? `BHR-RC-${p.eventId}-PREVIEW` : `BHR-RC-${p.eventId}`,
-      iNotifyClientByEmail: 1,
-      iNotifyClientBySMS: 1,
-    },
-    client: { sPaperlessID: p.paperlessClientId },
-    items: [{ sProductName: p.itemLine, dCount: 1, dPrice: fromAgorot(p.amountAgorot), bVAT0: false }],
-    payments: buildPaymentsPayload(p.lines, p.paymentDate),
-  }
 }
 
 // ── eligibility ───────────────────────────────────────────────────────────────
@@ -219,4 +192,120 @@ export function paperlessBillLink(documentId: string | null | undefined): { url:
   const id = nonEmpty(documentId)
   // Repair 60: the document page was verified in the Paperless UI by Cowork (2026-12-09) — same pattern as paperlessDocumentUrl.
   return id ? { url: `${PAPERLESS_APP}/admin/document;sDocumentID=${encodeURIComponent(id)}`, deep: true } : { url: `${PAPERLESS_APP}/admin/documents`, deep: false }
+}
+
+// ── Repair 61: the receipt is a "מסמך המשך" made in Paperless; the console links it ─────────────────────────────────
+export const MSG_RECEIPT_ISSUE_DISABLED = 'חשבונית מס/קבלה מופקת רק כמסמך המשך בפייפרלס'
+export const RECEIPT_CONTINUATION_TITLE = 'חשבונית מס/קבלה — מסמך המשך בפייפרלס'
+export const LINK_RECEIPT_LABEL = 'קשר חשבונית מס/קבלה'
+export const MSG_NO_NEW_RECEIPT = 'לא נמצאה חשבונית מס/קבלה חדשה בפייפרלס ללקוח הזה — ודא שהפקת מסמך המשך ונסה שוב בעוד כמה דקות'
+/** The four steps shown in the dialog (N = the חשבון עסקה number). */
+export const continuationSteps = (billNumber: string | null | undefined) => [
+  `פתח את חשבון העסקה ${String(billNumber ?? '').trim()} בפייפרלס`,
+  "תפריט הפעולות ← 'מסמך המשך' ← חשבונית מס/קבלה",
+  'הזן את פרטי התשלום (סכום כולל מע"מ, תאריך, אמצעי) והפק',
+  "חזור לכאן ולחץ 'קשר חשבונית מס/קבלה'",
+]
+
+export type LinkEligibilityInput = {
+  isAdmin: boolean
+  event: {
+    status: string
+    invoice_number: string | null
+    receipt_number: string | null
+    payment_date?: string | null
+    paperless_receipt_status?: PaperlessIssueStatus | null
+    paperless_receipt_started_at?: string | null
+  }
+  deal: { needs_approval?: boolean | null; approved_at?: string | null }
+  clientPaperlessId: string | null | undefined
+  /** Today in Asia/Jerusalem (YYYY-MM-DD). */
+  today: string
+  nowMs?: number
+}
+export type LinkEligibility = { ok: true } | { ok: false; code: string; reason: string }
+
+/**
+ * May a חשבונית מס/קבלה (made in Paperless as a continuation) be linked to this event? ONE function for the button tooltip
+ * and the server (which re-checks it before the search AND before the confirm). Unlike the retired issue rule it is not
+ * limited to גיוס and does not need a payment date (the document date fills an empty one). A legacy API status
+ * 'failed' / 'unknown' / stale 'issuing' does not block a link; 'issued' or any receipt number does.
+ */
+export function linkEligibility(i: LinkEligibilityInput): LinkEligibility {
+  const no = (code: string, reason: string): LinkEligibility => ({ ok: false, code, reason })
+  if (!i.isAdmin) return no('not_admin', 'הפעולה זמינה למנהל המערכת בלבד')
+  if (i.event.status === 'cancelled') return no('cancelled', 'אירוע החיוב מבוטל')
+  if (!nonEmpty(i.event.invoice_number)) return no('no_invoice', 'יש להפיק חשבון עסקה תחילה')
+  if (nonEmpty(i.event.receipt_number)) return no('has_receipt', 'כבר קיים מספר חשבונית מס קבלה באירוע זה')
+  const st = i.event.paperless_receipt_status ?? null
+  if (st === 'issued') return no('issued', 'כבר מקושרת חשבונית מס/קבלה לאירוע זה')
+  if (st === 'issuing' && !isStaleIssuing(st, i.event.paperless_receipt_started_at, i.nowMs)) return no('issuing', 'פעולה בפייפרלס מתבצעת כרגע')
+  if (i.deal.needs_approval && !i.deal.approved_at) return no('unapproved', 'העסקה ממתינה לאישור')
+  const pd = nonEmpty(i.event.payment_date)
+  if (pd && pd > i.today) return no('future_payment_date', 'תאריך התשלום עתידי')
+  if (!nonEmpty(i.clientPaperlessId)) return no('unlinked', 'יש לקשר את הלקוח לפייפרלס (עמוד הלקוחות)')
+  return { ok: true }
+}
+
+/** A documents.search row (only the fields the link flow reads). */
+export type SearchDoc = {
+  sDocumentID?: string; dt?: string; sDocNumber?: string | number; sURL?: string; iAmount100?: number; iVAT100?: number
+  sInvoiceType?: string; sClientID?: string; bClosed?: boolean; sTaxConfirm?: string; aItems?: { sProductID?: string; sDesc?: string }[]
+}
+export type LinkCandidate = {
+  number: string
+  document_id: string | null
+  date: string | null
+  amount_agorot: number
+  vat_agorot: number
+  total_agorot: number
+  tax_confirm: string | null
+  url: string | null
+  /** total incl. VAT equals the expected total of the event */
+  exact: boolean
+  /** its item carries the bill's Paperless product id — what a "מסמך המשך" made from that bill looks like (verified 2026-12-09) */
+  from_bill: boolean
+}
+export type LinkSearchResult = {
+  candidates: LinkCandidate[]
+  /** bClosed of the bill as the same search shows it: true / false (open) / null (the bill is not in the result) */
+  bill_closed: boolean | null
+  bill_document_id: string | null
+}
+
+const isoDay = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null)
+const intOr0 = (v: unknown) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0)
+
+/**
+ * Pure ranking of ONE documents.search result. ⚠ documents.search ignores `sClientID` and `aInvoiceTypes` (verified
+ * 2026-12-09: a search for one card returned 61 documents of 18 cards) — so the client card and the type are filtered HERE.
+ * Candidates: InvoiceReceipts of the card whose number is on no billing event. Exact total (incl. VAT) first; inside each
+ * group the ones made from this bill, then the newest.
+ */
+export function rankLinkCandidates(docs: SearchDoc[], p: { clientSid: string; totalAgorot: number; usedNumbers: Set<string>; billNumber: string; isAllowedUrl: (u: unknown) => boolean }): LinkSearchResult {
+  const mine = docs.filter((d) => String(d.sClientID ?? '') === p.clientSid)
+  const bill = mine.find((d) => d.sInvoiceType === 'Bill' && String(d.sDocNumber ?? '').trim() === p.billNumber.trim())
+  const billProducts = new Set((bill?.aItems ?? []).map((i) => String(i.sProductID ?? '')).filter(Boolean))
+  const candidates = mine
+    .filter((d) => d.sInvoiceType === 'InvoiceReceipt' && String(d.sDocNumber ?? '').trim() !== '' && !p.usedNumbers.has(String(d.sDocNumber).trim()))
+    .map((d): LinkCandidate => {
+      const amount = intOr0(d.iAmount100), vat = intOr0(d.iVAT100)
+      return {
+        number: String(d.sDocNumber).trim(), document_id: d.sDocumentID ? String(d.sDocumentID) : null, date: isoDay(d.dt),
+        amount_agorot: amount, vat_agorot: vat, total_agorot: amount + vat, tax_confirm: cleanTaxConfirm(d.sTaxConfirm),
+        url: p.isAllowedUrl(d.sURL) ? String(d.sURL) : null,
+        exact: amount + vat === p.totalAgorot,
+        from_bill: billProducts.size > 0 && (d.aItems ?? []).some((i) => billProducts.has(String(i.sProductID ?? ''))),
+      }
+    })
+    .sort((x, y) => Number(y.exact) - Number(x.exact) || Number(y.from_bill) - Number(x.from_bill) || String(y.date ?? '').localeCompare(String(x.date ?? '')) || y.number.localeCompare(x.number))
+  return { candidates, bill_closed: bill ? bill.bClosed === true : null, bill_document_id: bill?.sDocumentID ? String(bill.sDocumentID) : null }
+}
+
+/** The one candidate to preselect: exactly one exact-amount match (if several, the one made from the bill when it is the only such). */
+export function preselectCandidate(c: LinkCandidate[]): string | null {
+  const exact = c.filter((x) => x.exact)
+  if (exact.length === 1) return exact[0].number
+  const fromBill = exact.filter((x) => x.from_bill)
+  return fromBill.length === 1 ? fromBill[0].number : null
 }

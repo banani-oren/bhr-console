@@ -1,17 +1,18 @@
 // Repair 56 — the חשבונית מס/קבלה actions of one billing event, rendered in the "מספר חשבונית מס קבלה" cell of דוחות חיוב
 // AND under the receipt input of TransactionDialog's BillingEventRow (one implementation, like PaperlessEventActions for the bill).
-//  admin:  "הפק" (receipt dialog) / "בדוק" (unknown) / PDF / "הורד" (no stored PDF) / "שלח ללקוח" / "בטל הפקה" +
+//  admin:  "קשר חשבונית מס/קבלה" (Repair 61: the receipt is a "מסמך המשך" made in Paperless — the console links it, never
+//          issues it; a legacy 'unknown' / stale row opens the same dialog) / PDF / "הורד" (no stored PDF) / "שלח ללקוח" / "בטל הפקה" +
 //          the amber "לסגור בפייפרלס" marker (bill not marked closed) + "נשלח ללקוח ב-dd/MM/yyyy".
 //  מנהלה:  a passive "ממתין להפקת חשבונית מס/קבלה" when money arrived on an invoiced row with no receipt. Recruiters: nothing.
-// The host opens the issue dialog right after a payment date is saved by bumping `openIssueSignal`.
+// The host opens the receipt dialog right after a payment date is saved by bumping `openIssueSignal`.
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { Ban, ExternalLink, FileDown, FilePlus, SearchCheck, Send } from 'lucide-react'
+import { Ban, ExternalLink, FileDown, Link2, SearchCheck, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { allocationMissing, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
-import { awaitsReceipt, billNotClosed, paperlessBillLink, receiptEligibility } from '@/lib/paperlessReceipt'
+import { LINK_RECEIPT_LABEL, RECEIPT_CONTINUATION_TITLE, awaitsReceipt, billNotClosed, linkEligibility, paperlessBillLink } from '@/lib/paperlessReceipt'
 import { callPaperlessReceipt, downloadStoredReceipt, setBillClosedManually } from '@/lib/paperlessReceiptClient'
 import { useReceiptSends, RECEIPT_SENDS_KEY } from '@/hooks/useReceiptSends'
 import { jerusalemDmy } from '@/lib/emailLog'
@@ -48,18 +49,19 @@ const jerusalemToday = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 
 export default function PaperlessReceiptActions({
-  role, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, openIssueSignal = 0, allocationRow = false,
+  role, event, deal, link, siblings, onChanged, onError, showLabels = false, openIssueSignal = 0, allocationRow = false,
 }: {
   role: string | null | undefined
   event: ReceiptActionEvent
   deal: PaperlessActionDeal
   link: PaperlessLink
   siblings: { amount: number | string; status: string; advance_applied?: number | string | null }[]
+  /** Kept for the hosts; the link rule (Repair 61) is not limited to גיוס. */
   serviceName: string | null
   onChanged: () => void | Promise<unknown>
   onError?: (msg: string | null) => void
   showLabels?: boolean
-  /** Bumped by the host after it saved a payment date on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only). */
+  /** Bumped by the host after it saved a payment date on an invoiced row → opens the receipt dialog ("מסמך המשך", admin only). */
   openIssueSignal?: number
   /** Repair 60: דוחות חיוב passes true → "רענן מספר הקצאה" + "פתח בפייפרלס" while a console-issued receipt has no value. */
   allocationRow?: boolean
@@ -68,7 +70,6 @@ export default function PaperlessReceiptActions({
   const qc = useQueryClient()
   const { data: sends } = useReceiptSends(isAdmin)
   const [dlgOpen, setDlgOpen] = useState(false)
-  const [dlgMode, setDlgMode] = useState<'issue' | 'reconcile'>('issue')
   const [sendOpen, setSendOpen] = useState(false)
   const [sendNumber, setSendNumber] = useState<string | null>(null)
   const [sendAcked, setSendAcked] = useState(false) // Repair 58: already confirmed in the success step
@@ -80,7 +81,7 @@ export default function PaperlessReceiptActions({
   useEffect(() => {
     if (!isAdmin || openIssueSignal === lastSignal.current) return
     lastSignal.current = openIssueSignal
-    if (openIssueSignal > 0) { setDlgMode('issue'); setDlgOpen(true) }
+    if (openIssueSignal > 0) setDlgOpen(true)
   }, [openIssueSignal, isAdmin])
 
   const awaiting = awaitsReceipt({ status: event.status, invoice_number: event.invoice_number, receipt_number: event.receipt_number, payment_date: event.payment_date ?? null })
@@ -102,18 +103,18 @@ export default function PaperlessReceiptActions({
   const needsCheck = !hasReceipt && (st === 'unknown' || stale)
   const nonCancelled = siblings.filter((s) => s.status !== 'cancelled')
   const chargeType = chargeTypeOf({ amount: event.amount, advance_applied: event.advance_applied }, nonCancelled)
-  const elig = receiptEligibility({
-    isAdmin, event: { ...event, payment_date: event.payment_date ?? null }, deal, serviceName,
-    clientPaperlessId: link?.paperless_client_id ?? null, chargeType, today: jerusalemToday(),
+  const elig = linkEligibility({
+    isAdmin, event: { ...event, payment_date: event.payment_date ?? null }, deal,
+    clientPaperlessId: link?.paperless_client_id ?? null, today: jerusalemToday(),
   })
   const cf = deal.custom_fields ?? {}
   const posNo = String(cf.position_number ?? '').trim()
   const candNo = String(cf.candidate_number ?? '').trim()
   const itemLine = posNo && candNo ? buildItemLine(posNo, candNo, chargeType) : ''
-  const showIssue = awaiting && !needsCheck && st !== 'issued'
-  const issueTitle = elig.ok
-    ? 'הפק חשבונית מס/קבלה בפייפרלס'
-    : elig.reason + (st === 'failed' && event.paperless_receipt_error ? ' · ניסיון אחרון: ' + event.paperless_receipt_error : '')
+  // Repair 61: the link action is offered on every invoiced row without a receipt (the payment date is optional — the
+  // document date fills it); the payment-date trigger is unchanged.
+  const showIssue = event.status !== 'cancelled' && !!(event.invoice_number ?? '').trim() && !hasReceipt && !needsCheck && st !== 'issued'
+  const issueTitle = elig.ok ? RECEIPT_CONTINUATION_TITLE + ' — ' + LINK_RECEIPT_LABEL : elig.reason
   const issued = hasReceipt && st === 'issued'
   const pdfMissing = issued && !event.paperless_receipt_pdf_path
   const canSend = issued && !!event.paperless_receipt_pdf_path
@@ -151,16 +152,16 @@ export default function PaperlessReceiptActions({
       {hasButtons && (
         <div className={cn('flex items-center', showLabels ? 'mt-2 flex-wrap gap-1' : 'mt-1 h-6 flex-nowrap gap-0')} data-testid="receipt-actions">
           {needsCheck && (
-            <Button type="button" size="sm" variant="outline" onClick={() => { setDlgMode('reconcile'); setDlgOpen(true) }} title="תוצאת ההפקה אינה ודאית — בדוק בפייפרלס" aria-label="בדוק בפייפרלס" data-testid="receipt-reconcile-btn"
+            <Button type="button" size="sm" variant="outline" onClick={() => setDlgOpen(true)} title="תוצאת הפעולה הקודמת אינה ודאית — בדוק בפייפרלס וקשר את המסמך" aria-label="בדוק בפייפרלס" data-testid="receipt-reconcile-btn"
               className={cn(btn, 'border-amber-400 text-amber-800 hover:bg-amber-50', !showLabels && 'w-6 px-0')}>
               <SearchCheck className="h-3.5 w-3.5" />{showLabels && 'בדוק'}
             </Button>
           )}
           {showIssue && (
             <span title={issueTitle} className="inline-block">
-              <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setDlgMode('issue'); setDlgOpen(true) }} aria-label="הפק חשבונית מס/קבלה" data-testid="receipt-issue-btn"
+              <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => setDlgOpen(true)} aria-label={LINK_RECEIPT_LABEL} data-testid="receipt-issue-btn"
                 className={cn(btn, 'border-purple-300 text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
-                <FilePlus className="h-3.5 w-3.5" />{showLabels && 'הפק חשבונית מס/קבלה'}
+                <Link2 className="h-3.5 w-3.5" />{showLabels && LINK_RECEIPT_LABEL}
               </Button>
             </span>
           )}
@@ -183,9 +184,9 @@ export default function PaperlessReceiptActions({
             </Button>
           )}
           {releasable && (
-            <Button type="button" size="sm" variant="ghost" onClick={() => setReleaseOpen(true)} title="בטל הפקה של חשבונית המס/קבלה — שחרר את השורה להפקה חוזרת"
-              aria-label="בטל הפקת חשבונית מס/קבלה" data-testid="receipt-release-btn" className={cn(btn, 'text-red-700 hover:bg-red-50', !showLabels && 'w-6 px-0')}>
-              <Ban className="h-3.5 w-3.5" />{showLabels && 'בטל הפקה'}
+            <Button type="button" size="sm" variant="ghost" onClick={() => setReleaseOpen(true)} title="בטל קישור של חשבונית המס/קבלה — שחרר את השורה לקישור חוזר"
+              aria-label="בטל קישור חשבונית מס/קבלה" data-testid="receipt-release-btn" className={cn(btn, 'text-red-700 hover:bg-red-50', !showLabels && 'w-6 px-0')}>
+              <Ban className="h-3.5 w-3.5" />{showLabels && 'בטל קישור'}
             </Button>
           )}
           {showLabels && marker && (
@@ -214,7 +215,6 @@ export default function PaperlessReceiptActions({
         <PaperlessReceiptDialog
           open={dlgOpen}
           onOpenChange={setDlgOpen}
-          mode={dlgMode}
           event={{ id: event.id, amount: event.amount, invoice_number: event.invoice_number, payment_date: event.payment_date ?? null, paperless_document_id: event.paperless_document_id ?? null }}
           clientName={deal.client_name}
           cardName={link?.paperless_client_name ?? null}
@@ -266,8 +266,8 @@ function ReleaseReceiptDialog({ open, onOpenChange, eventId, receiptNumber, stat
     <Dialog open={open} onOpenChange={(o) => { if (!o && busy) return; onOpenChange(o) }}>
       <DialogContent dir="rtl" className="max-w-md" data-testid="receipt-release-dialog">
         <DialogHeader>
-          <DialogTitle>בטל הפקה{receiptNumber ? ` — חשבונית מס/קבלה ${receiptNumber}` : ''}</DialogTitle>
-          <DialogDescription>הפעולה מנקה את מספר חשבונית המס/קבלה מהשורה ומשחררת אותה להפקה חוזרת. היא לא מבטלת דבר בפייפרלס. תאריך התשלום נשמר.</DialogDescription>
+          <DialogTitle>בטל קישור{receiptNumber ? ` — חשבונית מס/קבלה ${receiptNumber}` : ''}</DialogTitle>
+          <DialogDescription>הפעולה מנקה את מספר חשבונית המס/קבלה מהשורה ומשחררת אותה לקישור חוזר. היא לא מבטלת דבר בפייפרלס. תאריך התשלום נשמר.</DialogDescription>
         </DialogHeader>
         {done ? (
           <div className="space-y-2 text-sm">
@@ -287,7 +287,7 @@ function ReleaseReceiptDialog({ open, onOpenChange, eventId, receiptNumber, stat
         <DialogFooter className="sm:justify-start gap-2">
           {!done && (
             <Button disabled={!confirmed || busy} onClick={() => void release()} className="bg-red-600 hover:bg-red-700 text-white" data-testid="receipt-release-submit">
-              {busy ? 'מבטל…' : 'בטל הפקה'}
+              {busy ? 'מבטל…' : 'בטל קישור'}
             </Button>
           )}
           <Button variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>סגור</Button>
@@ -317,7 +317,7 @@ function BillClosedDialog({ open, onOpenChange, eventId, invoiceNumber, document
       <DialogContent dir="rtl" className="max-w-md" data-testid="bill-closed-dialog">
         <DialogHeader>
           <DialogTitle>נשאר לסגור את חשבון העסקה {invoiceNumber} בפייפרלס</DialogTitle>
-          <DialogDescription>חשבונית המס/קבלה הופקה מהקונסול ולכן אינה סוגרת את חשבון העסקה בפייפרלס באופן אוטומטי.</DialogDescription>
+          <DialogDescription>חשבון העסקה עדיין מסומן כפתוח בקונסול. חשבונית מס/קבלה שהופקה כמסמך המשך סוגרת אותו בפייפרלס; מסמך שלא הופק כך (כמו 30125) אינו סוגר אותו.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3 text-sm">
           <a href={bill.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-purple-700 underline" data-testid="bill-closed-link">

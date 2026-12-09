@@ -1,25 +1,23 @@
-// Repair 56 — "הפקת חשבונית מס/קבלה" (admin only). Two modes:
-//  • issue     — summary (card + ח.פ, item line, before VAT, VAT, total) + payment-lines editor → Paperless PREVIEW requested
-//                once on open (image + "מספר צפוי: N", never shown as the real number) → "הפק חשבונית מס/קבלה" → success
-//                (download / שלח ללקוח / close-the-bill notice + "סגרתי בפייפרלס").
-//  • reconcile — for an 'unknown' receipt: "בדוק בפייפרלס" (ONE search) → "זה המסמך" / "לא הופק מסמך — אפשר הפקה חוזרת".
-// An event with no חשבון עסקה number shows only "יש להפיק חשבון עסקה תחילה". Closing never issues anything.
-import { useEffect, useMemo, useRef, useState } from 'react'
+// Repair 61 (replaces the Repair 56 issue dialog) — "חשבונית מס/קבלה — מסמך המשך בפייפרלס" (admin only).
+// Oren 2026-12-09: a חשבונית מס/קבלה is ALWAYS a "מסמך המשך" of its חשבון עסקה, made in the Paperless web UI (that closes the
+// bill and carries its allocation). The console never issues one; it shows the steps, links to the bill, and then LINKS the
+// document Oren made: "קשר חשבונית מס/קבלה" = ONE documents.search → candidates → "זה המסמך" (server re-validates, no second
+// Paperless call) → success (download / שלח ללקוח / allocation / the close-the-bill notice only when the bill is still open).
+// An event with no חשבון עסקה number shows only "יש להפיק חשבון עסקה תחילה". Closing the dialog changes nothing.
+import { useEffect, useRef, useState } from 'react'
 import { ExternalLink } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { fromAgorot, toAgorot } from '@/lib/finance'
-import { MSG_ALLOCATION_AFTER_ISSUE, allocationMissing, vatAgorot } from '@/lib/paperlessBill'
+import { allocationMissing, vatAgorot } from '@/lib/paperlessBill'
 import { AllocationAck, AllocationLine } from '@/components/AllocationNumber'
 import {
-  APP_TYPES, CREDIT_TYPES, PAYMENT_METHODS, defaultPaymentLines, normalizePaymentLines, paperlessBillLink,
-  totalWithVatAgorot, validatePaymentLines, type PaymentLines, type PaymentMethod,
+  LINK_RECEIPT_LABEL, RECEIPT_CONTINUATION_TITLE, continuationSteps, paperlessBillLink, totalWithVatAgorot,
 } from '@/lib/paperlessReceipt'
 import {
   callPaperlessReceipt, downloadStoredReceipt, setBillClosedManually,
-  type ReceiptIssueData, type ReceiptMatch, type ReceiptPreviewData,
+  type LinkCandidateView, type LinkSearchData, type ReceiptIssueData,
 } from '@/lib/paperlessReceiptClient'
 import { cn } from '@/lib/utils'
 
@@ -28,13 +26,6 @@ const money = (agorot: number) => ILS.format(fromAgorot(agorot))
 const dmy = (iso: string | null | undefined) => {
   const m = iso ? /^(\d{4})-(\d{2})-(\d{2})/.exec(iso) : null
   return m ? `${m[3]}/${m[2]}/${m[1]}` : '—'
-}
-const shekelText = (agorot: number | null) => (agorot == null ? '' : (agorot / 100).toFixed(2))
-/** "1,234.50" / "1234.5" → agorot; null when not a number. */
-const parseShekel = (s: string): number | null => {
-  const t = s.replace(/[₪,\s]/g, '')
-  if (!/^\d+(\.\d{1,2})?$/.test(t)) return null
-  return toAgorot(t)
 }
 
 export type ReceiptDialogEvent = {
@@ -45,18 +36,13 @@ export type ReceiptDialogEvent = {
   paperless_document_id?: string | null
 }
 
-type Phase =
-  | 'blocked' | 'previewing' | 'ready' | 'preview_error' | 'issuing' | 'done' | 'issue_error' | 'unknown'
-  | 'rec_idle' | 'rec_searching' | 'rec_results' | 'rec_error'
-
-const SELECT = 'h-8 rounded-md border border-input bg-background px-2 text-sm'
+type Phase = 'blocked' | 'idle' | 'searching' | 'results' | 'search_error' | 'linking' | 'done'
 
 export default function PaperlessReceiptDialog({
-  open, onOpenChange, mode, event, clientName, cardName, taxId, itemLine, blockedReason, onChanged, onSendToClient,
+  open, onOpenChange, event, clientName, cardName, taxId, itemLine, blockedReason, onChanged, onSendToClient,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
-  mode: 'issue' | 'reconcile'
   event: ReceiptDialogEvent
   clientName: string
   cardName: string | null
@@ -69,114 +55,43 @@ export default function PaperlessReceiptDialog({
   onSendToClient?: (receiptNumber: string, allocationAcked?: boolean) => void
 }) {
   const amountAgorot = toAgorot(event.amount)
+  const vat = vatAgorot(amountAgorot)
   const totalAgorot = totalWithVatAgorot(amountAgorot)
-  const [phase, setPhase] = useState<Phase>('previewing')
-  const [preview, setPreview] = useState<ReceiptPreviewData | null>(null)
-  const [previewedLines, setPreviewedLines] = useState<string | null>(null)
+  const [phase, setPhase] = useState<Phase>('idle')
   const [message, setMessage] = useState<string | null>(null)
+  const [search, setSearch] = useState<LinkSearchData | null>(null)
+  const [selected, setSelected] = useState<string | null>(null)
   const [done, setDone] = useState<ReceiptIssueData | null>(null)
-  const [matches, setMatches] = useState<ReceiptMatch[]>([])
-  const [recWarning, setRecWarning] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionMsg, setActionMsg] = useState<string | null>(null)
   const [allocAck, setAllocAck] = useState(false) // Repair 58 — R2 guard confirm
   const [closedChecked, setClosedChecked] = useState(false)
   const startedFor = useRef<string | null>(null)
 
-  // ── payment lines (form state, shekel strings) ──
-  const [method, setMethod] = useState<PaymentMethod>(2)
-  const [mainAmount, setMainAmount] = useState(shekelText(totalAgorot))
-  const [withholdingOn, setWithholdingOn] = useState(false)
-  const [withholding, setWithholding] = useState('')
-  const [checkNumber, setCheckNumber] = useState('')
-  const [bank, setBank] = useState('')
-  const [branch, setBranch] = useState('')
-  const [account, setAccount] = useState('')
-  const [creditType, setCreditType] = useState<number | ''>('')
-  const [cardSuffix, setCardSuffix] = useState('')
-  const [appType, setAppType] = useState<number | ''>('')
-
-  const lines: PaymentLines | null = useMemo(() => {
-    const main = parseShekel(mainAmount)
-    if (main == null) return null
-    const w = withholdingOn ? parseShekel(withholding) : null
-    if (withholdingOn && w == null) return null
-    return normalizePaymentLines({
-      main: {
-        method, amount_agorot: main, check_number: checkNumber, bank, branch, account,
-        credit_type: creditType === '' ? undefined : creditType, card_suffix: cardSuffix, app_type: appType === '' ? undefined : appType,
-      },
-      withholding_agorot: withholdingOn ? w : null,
-    })
-  }, [method, mainAmount, withholdingOn, withholding, checkNumber, bank, branch, account, creditType, cardSuffix, appType])
-  const linesError = lines ? validatePaymentLines(lines, amountAgorot) : 'יש להזין סכום תקין (₪, עד שתי ספרות אחרי הנקודה)'
-  const linesKey = lines ? JSON.stringify(lines) : null
-  const linesChangedSincePreview = !!preview && !!previewedLines && linesKey !== previewedLines
-
-  const resetForm = () => {
-    const d = defaultPaymentLines(amountAgorot)
-    setMethod(d.main.method); setMainAmount(shekelText(d.main.amount_agorot)); setWithholdingOn(false); setWithholding('')
-    setCheckNumber(''); setBank(''); setBranch(''); setAccount(''); setCreditType(''); setCardSuffix(''); setAppType('')
-  }
-
-  const runPreview = async (l: PaymentLines) => {
-    setPhase('previewing'); setMessage(null)
-    const r = await callPaperlessReceipt<ReceiptPreviewData>({ action: 'preview', event_id: event.id, payments: l })
-    if (r.ok) { setPreview(r.data); setPreviewedLines(JSON.stringify(l)); setPhase('ready') } else { setMessage(r.error); setPhase('preview_error') }
-  }
-
-  // The preview is requested ONCE when the dialog opens, with the default lines (one Paperless call).
   useEffect(() => {
     if (!open) { startedFor.current = null; return }
-    const key = `${mode}:${event.id}`
-    if (startedFor.current === key) return
-    startedFor.current = key
-    setPreview(null); setPreviewedLines(null); setMessage(null); setDone(null); setMatches([]); setRecWarning(null); setActionMsg(null); setClosedChecked(false); setAllocAck(false)
-    resetForm()
-    if (blockedReason) { setPhase('blocked'); return }
-    if (mode === 'issue') void runPreview(defaultPaymentLines(amountAgorot))
-    else setPhase('rec_idle')
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mode, event.id, blockedReason])
+    if (startedFor.current === event.id) return
+    startedFor.current = event.id
+    setMessage(null); setSearch(null); setSelected(null); setDone(null); setActionMsg(null); setAllocAck(false); setClosedChecked(false)
+    setPhase(blockedReason ? 'blocked' : 'idle')
+  }, [open, event.id, blockedReason])
 
-  const onWithholdingChange = (v: string) => {
-    setWithholding(v)
-    const w = parseShekel(v)
-    if (w != null && w < totalAgorot) setMainAmount(shekelText(totalAgorot - w))
+  // ONE Paperless call per click; no automatic retry.
+  const runSearch = async () => {
+    setPhase('searching'); setMessage(null); setSelected(null)
+    const r = await callPaperlessReceipt<LinkSearchData>({ action: 'link_search', event_id: event.id })
+    if (!r.ok) { setMessage(r.error); setPhase('search_error'); return }
+    setSearch(r.data)
+    const pre = r.data.preselect ? r.data.candidates.find((c) => c.number === r.data.preselect) : null
+    setSelected(pre?.token ?? null)
+    setPhase('results')
   }
-  const toggleWithholding = (on: boolean) => {
-    setWithholdingOn(on)
-    if (!on) { setWithholding(''); setMainAmount(shekelText(totalAgorot)) }
-  }
-
-  const issue = async () => {
-    if (!lines || linesError) return
-    setPhase('issuing'); setMessage(null)
-    const r = await callPaperlessReceipt<ReceiptIssueData>({ action: 'issue', event_id: event.id, payments: lines })
-    if (r.ok) { setDone(r.data); setPhase('done'); await onChanged(); return }
-    if (r.code === 'unknown' || r.code === 'network' || r.code === 'record_failed') { setMessage(r.error); setPhase('unknown'); await onChanged(); return }
-    setMessage(r.error); setPhase('issue_error'); await onChanged()
-  }
-
-  const search = async () => {
-    setPhase('rec_searching'); setMessage(null)
-    const r = await callPaperlessReceipt<{ matches: ReceiptMatch[]; warning: string | null }>({ action: 'reconcile', event_id: event.id })
-    if (r.ok) { setMatches(r.data.matches); setRecWarning(r.data.warning); setPhase('rec_results') } else { setMessage(r.error); setPhase('rec_error') }
-  }
-  const confirmMatch = async (m: ReceiptMatch) => {
-    setBusyAction('confirm:' + m.number); setMessage(null)
-    const r = await callPaperlessReceipt<ReceiptIssueData>({
-      action: 'reconcile', event_id: event.id, resolution: 'confirm',
-      number: m.number, document_id: m.document_id, amount_agorot: m.amount_agorot, doc_date: m.date, url: m.url, tax_confirm: m.tax_confirm ?? null,
-    })
-    setBusyAction(null)
-    if (r.ok) { setDone(r.data); setPhase('done'); await onChanged() } else setMessage(r.error)
-  }
-  const markFailed = async () => {
-    setBusyAction('failed'); setMessage(null)
-    const r = await callPaperlessReceipt({ action: 'reconcile', event_id: event.id, resolution: 'failed' })
-    setBusyAction(null)
-    if (r.ok) { await onChanged(); onOpenChange(false) } else setMessage(r.error)
+  const confirm = async () => {
+    if (!selected) return
+    setPhase('linking'); setMessage(null)
+    const r = await callPaperlessReceipt<ReceiptIssueData>({ action: 'link_confirm', event_id: event.id, token: selected })
+    if (r.ok) { setDone(r.data); setClosedChecked(r.data.bill_closed === true); setPhase('done'); await onChanged(); return }
+    setMessage(r.error); setPhase('results')
   }
 
   const download = async () => {
@@ -201,20 +116,40 @@ export default function PaperlessReceiptDialog({
     await onChanged()
   }
 
-  const vat = vatAgorot(amountAgorot)
   const allocMissing = !!done && allocationMissing(amountAgorot, done.tax_confirm)
-  const closeLocked = phase === 'issuing' || phase === 'rec_searching'
-  const showForm = mode === 'issue' && ['previewing', 'ready', 'preview_error', 'issuing', 'issue_error'].includes(phase)
-  const bill = paperlessBillLink(done?.bill_document_id ?? event.paperless_document_id ?? null)
+  const closeLocked = phase === 'searching' || phase === 'linking'
+  // The bill's Paperless page: the console's own id, else the one the link search found for that bill number.
+  const bill = paperlessBillLink(event.paperless_document_id ?? search?.bill_document_id ?? done?.bill_document_id ?? null)
+  const steps = continuationSteps(event.invoice_number)
+  const exact = search?.candidates.filter((c) => c.exact) ?? []
+  const other = search?.candidates.filter((c) => !c.exact) ?? []
+  const showSteps = phase !== 'blocked' && phase !== 'done'
+
+  const candidateRow = (c: LinkCandidateView) => (
+    <li key={c.token}>
+      <label className={cn('flex cursor-pointer items-start gap-2 rounded border p-2 text-sm', selected === c.token ? 'border-purple-400 bg-purple-50' : 'hover:bg-muted/40')} data-testid="receipt-candidate" data-number={c.number}>
+        <input type="radio" name={`receipt-candidate-${event.id}`} className="mt-1 accent-purple-600" checked={selected === c.token} disabled={phase === 'linking'}
+          onChange={() => setSelected(c.token)} data-testid="receipt-candidate-radio" />
+        <span className="space-y-0.5">
+          <span className="block">
+            חשבונית מס/קבלה <b>{c.number}</b> · {dmy(c.date)} · <span className="font-medium">{money(c.total_agorot)}</span> כולל מע&quot;מ
+            {c.from_bill && <span className="mr-1.5 rounded bg-emerald-100 px-1 text-[11px] text-emerald-800" data-testid="receipt-candidate-from-bill">נוצרה מחשבון העסקה</span>}
+          </span>
+          <span className="block text-xs text-muted-foreground">
+            {c.tax_confirm ? `מספר הקצאה: ${c.tax_confirm}` : 'ללא מספר הקצאה'}
+            {!c.has_pdf && ' · ה-PDF לא זמין כרגע'}
+          </span>
+        </span>
+      </label>
+    </li>
+  )
 
   return (
     <Dialog open={open} onOpenChange={(o) => { if (!o && closeLocked) return; onOpenChange(o) }}>
       <DialogContent dir="rtl" className="max-w-2xl sm:max-w-2xl max-h-[92vh] overflow-y-auto" data-testid="receipt-dialog">
         <DialogHeader>
-          <DialogTitle>{mode === 'issue' ? 'הפקת חשבונית מס/קבלה' : 'בדיקת הפקת חשבונית מס/קבלה בפייפרלס'}</DialogTitle>
-          <DialogDescription>
-            {mode === 'issue' ? 'המסמך יופק בפייפרלס ולא יישלח ללקוח' : 'תוצאת ההפקה האחרונה אינה ודאית — בדוק מול פייפרלס לפני כל הפקה חוזרת'}
-          </DialogDescription>
+          <DialogTitle>{RECEIPT_CONTINUATION_TITLE}</DialogTitle>
+          <DialogDescription>חשבונית מס/קבלה מופקת רק כמסמך המשך של חשבון העסקה בפייפרלס. הקונסול מקשר אותה לשורה וממשיך משם.</DialogDescription>
         </DialogHeader>
 
         {phase === 'blocked' && (
@@ -225,134 +160,62 @@ export default function PaperlessReceiptDialog({
           <div className="rounded-lg border bg-muted/30 p-3 text-sm space-y-1.5" data-testid="receipt-summary">
             <div className="flex justify-between gap-3"><span className="text-muted-foreground">כרטיס בפייפרלס</span>
               <span className="font-medium text-left" data-testid="receipt-card">{cardName ?? clientName}{taxId ? ` · ח.פ ${taxId}` : ''}</span></div>
-            <div className="flex justify-between gap-3"><span className="text-muted-foreground">שורת הפריט</span>
-              <span className="font-medium text-left" data-testid="receipt-item-line">{itemLine}</span></div>
-            <div className="flex justify-between gap-3"><span className="text-muted-foreground">חשבון עסקה</span><span>{event.invoice_number ?? '—'}</span></div>
-            <div className="flex justify-between gap-3"><span className="text-muted-foreground">תאריך תשלום</span><span data-testid="receipt-payment-date">{dmy(event.payment_date)}</span></div>
+            <div className="flex justify-between gap-3"><span className="text-muted-foreground">חשבון עסקה</span><span className="font-medium" data-testid="receipt-bill-number">{event.invoice_number ?? '—'}</span></div>
+            {itemLine && <div className="flex justify-between gap-3"><span className="text-muted-foreground">שורת הפריט</span>
+              <span className="font-medium text-left" data-testid="receipt-item-line">{itemLine}</span></div>}
             <div className="flex justify-between gap-3"><span className="text-muted-foreground">סכום לפני מע&quot;מ</span><span className="font-medium">{money(amountAgorot)}</span></div>
             <div className="flex justify-between gap-3"><span className="text-muted-foreground">מע&quot;מ 18%</span><span>{money(vat)}</span></div>
-            <div className="flex justify-between gap-3 border-t pt-1.5"><span className="font-medium">סה&quot;כ כולל מע&quot;מ</span><span className="font-semibold" data-testid="receipt-total">{money(totalAgorot)}</span></div>
-            {mode === 'issue' && allocationMissing(amountAgorot, null) && (
-              <p className="text-xs text-muted-foreground pt-1" data-testid="receipt-allocation-hint">{MSG_ALLOCATION_AFTER_ISSUE}</p>
+            <div className="flex justify-between gap-3 border-t pt-1.5"><span className="font-medium">סה&quot;כ כולל מע&quot;מ — הסכום להזנה בפייפרלס</span><span className="font-semibold" data-testid="receipt-total">{money(totalAgorot)}</span></div>
+            <div className="flex justify-between gap-3"><span className="text-muted-foreground">תאריך תשלום שהוזן</span><span data-testid="receipt-payment-date">{dmy(event.payment_date)}</span></div>
+          </div>
+        )}
+
+        {showSteps && (
+          <div className="rounded-lg border p-3 text-sm" data-testid="receipt-steps">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <ol className="list-decimal space-y-1 pr-5">
+                {steps.map((s, i) => <li key={i} data-testid={`receipt-step-${i + 1}`}>{s}</li>)}
+              </ol>
+              <a href={bill.url} target="_blank" rel="noopener noreferrer" data-testid="receipt-open-paperless"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-purple-300 px-2.5 py-1.5 text-purple-700 hover:bg-purple-50">
+                <ExternalLink className="h-3.5 w-3.5" />פתח בפייפרלס
+              </a>
+            </div>
+            {!bill.deep && (
+              <p className="mt-2 text-xs text-muted-foreground" data-testid="receipt-open-paperless-hint">הקישור פותח את רשימת המסמכים — חפש בה את חשבון העסקה {event.invoice_number}</p>
             )}
           </div>
         )}
 
-        {/* Payment lines */}
-        {showForm && (
-          <div className="space-y-2 rounded-lg border p-3 text-sm" data-testid="receipt-payments">
-            <div className="text-xs font-semibold text-muted-foreground">פרטי התשלום שהתקבל (כולל מע&quot;מ)</div>
-            <div className="flex flex-wrap items-end gap-2">
-              <label className="space-y-1"><span className="block text-xs text-muted-foreground">אמצעי תשלום</span>
-                <select className={SELECT} value={method} disabled={phase === 'issuing'} onChange={(e) => setMethod(Number(e.target.value) as PaymentMethod)} data-testid="receipt-method">
-                  {PAYMENT_METHODS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                </select>
-              </label>
-              <label className="space-y-1"><span className="block text-xs text-muted-foreground">סכום (₪)</span>
-                <Input dir="ltr" className="h-8 w-32 text-sm" value={mainAmount} disabled={phase === 'issuing'} onChange={(e) => setMainAmount(e.target.value)} data-testid="receipt-main-amount" />
-              </label>
-            </div>
-            {method === 1 && (
-              <div className="flex flex-wrap gap-2" data-testid="receipt-check-fields">
-                <Input dir="ltr" className="h-8 w-28 text-sm" placeholder="מספר צ'ק" value={checkNumber} onChange={(e) => setCheckNumber(e.target.value)} data-testid="receipt-check-number" />
-                <Input dir="ltr" className="h-8 w-20 text-sm" placeholder="בנק" value={bank} onChange={(e) => setBank(e.target.value)} data-testid="receipt-bank" />
-                <Input dir="ltr" className="h-8 w-20 text-sm" placeholder="סניף" value={branch} onChange={(e) => setBranch(e.target.value)} data-testid="receipt-branch" />
-                <Input dir="ltr" className="h-8 w-32 text-sm" placeholder="חשבון" value={account} onChange={(e) => setAccount(e.target.value)} data-testid="receipt-account" />
-              </div>
-            )}
-            {method === 3 && (
-              <div className="flex flex-wrap gap-2" data-testid="receipt-credit-fields">
-                <select className={SELECT} value={creditType} onChange={(e) => setCreditType(e.target.value === '' ? '' : Number(e.target.value))} data-testid="receipt-credit-type">
-                  <option value="">סוג כרטיס</option>
-                  {CREDIT_TYPES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
-                </select>
-                <Input dir="ltr" className="h-8 w-24 text-sm" placeholder="4 ספרות" maxLength={4} value={cardSuffix} onChange={(e) => setCardSuffix(e.target.value)} data-testid="receipt-card-suffix" />
-              </div>
-            )}
-            {method === 5 && (
-              <select className={SELECT} value={appType} onChange={(e) => setAppType(e.target.value === '' ? '' : Number(e.target.value))} data-testid="receipt-app-type">
-                <option value="">סוג אפליקציה</option>
-                {APP_TYPES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
-              </select>
-            )}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <label className="flex cursor-pointer items-center gap-2">
-                <Checkbox checked={withholdingOn} disabled={phase === 'issuing'} onCheckedChange={(v) => toggleWithholding(!!v)} data-testid="receipt-withholding-check" />
-                <span>ניכוי במקור</span>
-              </label>
-              {withholdingOn && (
-                <Input dir="ltr" className="h-8 w-32 text-sm" placeholder="סכום (₪)" value={withholding} disabled={phase === 'issuing'} onChange={(e) => onWithholdingChange(e.target.value)} data-testid="receipt-withholding-amount" />
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">תאריך התשלום במסמך: {dmy(event.payment_date)} · סה&quot;כ שורות התשלום חייב להיות {money(totalAgorot)}</p>
-            {linesError && <p className="text-xs text-red-700" role="alert" data-testid="receipt-lines-error">{linesError}</p>}
-          </div>
-        )}
-
-        {/* Preview */}
-        {showForm && (
-          <div className="space-y-2" data-testid="receipt-preview-area">
-            {phase === 'previewing' && <p className="text-sm text-muted-foreground" data-testid="receipt-previewing">טוען תצוגה מקדימה מפייפרלס…</p>}
-            {preview && phase !== 'previewing' && phase !== 'preview_error' && (
-              <>
-                <div className="max-h-[38vh] overflow-y-auto rounded border bg-white" data-testid="receipt-preview-frame">
-                  <img src={preview.preview_url} alt="תצוגה מקדימה של חשבונית המס/קבלה" className="w-full" data-testid="receipt-preview-img" />
-                </div>
-                <p className="text-xs text-muted-foreground" data-testid="receipt-expected-number">
-                  מספר צפוי: {preview.expected_number ?? '—'} <span>(תצוגה בלבד — המספר הסופי יינתן בעת ההפקה)</span>
-                </p>
-              </>
-            )}
-            {linesChangedSincePreview && phase !== 'issuing' && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900" data-testid="receipt-preview-stale">
-                <span>פרטי התשלום שונו אחרי התצוגה המקדימה — המסמך יופק עם הפרטים שבטופס.</span>
-                <Button size="sm" variant="outline" disabled={!!linesError} onClick={() => lines && void runPreview(lines)} data-testid="receipt-refresh-preview">רענן תצוגה מקדימה</Button>
-              </div>
-            )}
-            {(phase === 'preview_error' || phase === 'issue_error') && message && (
+        {/* LINK */}
+        {showSteps && (
+          <div className="space-y-2" data-testid="receipt-link-area">
+            {phase === 'searching' && <p className="text-sm text-muted-foreground" data-testid="receipt-searching">מחפש בפייפרלס…</p>}
+            {phase === 'search_error' && message && (
               <div className="rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" role="alert" data-testid="receipt-error">{message}</div>
             )}
-          </div>
-        )}
-
-        {phase === 'unknown' && (
-          <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-1" role="alert" data-testid="receipt-unknown">
-            <p className="font-medium">{message}</p>
-            <p>הפעולה נחסמה עד לבדיקה. סגור חלון זה ולחץ "בדוק" בשורה.</p>
-          </div>
-        )}
-
-        {/* RECONCILE */}
-        {mode === 'reconcile' && phase !== 'done' && phase !== 'blocked' && (
-          <div className="space-y-2" data-testid="receipt-reconcile-area">
-            {(phase === 'rec_idle' || phase === 'rec_error') && (
-              <p className="text-sm">הבדיקה פונה לפייפרלס פעם אחת ומחפשת חשבוניות מס/קבלה של הלקוח מאתמול עד מחר, בסכום זהה לסכום החיוב.</p>
-            )}
-            {phase === 'rec_searching' && <p className="text-sm text-muted-foreground" data-testid="receipt-searching">בודק בפייפרלס…</p>}
-            {phase === 'rec_error' && message && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" role="alert" data-testid="receipt-error">{message}</div>}
-            {phase === 'rec_results' && (
+            {(phase === 'results' || phase === 'linking') && search && (
               <>
-                {matches.length === 0 && <p className="text-sm" data-testid="receipt-no-match">לא נמצא מסמך תואם בפייפרלס.</p>}
-                {matches.length > 0 && (
-                  <ul className="space-y-1.5" data-testid="receipt-matches">
-                    {matches.map((m) => (
-                      <li key={m.number} className="flex items-center justify-between gap-2 rounded border p-2 text-sm">
-                        <span>חשבונית מס/קבלה <b>{m.number}</b> · {dmy(m.date)} · {money(m.amount_agorot)} + מע&quot;מ</span>
-                        <Button size="sm" disabled={busyAction !== null} onClick={() => void confirmMatch(m)} data-testid="receipt-confirm-match">
-                          {busyAction === 'confirm:' + m.number ? 'שומר…' : 'זה המסמך'}
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
+                {search.candidates.length === 0 && (
+                  <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="receipt-no-match">{search.message}</div>
                 )}
-                {recWarning && matches.length === 0 && <p className="text-xs text-amber-800">{recWarning}</p>}
-                {message && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" role="alert">{message}</div>}
-                <div className="rounded border border-dashed p-2.5 text-sm space-y-1.5">
-                  <p className="text-muted-foreground">{matches.length > 0 ? 'אף מסמך אינו המסמך הנכון?' : 'אפשר לאפשר הפקה חוזרת.'} ודא בפייפרלס שלא הופק מסמך לפני הפקה חוזרת</p>
-                  <Button size="sm" variant="outline" disabled={busyAction !== null} onClick={() => void markFailed()} data-testid="receipt-mark-failed">
-                    {busyAction === 'failed' ? 'שומר…' : 'לא הופק מסמך — אפשר הפקה חוזרת'}
-                  </Button>
-                </div>
+                {exact.length > 0 && (
+                  <ul className="space-y-1.5" data-testid="receipt-candidates-exact">{exact.map(candidateRow)}</ul>
+                )}
+                {other.length > 0 && (
+                  <div className="space-y-1.5" data-testid="receipt-candidates-other">
+                    <p className="text-xs font-semibold text-muted-foreground">סכום שונה</p>
+                    <ul className="space-y-1.5">{other.map(candidateRow)}</ul>
+                  </div>
+                )}
+                {search.candidates.length > 0 && (
+                  <p className="text-xs" data-testid="receipt-bill-state">
+                    {search.bill_closed === true && <span className="text-emerald-800">חשבון העסקה {event.invoice_number} סגור בפייפרלס</span>}
+                    {search.bill_closed === false && <span className="text-amber-800">חשבון העסקה {event.invoice_number} עדיין פתוח בפייפרלס</span>}
+                    {search.bill_closed === null && <span className="text-muted-foreground">מצב חשבון העסקה {event.invoice_number} בפייפרלס לא נמצא בחיפוש</span>}
+                  </p>
+                )}
+                {message && <div className="rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" role="alert" data-testid="receipt-error">{message}</div>}
               </>
             )}
           </div>
@@ -362,9 +225,12 @@ export default function PaperlessReceiptDialog({
         {phase === 'done' && done && (
           <div className="space-y-3" data-testid="receipt-success">
             <div className="rounded border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
-              <p className="font-semibold">חשבונית מס/קבלה {done.receipt_number} הופקה בפייפרלס</p>
-              <p>תאריך המסמך {dmy(done.receipt_date)} · תאריך תשלום {dmy(done.payment_date)} · החיוב סומן "שולם" · המסמך לא נשלח ללקוח</p>
+              <p className="font-semibold">חשבונית מס/קבלה {done.receipt_number} קושרה לשורה</p>
+              <p>תאריך המסמך {dmy(done.receipt_date)} · תאריך תשלום {dmy(done.payment_date)} · החיוב סומן "שולם"</p>
             </div>
+            {done.amount_mismatch && (
+              <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900" data-testid="receipt-amount-mismatch">סכום המסמך שונה מהסכום הצפוי של החיוב ({money(totalAgorot)} כולל מע&quot;מ) — ודא שזה המסמך הנכון.</div>
+            )}
             <AllocationLine value={done.tax_confirm} amountAgorot={amountAgorot} testId="receipt-allocation-line" refresh={{
               kind: 'receipt', eventId: event.id, documentId: done.document_id ?? null,
               onRefreshed: async (d) => { setDone({ ...done, tax_confirm: d.tax_confirm, pdf_path: d.pdf_path ?? done.pdf_path }); await onChanged() },
@@ -391,38 +257,38 @@ export default function PaperlessReceiptDialog({
               )}
             </div>
             {allocMissing && onSendToClient && done.pdf_path && <AllocationAck checked={allocAck} onChange={setAllocAck} testId="receipt-allocation-ack" />}
-            {/* Phase 0: the public API cannot issue the receipt "from within" the bill, so Oren closes the bill in Paperless. */}
-            <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2" data-testid="receipt-close-bill">
-              <p className="font-medium">נשאר לסגור את חשבון העסקה {event.invoice_number} בפייפרלס</p>
-              <a href={bill.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-purple-700 underline" data-testid="receipt-bill-link">
-                <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${event.invoice_number}`}
-              </a>
-              {bill.deep && <p className="text-xs" data-testid="receipt-bill-hint">תפריט הפעולות ← 'סגירת עסקה'</p>}
-              <label className={cn('flex items-center gap-2', busyAction === 'closed' ? 'opacity-60' : 'cursor-pointer')}>
-                <Checkbox checked={closedChecked} disabled={busyAction !== null} onCheckedChange={(v) => void toggleClosed(!!v)} data-testid="receipt-bill-closed" />
-                <span>סגרתי בפייפרלס</span>
-              </label>
-            </div>
+            {done.bill_closed === true ? (
+              <p className="text-sm text-emerald-800" data-testid="receipt-bill-closed-ok">חשבון העסקה {event.invoice_number} סגור בפייפרלס</p>
+            ) : (
+              // A continuation closes the bill; when the search still showed it open (or did not show it), say so.
+              <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2" data-testid="receipt-close-bill">
+                <p className="font-medium">{done.bill_closed === false ? `חשבון העסקה ${event.invoice_number} עדיין פתוח בפייפרלס` : `לא ניתן היה לוודא שחשבון העסקה ${event.invoice_number} נסגר בפייפרלס`}</p>
+                <a href={bill.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-purple-700 underline" data-testid="receipt-bill-link">
+                  <ExternalLink className="h-3.5 w-3.5" />{bill.deep ? 'פתח בפייפרלס' : `פתח את רשימת המסמכים בפייפרלס וחפש את מספר ${event.invoice_number}`}
+                </a>
+                <label className={cn('flex items-center gap-2', busyAction === 'closed' ? 'opacity-60' : 'cursor-pointer')}>
+                  <Checkbox checked={closedChecked} disabled={busyAction !== null} onCheckedChange={(v) => void toggleClosed(!!v)} data-testid="receipt-bill-closed" />
+                  <span>סגרתי בפייפרלס</span>
+                </label>
+              </div>
+            )}
             {actionMsg && <p className="text-sm text-red-700" role="alert" data-testid="receipt-action-error">{actionMsg}</p>}
           </div>
         )}
 
         <DialogFooter className="sm:justify-start gap-2">
-          {showForm && (
-            <Button
-              disabled={!(phase === 'ready' || phase === 'issue_error') || !!linesError || !preview}
-              onClick={() => void issue()}
-              data-testid="receipt-confirm-issue"
-              className="bg-purple-600 hover:bg-purple-700 text-white"
-            >
-              {phase === 'issuing' ? 'מפיק…' : phase === 'issue_error' ? 'נסה שוב להפיק' : 'הפק חשבונית מס/קבלה'}
+          {(phase === 'idle' || phase === 'search_error' || phase === 'searching') && (
+            <Button disabled={phase === 'searching'} onClick={() => void runSearch()} data-testid="receipt-link-search" className="bg-purple-600 hover:bg-purple-700 text-white">
+              {phase === 'searching' ? 'מחפש…' : LINK_RECEIPT_LABEL}
             </Button>
           )}
-          {mode === 'issue' && phase === 'preview_error' && (
-            <Button variant="outline" disabled={!lines || !!linesError} onClick={() => lines && void runPreview(lines)} data-testid="receipt-retry-preview">נסה שוב</Button>
+          {(phase === 'results' || phase === 'linking') && search && search.candidates.length > 0 && (
+            <Button disabled={!selected || phase === 'linking'} onClick={() => void confirm()} data-testid="receipt-link-confirm" className="bg-purple-600 hover:bg-purple-700 text-white">
+              {phase === 'linking' ? 'שומר…' : 'זה המסמך'}
+            </Button>
           )}
-          {mode === 'reconcile' && (phase === 'rec_idle' || phase === 'rec_error') && (
-            <Button onClick={() => void search()} data-testid="receipt-check" className="bg-purple-600 hover:bg-purple-700 text-white">בדוק בפייפרלס</Button>
+          {(phase === 'results' || phase === 'linking') && (
+            <Button variant="outline" disabled={phase === 'linking'} onClick={() => void runSearch()} data-testid="receipt-link-research">חפש שוב</Button>
           )}
           <Button variant="outline" disabled={closeLocked} onClick={() => onOpenChange(false)} data-testid="receipt-close">סגור</Button>
         </DialogFooter>

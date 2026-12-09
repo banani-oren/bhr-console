@@ -1,25 +1,26 @@
-// Repair 56 — paperless-receipt: issue a חשבונית מס/קבלה (Paperless iType 2) for a billing event whose payment arrived.
-// Sibling of paperless-invoice (Repair 45), same shape: pure with respect to the runtime — every external effect arrives
-// through `Deps`, so the SAME code runs deployed (index.ts wires the REAL Paperless helper) and in the QA harness
-// (scripts/r56/harness.mjs injects a MOCK Paperless, in test code only). No environment flag can swap in a mock.
+// Repair 56 — paperless-receipt; Repair 61 — the console NEVER issues a חשבונית מס/קבלה (Oren 2026-12-09, not negotiable).
+// The receipt is made in the Paperless web UI as a "מסמך המשך" of the חשבון עסקה (that closes the bill); this function LINKS it.
+// Pure with respect to the runtime — every external effect arrives through `Deps`, so the SAME code runs deployed (index.ts
+// wires the REAL Paperless helper) and in the QA harnesses (MOCK Paperless injected in test code only).
 //
 // Actions (admin only; every rule re-checked server-side from DB data — the client payload is never trusted):
-//   preview   → ONE Paperless call with bIsPreview:true (JPG + would-be number). No claim, no write.
-//   issue     → claim (RPC bhr_claim_paperless_receipt) → ONE real create → receipt_number via buildBillingEventPatch
-//               (status → paid, payment_date kept) → store the PDF under receipts/.
-//   reconcile → for 'unknown': ONE documents.search (InvoiceReceipts of the client, today ±1, amount) | confirm | failed.
-//   fetch_pdf → for 'issued' without a stored PDF: ONE documents.search by number → store.
+//   preview / issue / reconcile → REFUSED: { ok:false, code:'receipt_issue_disabled' } (no Paperless call, no claim).
+//   link_search  → ONE documents.search (client card, bill date − 1 … today + 1, aInvoiceTypes [2]); the card / type are
+//                  filtered here (Paperless ignores both). Candidates carry an HMAC token over what the search returned.
+//   link_confirm → verifies the token (this event, this card, InvoiceReceipt, number unused, S3 URL, < 2 h) — NO Paperless
+//                  call — then receipt_number via buildBillingEventPatch (paid), PDF under receipts/, bill closed if bClosed.
+//   fetch_pdf    → for 'issued' without a stored PDF: ONE documents.search by number → store.
 //   refresh_allocation → Repair 60: ONE documents.search by number → מספר הקצאה + the PDF copy that prints it (new path).
-//   release   → "בטל הפקה" of a receipt: RPC bhr_release_paperless_receipt under the caller's JWT + MOVE the PDF to released/.
-// The key never appears in a response or log; `aParams` is never echoed; never sBasedOnDocID, never sCurrency, notify 1/1.
+//   release      → "בטל הפקה": RPC bhr_release_paperless_receipt under the caller's JWT + MOVE the PDF to released/.
+// The key never appears in a response or log; `aParams` is never echoed. No code path calls invoices/create.
 import { MSG_ALLOCATION_STILL_EMPTY, allocationMissing, allocationPdfPath, chargeTypeOf, cleanTaxConfirm, isStaleIssuing, sameBytes, vatAgorot } from './lib/paperlessBill.ts'
 import {
-  buildReceiptPayload, normalizePaymentLines, receiptEligibility, receiptPdfPath, totalWithVatAgorot, validatePaymentLines,
-  type PaymentLines,
+  MSG_NO_NEW_RECEIPT, MSG_RECEIPT_ISSUE_DISABLED, linkEligibility, preselectCandidate, rankLinkCandidates, receiptPdfPath,
+  totalWithVatAgorot, type LinkCandidate, type SearchDoc,
 } from './lib/paperlessReceipt.ts'
 import { buildBillingEventPatch } from './lib/billingEvents.ts'
 import { toAgorot } from './lib/finance.ts'
-import { PaperlessError, isDefiniteRefusal, paperlessIssueMessage } from './lib/paperless.ts'
+import { PaperlessError, paperlessIssueMessage } from './lib/paperless.ts'
 
 // deno-lint-ignore no-explicit-any
 type Sb = any
@@ -34,6 +35,8 @@ export type Deps = {
   /** Download a presigned PDF URL → bytes. Throws on any failure. */
   download: (url: string) => Promise<Uint8Array>
   now: () => Date
+  /** Repair 61: HMAC key for the link-candidate tokens (deployed: the service-role key; never returned). */
+  signKey: string
 }
 export type HandlerResult = { status: number; json: Record<string, unknown> }
 
@@ -41,8 +44,6 @@ const BUCKET = 'paperless-invoices'
 const ok = (json: Record<string, unknown>): HandlerResult => ({ status: 200, json: { ok: true, ...json } })
 const fail = (code: string, error: string, extra: Record<string, unknown> = {}): HandlerResult => ({ status: 200, json: { ok: false, code, error, ...extra } })
 
-const MSG_UNKNOWN = 'תוצאת ההפקה אינה ודאית — ייתכן שחשבונית המס/קבלה הופקה בפייפרלס. לחץ "בדוק בפייפרלס" לפני כל פעולה נוספת.'
-const MSG_WARN_REISSUE = 'ודא בפייפרלס שלא הופק מסמך לפני הפקה חוזרת'
 
 export function jerusalemToday(d: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d)
@@ -91,10 +92,9 @@ async function loadCtx(admin: Sb, eventId: unknown): Promise<Ctx | HandlerResult
 }
 
 const eligibility = (c: Ctx, deps: Deps) =>
-  receiptEligibility({
+  linkEligibility({
     isAdmin: true, // the caller's role was verified before any action runs
-    event: c.ev, deal: c.deal, serviceName: c.serviceName,
-    clientPaperlessId: c.client?.paperless_client_id ?? null, chargeType: c.chargeType,
+    event: c.ev, deal: c.deal, clientPaperlessId: c.client?.paperless_client_id ?? null,
     today: jerusalemToday(deps.now()), nowMs: deps.now().getTime(),
   })
 
@@ -105,38 +105,7 @@ async function setRow(admin: Sb, eventId: string, patch: Record<string, unknown>
   return { ok: !error && (data?.length ?? 0) === 1, error }
 }
 
-/** The payment lines of the request, validated against the document total. */
-function readLines(body: Record<string, unknown>, amountAgorot: number): { lines: PaymentLines } | HandlerResult {
-  const p = body.payments as PaymentLines | undefined
-  const err = validatePaymentLines(p, amountAgorot)
-  if (err) return fail('bad_payments', err)
-  return { lines: normalizePaymentLines(p as PaymentLines) }
-}
-
-/** Write the receipt number exactly as a hand-typed number would (status → paid, payment_date kept) + the bookkeeping. */
-async function finalize(deps: Deps, c: Ctx, number: string, documentId: string | null, docDate: string, lines: PaymentLines | null, from: string[], taxConfirm: string | null = null) {
-  const base = {
-    status: c.ev.status, billing_date: c.ev.billing_date, invoice_number: c.ev.invoice_number,
-    invoice_date: c.ev.invoice_date, receipt_number: null, payment_date: c.ev.payment_date,
-  }
-  const patch = {
-    ...buildBillingEventPatch(base, 'receipt_number', number, c.approved),
-    payment_date: c.ev.payment_date, // the date Oren entered (never replaced by "today")
-    paperless_receipt_status: 'issued',
-    paperless_receipt_document_id: documentId,
-    paperless_receipt_error: null,
-    paperless_receipt_date: docDate,
-    paperless_receipt_tax_confirm: taxConfirm, // Repair 58 — מספר הקצאה (sTaxConfirm)
-    ...(lines ? { paperless_receipt_payments: lines } : {}),
-  }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await setRow(deps.admin, c.ev.id, patch, from)
-    if (r.ok) return true
-  }
-  return false
-}
-
-type PaperlessDoc = { sDocumentID?: string; dt?: string; sDocNumber?: string | number; sURL?: string; iAmount100?: number; iVAT100?: number; sInvoiceType?: string; aItems?: { sDesc?: string }[]; sTaxConfirm?: string }
+type PaperlessDoc = SearchDoc
 
 /** Repair 58 — write the allocation number only into an EMPTY column (never overwrite a known value). */
 async function fillTaxConfirm(deps: Deps, eventId: string, value: string | null) {
@@ -150,18 +119,20 @@ const allocationOut = (c: Ctx, tax: string | null) => ({
   allocation_missing: allocationMissing(toAgorot(c.ev.amount), tax),
 })
 
-/** ONE documents.search around today (±1 day) for the client; InvoiceReceipts only (aInvoiceTypes does not filter — verified). */
-async function searchReceipts(deps: Deps, c: Ctx, number?: string): Promise<PaperlessDoc[]> {
+/** ONE documents.search for a known receipt number (window = receipt date − 1 … today + 1). Paperless ignores sClientID and
+ *  aInvoiceTypes (verified 2026-12-09) → the card and the type are filtered here. */
+async function searchReceipts(deps: Deps, c: Ctx, number: string): Promise<PaperlessDoc[]> {
   const today = jerusalemToday(deps.now())
-  const body: Record<string, unknown> = {
+  const d0 = String(c.ev.paperless_receipt_date ?? c.ev.payment_date ?? '')
+  const docDate = /^\d{4}-\d{2}-\d{2}/.test(d0) && d0.slice(0, 10) < today ? d0.slice(0, 10) : today
+  const out = await deps.put<{ documents?: PaperlessDoc[] }>('/api/documents/search', {
     sClientID: c.client?.paperless_client_id,
-    dtStart: addDaysIso(today, -1) + 'T00:00:00',
+    sDocNumber: number,
+    dtStart: addDaysIso(docDate, -1) + 'T00:00:00',
     dtEnd: addDaysIso(today, 1) + 'T23:59:59',
     aInvoiceTypes: [2],
-  }
-  if (number) body.sDocNumber = number
-  const out = await deps.put<{ documents?: PaperlessDoc[] }>('/api/documents/search', body)
-  return (out.documents ?? []).filter((d) => d.sInvoiceType === 'InvoiceReceipt')
+  })
+  return (out.documents ?? []).filter((d) => d.sInvoiceType === 'InvoiceReceipt' && String(d.sClientID ?? '') === String(c.client?.paperless_client_id ?? ''))
 }
 
 async function storePdf(deps: Deps, c: Ctx, number: string, urls: unknown[], searchFallback: boolean): Promise<{ path: string | null; message: string | null; taxConfirm?: string | null }> {
@@ -197,99 +168,6 @@ async function storePdf(deps: Deps, c: Ctx, number: string, urls: unknown[], sea
 
 // ── actions ──────────────────────────────────────────────────────────────
 
-async function preview(deps: Deps, c: Ctx, body: Record<string, unknown>): Promise<HandlerResult> {
-  const el = eligibility(c, deps)
-  if (!el.ok) return fail(el.code, el.reason)
-  const l = readLines(body, el.amountAgorot)
-  if (!('lines' in l)) return l
-  const payload = buildReceiptPayload({
-    preview: true, eventId: c.ev.id, paperlessClientId: c.client.paperless_client_id, itemLine: el.itemLine,
-    amountAgorot: el.amountAgorot, lines: l.lines, paymentDate: c.ev.payment_date,
-  })
-  try {
-    const out = await deps.put<{ invoices?: { sURL?: string; sInvoiceNumber?: string | number }[] }>('/api/invoices/create', payload)
-    const inv = out.invoices?.[0]
-    if (!inv?.sURL) return fail('preview_empty', 'פייפרלס לא החזירה תצוגה מקדימה — נסה שוב בעוד כמה דקות')
-    return ok({
-      preview_url: inv.sURL,
-      expected_number: inv.sInvoiceNumber != null ? String(inv.sInvoiceNumber) : null,
-      item_line: el.itemLine,
-      amount_agorot: el.amountAgorot,
-      vat_agorot: vatAgorot(el.amountAgorot),
-      total_agorot: el.totalAgorot,
-      payment_date: c.ev.payment_date,
-      payments: l.lines,
-      payload, // no key, no names — QA evidence
-    })
-  } catch (e) {
-    if (e instanceof PaperlessError) return fail('paperless_error', paperlessIssueMessage(e), { iCode: e.iCode })
-    return fail('internal', 'שגיאה פנימית')
-  }
-}
-
-async function issue(deps: Deps, c: Ctx, body: Record<string, unknown>): Promise<HandlerResult> {
-  const el = eligibility(c, deps)
-  if (!el.ok) return fail(el.code, el.reason)
-  const l = readLines(body, el.amountAgorot)
-  if (!('lines' in l)) return l
-
-  // Claim BEFORE any Paperless call (FOR UPDATE inside the RPC serialises concurrent clicks).
-  const { error: claimErr } = await deps.userClient.rpc('bhr_claim_paperless_receipt', { p_event_id: c.ev.id })
-  if (claimErr) {
-    const m = String(claimErr.message ?? '')
-    if (m.includes('receipt_claim_busy') || m.includes('receipt_claim_has_receipt')) return fail('busy', 'חשבונית מס/קבלה לאירוע זה כבר הופקה או מופקת כרגע — לא ניתן להפיק פעמיים')
-    if (m.includes('receipt_claim_no_invoice')) return fail('no_invoice', 'יש להפיק חשבון עסקה תחילה')
-    if (m.includes('receipt_claim_no_payment_date')) return fail('no_payment_date', 'יש להזין תאריך תשלום תחילה')
-    if (m.includes('receipt_claim_forbidden')) return fail('forbidden', 'אין הרשאה')
-    return fail('claim_failed', 'לא ניתן להתחיל את ההפקה — נסה שוב')
-  }
-  try {
-    return await issueAfterClaim(deps, c, el, l.lines)
-  } catch (e) {
-    console.error('paperless-receipt issue error:', e instanceof Error ? e.message : 'unknown')
-    await setRow(deps.admin, c.ev.id, { paperless_receipt_status: 'unknown', paperless_receipt_error: 'שגיאה לא צפויה בעת ההפקה' })
-    return fail('unknown', MSG_UNKNOWN)
-  }
-}
-
-async function issueAfterClaim(deps: Deps, c: Ctx, el: Extract<ReturnType<typeof eligibility>, { ok: true }>, lines: PaymentLines): Promise<HandlerResult> {
-  const payload = buildReceiptPayload({
-    preview: false, eventId: c.ev.id, paperlessClientId: c.client.paperless_client_id, itemLine: el.itemLine,
-    amountAgorot: el.amountAgorot, lines, paymentDate: c.ev.payment_date,
-  })
-  let inv: { sInvoiceNumber?: string | number; sDocumentID?: string; sURL?: string; sTaxConfirm?: string } | undefined
-  try {
-    const out = await deps.put<{ invoices?: typeof inv[] }>('/api/invoices/create', payload)
-    inv = out.invoices?.[0]
-  } catch (e) {
-    if (e instanceof PaperlessError && isDefiniteRefusal(e)) {
-      const msg = paperlessIssueMessage(e)
-      await setRow(deps.admin, c.ev.id, { paperless_receipt_status: 'failed', paperless_receipt_error: msg })
-      return fail('paperless_error', msg, { iCode: e.iCode })
-    }
-    await setRow(deps.admin, c.ev.id, {
-      paperless_receipt_status: 'unknown',
-      paperless_receipt_error: e instanceof PaperlessError ? e.message : 'שגיאה לא צפויה בעת ההפקה',
-    })
-    return fail('unknown', MSG_UNKNOWN)
-  }
-  const number = inv?.sInvoiceNumber != null ? String(inv.sInvoiceNumber).trim() : ''
-  if (!number) {
-    await setRow(deps.admin, c.ev.id, { paperless_receipt_status: 'unknown', paperless_receipt_error: 'תשובת הפקה לא צפויה מפייפרלס (ללא מספר מסמך)' })
-    return fail('unknown', MSG_UNKNOWN)
-  }
-  const today = jerusalemToday(deps.now())
-  let tax = cleanTaxConfirm(inv?.sTaxConfirm)
-  const saved = await finalize(deps, c, number, inv?.sDocumentID ? String(inv.sDocumentID) : null, today, lines, ['issuing'], tax)
-  if (!saved) {
-    await setRow(deps.admin, c.ev.id, { paperless_receipt_status: 'unknown', paperless_receipt_error: `המסמך ${number} הופק בפייפרלס אך לא נרשם בקונסול` })
-    return fail('record_failed', `חשבונית מס/קבלה ${number} הופקה בפייפרלס אך שמירתה בקונסול נכשלה. יש לבדוק בפייפרלס ולהזין את המספר ידנית.`, { receipt_number: number })
-  }
-  const pdf = await storePdf(deps, c, number, [inv?.sURL], true)
-  if (!tax && pdf.taxConfirm) { tax = pdf.taxConfirm; await fillTaxConfirm(deps, c.ev.id, tax) }
-  return ok({ receipt_number: number, receipt_date: today, document_id: inv?.sDocumentID ? String(inv.sDocumentID) : null, payment_date: c.ev.payment_date, pdf_path: pdf.path, pdf_message: pdf.message, bill_document_id: c.ev.paperless_document_id ?? null, ...allocationOut(c, tax) })
-}
-
 async function fetchPdf(deps: Deps, c: Ctx): Promise<HandlerResult> {
   if (c.ev.paperless_receipt_status !== 'issued' || !c.ev.receipt_number) return fail('not_issued', 'אין חשבונית מס/קבלה שהופקה מפייפרלס באירוע זה')
   if (c.ev.paperless_receipt_pdf_path) return ok({ pdf_path: c.ev.paperless_receipt_pdf_path })
@@ -308,57 +186,134 @@ async function fetchPdf(deps: Deps, c: Ctx): Promise<HandlerResult> {
   }
 }
 
-async function reconcile(deps: Deps, c: Ctx, body: Record<string, unknown>): Promise<HandlerResult> {
-  const st = c.ev.paperless_receipt_status
-  const reconcilable = st === 'unknown' || isStaleIssuing(st, c.ev.paperless_receipt_started_at, deps.now().getTime())
-  if (!reconcilable) return fail('not_reconcilable', 'אירוע זה אינו במצב "לא ודאי"')
-  const from = ['unknown', 'issuing']
-  const resolution = body.resolution ?? 'search'
+// ── Repair 61: link a "מסמך המשך" made in Paperless ───────────────────────────────────────────────────────────────
+/** What the search saw for one candidate, signed so the confirm needs NO second Paperless call and cannot be forged. */
+type LinkClaim = { e: string; s: string; n: string; d: string | null; dt: string | null; a: number; v: number; t: string | null; u: string | null; b: boolean | null; x: number }
+const TOKEN_TTL_MS = 2 * 60 * 60 * 1000 // the presigned S3 URL lives 7200 s
 
-  if (resolution === 'failed') {
-    const r = await setRow(deps.admin, c.ev.id, { paperless_receipt_status: 'failed', paperless_receipt_error: 'סומן כנכשל ידנית לאחר בדיקה בפייפרלס' }, from)
-    return r.ok ? ok({ status: 'failed', warning: MSG_WARN_REISSUE }) : fail('db_error', 'העדכון נכשל')
-  }
-  if (!c.client?.paperless_client_id) return fail('unlinked', 'הלקוח אינו מקושר לפייפרלס')
-  const amountAgorot = toAgorot(c.ev.amount)
-  if (!c.ev.payment_date) return fail('no_payment_date', 'יש להזין תאריך תשלום תחילה')
-
-  if (resolution === 'confirm') {
-    const number = String(body.number ?? '').trim()
-    const docId = body.document_id != null ? String(body.document_id) : null
-    if (!/^\d{1,12}$/.test(number)) return fail('bad_request', 'מספר מסמך לא תקין')
-    if (Number(body.amount_agorot) !== amountAgorot) return fail('amount_mismatch', 'סכום המסמך אינו תואם לסכום האירוע')
-    const { data: used } = await deps.admin.from('billing_events').select('id').eq('receipt_number', number).neq('id', c.ev.id).limit(1)
-    if ((used?.length ?? 0) > 0) return fail('number_used', `מספר ${number} כבר רשום באירוע חיוב אחר`)
-    const docDate = typeof body.doc_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(body.doc_date) ? body.doc_date.slice(0, 10) : jerusalemToday(deps.now())
-    const tax = cleanTaxConfirm(body.tax_confirm) // Repair 58 — from the same search result as the number
-    const saved = await finalize(deps, c, number, docId, docDate, null, from, tax)
-    if (!saved) return fail('db_error', 'שמירת המסמך בקונסול נכשלה')
-    const pdf = await storePdf(deps, c, number, [body.url], false)
-    return ok({ receipt_number: number, receipt_date: docDate, document_id: docId, payment_date: c.ev.payment_date, pdf_path: pdf.path, pdf_message: pdf.message, bill_document_id: c.ev.paperless_document_id ?? null, ...allocationOut(c, tax) })
-  }
-
-  // 'search' — ONE documents.search; InvoiceReceipts of this client for exactly this amount (before VAT, iAmount100)
-  // whose number is on no other event; when Paperless returns the item lines (aItems), the item text must match too.
+const b64url = (u8: Uint8Array) => btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const unb64url = (s: string) => {
+  const t = s.replace(/-/g, '+').replace(/_/g, '/')
+  const bin = atob(t + '='.repeat((4 - (t.length % 4)) % 4))
+  return Uint8Array.from(bin, (ch) => ch.charCodeAt(0))
+}
+async function hmac(key: string, data: string): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode('bhr-r61-link:' + key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data)))
+}
+async function signClaim(key: string, c: LinkClaim): Promise<string> {
+  const body = b64url(new TextEncoder().encode(JSON.stringify(c)))
+  return body + '.' + b64url(await hmac(key, body))
+}
+async function readClaim(key: string, token: unknown): Promise<LinkClaim | null> {
+  if (typeof token !== 'string' || token.length > 4000 || !/^[\w-]+\.[\w-]+$/.test(token)) return null
+  const [body, sig] = token.split('.')
   try {
-    const docs = await searchReceipts(deps, c)
-    const { data: usedRows } = await deps.admin.from('billing_events').select('receipt_number').not('receipt_number', 'is', null)
-    const used = new Set((usedRows ?? []).map((r: { receipt_number: string }) => String(r.receipt_number)))
-    const el = eligibility({ ...c, ev: { ...c.ev, paperless_receipt_status: null } }, deps)
-    const itemLine = el.ok ? el.itemLine : null
-    const matches = docs
-      .filter((d) => Number(d.iAmount100) === amountAgorot && !used.has(String(d.sDocNumber)))
-      .filter((d) => !itemLine || !Array.isArray(d.aItems) || d.aItems.length === 0 || d.aItems.some((i) => String(i.sDesc ?? '').trim() === itemLine))
-      .map((d) => ({
-        document_id: d.sDocumentID ?? null, number: String(d.sDocNumber), date: d.dt ? String(d.dt).slice(0, 10) : null,
-        amount_agorot: Number(d.iAmount100), vat_agorot: Number(d.iVAT100 ?? 0), url: isAllowedPdfUrl(d.sURL) ? d.sURL : null,
-        tax_confirm: cleanTaxConfirm(d.sTaxConfirm),
-      }))
-    return ok({ matches, total_agorot: totalWithVatAgorot(amountAgorot), warning: matches.length === 0 ? MSG_WARN_REISSUE : null })
+    const want = await hmac(key, body)
+    const got = unb64url(sig)
+    if (got.length !== want.length) return null
+    let diff = 0
+    for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i]
+    if (diff !== 0) return null
+    return JSON.parse(new TextDecoder().decode(unb64url(body))) as LinkClaim
+  } catch {
+    return null
+  }
+}
+
+/** Receipt numbers already on ANY billing event (the link never reuses one). */
+async function usedReceiptNumbers(admin: Sb): Promise<Set<string>> {
+  const { data } = await admin.from('billing_events').select('receipt_number').not('receipt_number', 'is', null)
+  return new Set((data ?? []).map((r: { receipt_number: string }) => String(r.receipt_number).trim()))
+}
+
+/**
+ * ONE documents.search: the client's card, the bill date − 1 … today + 1, aInvoiceTypes [2]. Refused (no call) when the
+ * event already has a receipt number — never a second "מסמך המשך" for a bill that already has a receipt.
+ */
+async function linkSearch(deps: Deps, c: Ctx): Promise<HandlerResult> {
+  const el = eligibility(c, deps)
+  if (!el.ok) return fail(el.code, el.reason)
+  const sid = String(c.client.paperless_client_id)
+  const today = jerusalemToday(deps.now())
+  const billDay = /^\d{4}-\d{2}-\d{2}/.test(String(c.ev.invoice_date ?? '')) ? String(c.ev.invoice_date).slice(0, 10) : addDaysIso(today, -365)
+  const start = billDay < today ? billDay : today
+  let docs: PaperlessDoc[]
+  try {
+    const out = await deps.put<{ documents?: PaperlessDoc[] }>('/api/documents/search', {
+      sClientID: sid,
+      dtStart: addDaysIso(start, -1) + 'T00:00:00',
+      dtEnd: addDaysIso(today, 1) + 'T23:59:59',
+      aInvoiceTypes: [2],
+    })
+    docs = out.documents ?? []
   } catch (e) {
     if (e instanceof PaperlessError) return fail('paperless_error', paperlessIssueMessage(e), { iCode: e.iCode })
     return fail('internal', 'שגיאה פנימית')
   }
+  const totalAgorot = totalWithVatAgorot(toAgorot(c.ev.amount))
+  const ranked = rankLinkCandidates(docs, { clientSid: sid, totalAgorot, usedNumbers: await usedReceiptNumbers(deps.admin), billNumber: String(c.ev.invoice_number), isAllowedUrl: isAllowedPdfUrl })
+  const exp = deps.now().getTime() + TOKEN_TTL_MS
+  const candidates = await Promise.all(ranked.candidates.map(async (k: LinkCandidate) => ({
+    number: k.number, document_id: k.document_id, date: k.date, amount_agorot: k.amount_agorot, vat_agorot: k.vat_agorot,
+    total_agorot: k.total_agorot, tax_confirm: k.tax_confirm, exact: k.exact, from_bill: k.from_bill, has_pdf: !!k.url,
+    token: await signClaim(deps.signKey, { e: c.ev.id, s: sid, n: k.number, d: k.document_id, dt: k.date, a: k.amount_agorot, v: k.vat_agorot, t: k.tax_confirm, u: k.url, b: ranked.bill_closed, x: exp }),
+  })))
+  return ok({
+    candidates, preselect: preselectCandidate(ranked.candidates), total_agorot: totalAgorot,
+    bill_closed: ranked.bill_closed, bill_document_id: ranked.bill_document_id,
+    message: candidates.length === 0 ? MSG_NO_NEW_RECEIPT : null,
+  })
+}
+
+/** "זה המסמך": everything re-validated from the signed claim + the DB. No Paperless call (only the S3 PDF download). */
+async function linkConfirm(deps: Deps, c: Ctx, body: Record<string, unknown>): Promise<HandlerResult> {
+  const el = eligibility(c, deps)
+  if (!el.ok) return fail(el.code, el.reason)
+  const k = await readClaim(deps.signKey, body.token)
+  if (!k) return fail('bad_token', 'המסמך שנבחר אינו תקין — חפש שוב')
+  if (k.x < deps.now().getTime()) return fail('expired', 'תוצאות החיפוש פגו — חפש שוב')
+  if (k.e !== c.ev.id) return fail('bad_token', 'המסמך שנבחר שייך לאירוע אחר — חפש שוב')
+  if (k.s !== String(c.client.paperless_client_id)) return fail('wrong_client', 'המסמך שייך לכרטיס לקוח אחר בפייפרלס')
+  const number = String(k.n ?? '').trim()
+  if (!/^\d{1,12}$/.test(number)) return fail('bad_request', 'מספר מסמך לא תקין')
+  if (!isAllowedPdfUrl(k.u)) return fail('bad_pdf_url', 'קישור ה-PDF של המסמך אינו תקין — חפש שוב')
+  const { data: used } = await deps.admin.from('billing_events').select('id').eq('receipt_number', number).neq('id', c.ev.id).limit(1)
+  if ((used?.length ?? 0) > 0) return fail('number_used', `חשבונית מס/קבלה ${number} כבר מקושרת לאירוע חיוב אחר`)
+
+  const today = jerusalemToday(deps.now())
+  const docDate = k.dt && /^\d{4}-\d{2}-\d{2}$/.test(k.dt) && k.dt <= today ? k.dt : today
+  const paymentDate = c.ev.payment_date ? String(c.ev.payment_date).slice(0, 10) : docDate
+  const base = {
+    status: c.ev.status, billing_date: c.ev.billing_date, invoice_number: c.ev.invoice_number,
+    invoice_date: c.ev.invoice_date, receipt_number: null, payment_date: paymentDate,
+  }
+  const patch: Record<string, unknown> = {
+    ...buildBillingEventPatch(base, 'receipt_number', number, c.approved),
+    payment_date: paymentDate, // the date Oren entered, else the document date (never "today" by accident)
+    paperless_receipt_status: 'issued',
+    paperless_receipt_document_id: k.d,
+    paperless_receipt_error: null,
+    paperless_receipt_date: docDate,
+    paperless_receipt_payments: null, // made in Paperless — the console has no payment lines
+    paperless_receipt_tax_confirm: cleanTaxConfirm(k.t),
+    ...(k.b === true ? { paperless_bill_closed_manually_at: deps.now().toISOString() } : {}),
+  }
+  // Only from a row that still has no receipt (FOR the double click / a concurrent link of another tab).
+  const { data: upd, error } = await deps.admin.from('billing_events').update(patch).eq('id', c.ev.id).is('receipt_number', null)
+    .or('paperless_receipt_status.is.null,paperless_receipt_status.in.(failed,unknown,issuing)').select('id')
+  if (error) {
+    if (String(error.message ?? '').includes('duplicate')) return fail('number_used', `חשבונית מס/קבלה ${number} כבר מקושרת לאירוע חיוב אחר`)
+    return fail('db_error', 'שמירת המסמך בקונסול נכשלה')
+  }
+  if ((upd?.length ?? 0) !== 1) return fail('has_receipt', 'כבר קיים מספר חשבונית מס קבלה באירוע זה')
+  const pdf = await storePdf(deps, c, number, [k.u], false)
+  return ok({
+    linked: true, receipt_number: number, receipt_date: docDate, document_id: k.d, payment_date: paymentDate,
+    pdf_path: pdf.path, pdf_message: pdf.message, bill_document_id: c.ev.paperless_document_id ?? null,
+    bill_closed: k.b, amount_mismatch: k.a + k.v !== totalWithVatAgorot(toAgorot(c.ev.amount)),
+    ...allocationOut(c, cleanTaxConfirm(k.t)),
+  })
 }
 
 async function release(deps: Deps, c: Ctx, body: Record<string, unknown>): Promise<HandlerResult> {
@@ -405,7 +360,7 @@ async function refreshAllocation(deps: Deps, c: Ctx): Promise<HandlerResult> {
       dtStart: addDaysIso(docDate < today ? docDate : today, -1) + 'T00:00:00',
       dtEnd: addDaysIso(today, 1) + 'T23:59:59',
     })
-    hit = (out.documents ?? []).find((d) => d.sInvoiceType === 'InvoiceReceipt' && String(d.sDocNumber) === number)
+    hit = (out.documents ?? []).find((d) => d.sInvoiceType === 'InvoiceReceipt' && String(d.sDocNumber) === number && String(d.sClientID ?? '') === String(c.client?.paperless_client_id ?? ''))
   } catch (e) {
     if (e instanceof PaperlessError) return fail('paperless_error', paperlessIssueMessage(e), { iCode: e.iCode })
     return fail('internal', 'שגיאה פנימית')
@@ -444,14 +399,15 @@ export async function handle(body: Record<string, unknown>, userId: string, deps
   const { data: p } = await deps.admin.from('profiles').select('role, status').eq('id', userId).maybeSingle()
   if (!p || p.role !== 'admin' || (p.status && p.status !== 'active')) return { status: 403, json: { ok: false, code: 'forbidden', error: 'Forbidden' } }
   const action = String(body?.action ?? '')
-  if (!['preview', 'issue', 'reconcile', 'fetch_pdf', 'release', 'refresh_allocation'].includes(action)) return { status: 400, json: { ok: false, error: 'Unknown action' } }
+  // Repair 61: the API issue path is gone for good — refused before anything is read or called.
+  if (['preview', 'issue', 'reconcile'].includes(action)) return fail('receipt_issue_disabled', MSG_RECEIPT_ISSUE_DISABLED)
+  if (!['link_search', 'link_confirm', 'fetch_pdf', 'release', 'refresh_allocation'].includes(action)) return { status: 400, json: { ok: false, error: 'Unknown action' } }
   const c = await loadCtx(deps.admin, body.event_id)
   if (!('ev' in c)) return c
   try {
     switch (action) {
-      case 'preview': return await preview(deps, c, body)
-      case 'issue': return await issue(deps, c, body)
-      case 'reconcile': return await reconcile(deps, c, body)
+      case 'link_search': return await linkSearch(deps, c)
+      case 'link_confirm': return await linkConfirm(deps, c, body)
       case 'release': return await release(deps, c, body)
       case 'refresh_allocation': return await refreshAllocation(deps, c)
       default: return await fetchPdf(deps, c)

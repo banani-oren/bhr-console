@@ -7,6 +7,7 @@ import { execSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { svc, signIn, makeDeal, makeInvoicedDeal, getEvent } from './lib.mjs'
+import { SIGN_KEY, rdoc, linkReceipt } from '../r61/link.mjs'
 
 const BS = String.fromCharCode(92)
 const root = process.cwd().split(BS).join('/'), tmp = process.env.TEMP.split(BS).join('/')
@@ -41,7 +42,7 @@ function mock(handlers = {}) {
   }
 }
 const adm = await signIn('admin')
-const deps = (m) => ({ userClient: adm.client, admin: svc, put: m.put, download: m.download, now: () => new Date() })
+const deps = (m) => ({ userClient: adm.client, admin: svc, put: m.put, download: m.download, now: () => new Date(), signKey: SIGN_KEY })
 const bill = (m, body) => INV.handle(body, adm.id, deps(m))
 const rcpt = (m, body) => RC.handle(body, adm.id, deps(m))
 const uniq = () => String(70000 + Math.floor(Math.random() * 20000))
@@ -141,56 +142,57 @@ console.log('— חשבון עסקה (paperless-invoice) —')
   check('unrelated admin edit (נשלח ללקוח) → allocation kept, no guard error', !e.error && (await getEvent(d2.events[0].id)).paperless_tax_confirm === TAX, JSON.stringify(e.error))
 }
 
-console.log('— חשבונית מס/קבלה (paperless-receipt) —')
+console.log('— חשבונית מס/קבלה (paperless-receipt) — Repair 61: linked "מסמך המשך", never issued —')
+// A receipt of an event of ₪A before VAT, as Paperless returns it in documents.search.
+const rcDoc = (num, A, o = {}) => rdoc(num, { amount: A * 100, vat: A * 18, ...o })
+const linkRc = (eventId, doc) => linkReceipt(rcpt, mock, eventId, doc)
 {
   const d = await invoiced(6000), num = uniq()
-  const m = mock({ '/api/invoices/create': { invoices: [{ sInvoiceNumber: num, sDocumentID: 'r' + num, sURL: S3, sTaxConfirm: TAX }] } })
-  const r = await rcpt(m, { action: 'issue', event_id: d.ev.id, payments: lines(6000) })
+  const { c } = await linkRc(d.ev.id, rcDoc(num, 6000, { tax: TAX }))
   const ev = await getEvent(d.ev.id)
-  check('receipt ₪6,000 + sTaxConfirm → stored + returned', r.json.ok === true && ev.paperless_receipt_tax_confirm === TAX && r.json.tax_confirm === TAX && r.json.allocation_missing === false, JSON.stringify(r.json))
+  check('receipt ₪6,000 + sTaxConfirm → stored + returned', c?.json.ok === true && ev.paperless_receipt_tax_confirm === TAX && c.json.tax_confirm === TAX && c.json.allocation_missing === false, JSON.stringify(c?.json))
   check('  receipt flow unchanged: paid, receipt number, payment date kept', ev.status === 'paid' && ev.receipt_number === num && ev.payment_date === '2026-12-07')
   check('  bill allocation untouched by the receipt', ev.paperless_tax_confirm === null)
   const rel = await rcpt(mock(), { action: 'release', event_id: d.ev.id, confirmed: true })
   const ev2 = await getEvent(d.ev.id)
-  check('  receipt "בטל הפקה" → receipt allocation cleared', rel.json.ok === true && ev2.receipt_number === null && ev2.paperless_receipt_tax_confirm === null, JSON.stringify(rel.json))
+  check('  receipt "בטל קישור" → receipt allocation cleared', rel.json.ok === true && ev2.receipt_number === null && ev2.paperless_receipt_tax_confirm === null, JSON.stringify(rel.json))
 }
 {
   const d = await invoiced(6000), num = uniq()
-  const m = mock({ '/api/invoices/create': { invoices: [{ sInvoiceNumber: num, sURL: S3 }] } })
-  const r = await rcpt(m, { action: 'issue', event_id: d.ev.id, payments: lines(6000) })
-  check('receipt ₪6,000 WITHOUT sTaxConfirm → allocation_missing=true', r.json.ok === true && r.json.tax_confirm === null && r.json.allocation_missing === true, JSON.stringify(r.json))
+  const { c } = await linkRc(d.ev.id, rcDoc(num, 6000))
+  check('receipt ₪6,000 WITHOUT sTaxConfirm → allocation_missing=true', c?.json.ok === true && c.json.tax_confirm === null && c.json.allocation_missing === true, JSON.stringify(c?.json))
 }
 {
   const d = await invoiced(3000), num = uniq()
-  const r = await rcpt(mock({ '/api/invoices/create': { invoices: [{ sInvoiceNumber: num, sURL: S3 }] } }), { action: 'issue', event_id: d.ev.id, payments: lines(3000) })
-  check('receipt ₪3,000 without sTaxConfirm → not missing', r.json.ok === true && r.json.allocation_missing === false, JSON.stringify(r.json))
+  const { c } = await linkRc(d.ev.id, rcDoc(num, 3000))
+  check('receipt ₪3,000 without sTaxConfirm → not missing', c?.json.ok === true && c.json.allocation_missing === false, JSON.stringify(c?.json))
 }
 {
+  // was: iCode 11 on an API issue → failed. Since Repair 61 the issue never reaches Paperless.
   const d = await invoiced(6000)
   const m = mock({ '/api/invoices/create': () => { throw new RC.PaperlessError(11, 'TaxConfirmationError', 400, 'בעיה בקבלת מספר הקצאה') } })
   const r = await rcpt(m, { action: 'issue', event_id: d.ev.id, payments: lines(6000) })
   const ev = await getEvent(d.ev.id)
-  check('receipt iCode 11 → failed + MSG_ALLOCATION, not paid', r.json.ok === false && r.json.error === 'שגיאת מספר הקצאה — יש לחדש את החיבור לחשבונית ישראל בפייפרלס' && ev.paperless_receipt_status === 'failed' && ev.receipt_number === null && ev.status === 'billed', JSON.stringify(r.json))
+  check('receipt issue → refused (receipt_issue_disabled), no Paperless call, row untouched', r.json.ok === false && r.json.code === 'receipt_issue_disabled' && m.calls.length === 0 && ev.paperless_receipt_status === null && ev.status === 'billed', JSON.stringify(r.json))
 }
 {
   const d = await invoiced(6000), num = uniq()
-  await svc.from('billing_events').update({ paperless_receipt_status: 'unknown', paperless_receipt_started_at: new Date().toISOString() }).eq('id', d.ev.id)
-  const m = mock({ '/api/documents/search': { documents: [{ sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sDocumentID: 'r' + num, dt: '2026-12-08T00:00:00', sURL: S3, iAmount100: 600000, iVAT100: 108000, sTaxConfirm: TAX }] } })
-  const s = await rcpt(m, { action: 'reconcile', event_id: d.ev.id })
-  const mt = s.json.matches?.[0]
-  check('receipt reconcile search → tax_confirm in the match', s.json.ok === true && mt?.tax_confirm === TAX, JSON.stringify(s.json))
-  const c = await rcpt(m, { action: 'reconcile', event_id: d.ev.id, resolution: 'confirm', number: mt.number, document_id: mt.document_id, amount_agorot: mt.amount_agorot, doc_date: mt.date, url: mt.url, tax_confirm: mt.tax_confirm })
+  const m = mock({ '/api/documents/search': { documents: [rcDoc(num, 6000, { tax: TAX })] } })
+  const s = await rcpt(m, { action: 'link_search', event_id: d.ev.id })
+  const mt = s.json.candidates?.[0]
+  check('receipt link search → tax_confirm in the candidate', s.json.ok === true && mt?.tax_confirm === TAX, JSON.stringify(s.json))
+  const c = await rcpt(m, { action: 'link_confirm', event_id: d.ev.id, token: mt.token })
   check('  confirm → stored, no second call', c.json.ok === true && (await getEvent(d.ev.id)).paperless_receipt_tax_confirm === TAX && m.calls.length === 1, JSON.stringify(c.json))
 }
 {
-  // create without URL → ONE fallback search fills PDF + allocation
+  // was: create without URL → fallback search. Now: a linked receipt whose PDF + allocation are missing → fetch_pdf fills both.
   const d = await invoiced(6000), num = uniq()
-  const m = mock({
-    '/api/invoices/create': { invoices: [{ sInvoiceNumber: num }] },
-    '/api/documents/search': { documents: [{ sInvoiceType: 'InvoiceReceipt', sDocNumber: num, sURL: S3, iAmount100: 600000, sTaxConfirm: TAX }] },
-  })
-  const r = await rcpt(m, { action: 'issue', event_id: d.ev.id, payments: lines(6000) })
-  check('receipt create without URL → fallback search fills the allocation', r.json.ok === true && r.json.tax_confirm === TAX && (await getEvent(d.ev.id)).paperless_receipt_tax_confirm === TAX, JSON.stringify(r.json))
+  await linkRc(d.ev.id, rcDoc(num, 6000))
+  await svc.from('billing_events').update({ paperless_receipt_pdf_path: null }).eq('id', d.ev.id)
+  const m = mock({ '/api/documents/search': { documents: [rcDoc(num, 6000, { tax: TAX })] } })
+  const r = await rcpt(m, { action: 'fetch_pdf', event_id: d.ev.id })
+  const ev = await getEvent(d.ev.id)
+  check('receipt fetch_pdf → PDF stored + the empty allocation filled', r.json.ok === true && ev.paperless_receipt_tax_confirm === TAX && !!ev.paperless_receipt_pdf_path, JSON.stringify(r.json))
 }
 
 console.log(`\n${n - fails}/${n} passed${fails ? ` — ${fails} FAILED` : ''}`)

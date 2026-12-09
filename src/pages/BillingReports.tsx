@@ -901,14 +901,14 @@ function RemainderDashRow({ row, onOpen }: { row: RemainderRow; onOpen: () => vo
 
 // Repair 56 — the payment date of an invoiced row can be entered before the receipt (the money arrived → issue the
 // חשבונית מס/קבלה). Rows without a חשבון עסקה keep the old rule (only with a receipt number).
-const RECEIPT_LOCKED_TITLE = 'חשבונית המס/קבלה הופקה מפייפרלס — לשינוי השתמש ב"בטל הפקה"'
+const RECEIPT_LOCKED_TITLE = 'חשבונית המס/קבלה מקושרת מפייפרלס — לשינוי השתמש ב"בטל קישור"'
 const isReceiptLocked = (e: { paperless_receipt_status?: string | null }) =>
   e.paperless_receipt_status === 'issued' || e.paperless_receipt_status === 'issuing' || e.paperless_receipt_status === 'unknown'
 const paymentDateEditable = (e: { invoice_number: string | null; receipt_number: string | null; paperless_receipt_status?: string | null }) =>
   (!!e.receipt_number || !!e.invoice_number) && !isReceiptLocked(e)
 const paymentDateTitle = (e: { invoice_number: string | null; receipt_number: string | null; paperless_receipt_status?: string | null }) =>
   isReceiptLocked(e) ? RECEIPT_LOCKED_TITLE : !e.receipt_number && !e.invoice_number ? 'יש להפיק חשבון עסקה תחילה' : undefined
-/** Saving a payment date opens "הפקת חשבונית מס/קבלה" for admin on an invoiced row with no receipt. */
+/** Saving a payment date opens the receipt dialog ("מסמך המשך", Repair 61) for admin on an invoiced row with no receipt. */
 const opensReceiptDialog = (role: string | null, e: { status: string; invoice_number: string | null; receipt_number: string | null }) =>
   role === 'admin' && e.status !== 'cancelled' && !!e.invoice_number && !e.receipt_number
 
@@ -936,7 +936,7 @@ function BillingEventDashRow({
   const [receipt, setReceipt] = useState(event.receipt_number ?? '')
   const [busy, setBusy] = useState<string | null>(null)
   const [rowError, setRowError] = useState<string | null>(null)
-  // Repair 56: bumped after a payment date is saved on an invoiced row → opens "הפקת חשבונית מס/קבלה" (admin only).
+  // Repair 56: bumped after a payment date is saved on an invoiced row → opens the receipt dialog ("מסמך המשך", Repair 61) (admin only).
   const [receiptSignal, setReceiptSignal] = useState(0)
   // Repair 36: optimistic "נשלח ללקוח" — an override shown until the refetch lands,
   // dropped (rolled back) if the save fails.
