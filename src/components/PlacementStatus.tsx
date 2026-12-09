@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select'
 import { jerusalemYearMonth } from '@/lib/finance'
 import {
-  PLACEMENT_LABEL, fmtIsoDate, placementErrorMessage,
+  PLACEMENT_LABEL, PLACEMENT_UNKNOWN_ISSUE_TEXT, fmtIsoDate, placementErrorMessage,
   type PlacementEventInfo, type PlacementResult, type PlacementStatusValue,
 } from '@/lib/placement'
 
@@ -48,6 +48,9 @@ function EventList({ title, tone, events }: { title: string; tone: 'ok' | 'bad' 
             <span>{e.description ?? '—'}</span>
             <span className="font-medium">{ILS.format(e.amount)}</span>
             <span className="text-xs text-muted-foreground">מתוכנן {fmtIsoDate(e.billing_date)} · {EVENT_STATUS_LABEL[e.status] ?? e.status}</span>
+            {tone === 'warn' && e.paperless_unknown && (
+              <span className="basis-full text-xs font-medium text-amber-800" data-testid="placement-warning-unknown">{PLACEMENT_UNKNOWN_ISSUE_TEXT}</span>
+            )}
           </li>
         ))}
       </ul>

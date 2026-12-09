@@ -9,7 +9,14 @@ export type PlacementEventInfo = {
   billing_date: string | null
   status: string
   code?: string
+  /** Repair 59 (warnings only): the bill or receipt Paperless issue is 'unknown'. */
+  paperless_unknown?: boolean
+  paperless_issue_status?: string | null
+  paperless_receipt_status?: string | null
 }
+
+/** Repair 59: extra line on a kept (protected) event whose Paperless issue status is unknown. */
+export const PLACEMENT_UNKNOWN_ISSUE_TEXT = 'סטטוס ההפקה בפייפרלס לא ידוע — האירוע נשמר; יש לבדוק בפייפרלס'
 
 /** Result of set_placement_status (also returned by its dry run). */
 export type PlacementResult = {
