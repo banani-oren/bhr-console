@@ -17,6 +17,7 @@ import {
   Download,
   Handshake,
   BarChart3,
+  Wallet,
 } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import type { UserRole } from '@/lib/types'
@@ -49,6 +50,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'לקוחות',        to: '/clients',      icon: <Users size={18} />,           allow: ['admin', 'administration'] },
   { label: 'עסקאות',        to: '/transactions', icon: <Receipt size={18} />,         allow: ['admin', 'administration', 'recruiter'] },
   { label: 'דוחות חיוב',    to: '/billing-reports', icon: <FileText size={18} />,     allow: ['admin', 'administration'] },
+  { label: 'תזרים',         to: '/cashflow',     icon: <Wallet size={18} />,          allow: ['admin'] },
   { label: 'יומן שעות',     to: '/hours',        icon: <Clock size={18} />,           allow: ['admin', 'administration', 'recruiter'] },
   { label: 'נוכחות',        to: '/attendance',   icon: <CalendarCheck size={18} />,   allow: ['admin', 'administration', 'recruiter'] },
   { label: 'דוחות',         to: '/reports',      icon: <BarChart3 size={18} />,       allow: ['admin'] },

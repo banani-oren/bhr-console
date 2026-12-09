@@ -1,0 +1,503 @@
+// Repair 62 — תזרים מזומנים: THE cash-flow forecast engine. Pure functions only (no Supabase, no Date-month math):
+// every amount is integer agorot, every month is a Jerusalem 'YYYY-MM' string, every date a 'YYYY-MM-DD' string.
+// The engine returns LINE ITEMS, never only totals — every cell of the page is the sum of the lines behind it.
+//
+// Rules (Oren 2026-12-09, CLAUDE.md "תזרים (Repair 62)"):
+//  • Horizon: the current Jerusalem month + 11.
+//  • Opening of month 1 = the latest bank-balance entry carried forward by the flows dated after it up to TODAY
+//    (collections received, expenses, taxes, bonuses). No entry → 0 + "לא הוזנה יתרת בנק". Later months: previous closing.
+//    The timeline is anchored at today: in the current month only flows dated AFTER today are still to come
+//    (inflows are expected money, so every expected inflow of the current month counts).
+//  • Inflows (incl. VAT = amount × (1 + VAT)):
+//      (a) invoiced  — billed, has a חשבון עסקה number, unpaid; by due_date month (due ≥ today);
+//      (b) overdue   — the same with due_date < today; into the current month when the toggle is on (always listed);
+//      (c) planned   — isPlannedNotBilledBy (pending / to_bill with a planned billing date), approved, not fallen;
+//                      expected payment = client terms applied to max(planned date, today); missing terms → the planned
+//                      date itself, flagged. Remainders without an event (ungeneratedRemainderAgorot) have no date → listed
+//                      apart ("ללא מועד"), never placed by a guess. Invoices without a due_date likewise.
+//  • Outflows: expense occurrences; bonus of work month W paid with the salary of W+1; VAT of month M on the tax day of
+//    M+1 = VAT inside the money collected in M − input VAT of M's VAT-invoiced expenses (may be negative → refund);
+//    מקדמות of month M on the tax day of M+1 = advance rate × collected-in-M before VAT.
+//    "Collected in M": past months = actual payments (payment_date in M) × (1 + VAT); the current month = actual payments
+//    so far + the inflows still expected this month; future months = the forecast inflows.
+//  • Closing = opening + inflows − outflows; red when negative; low-balance warning when closing < next month's outflows.
+import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
+import { isFallenDeal, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
+import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
+import type { BonusTier } from '@/lib/types'
+
+// ── vocabulary ──────────────────────────────────────────────────────────────
+export const CATEGORIES = ['business_fixed', 'payroll', 'taxes', 'subscriptions', 'job_boards', 'vehicle', 'private'] as const
+export type CfCategory = (typeof CATEGORIES)[number]
+export const CATEGORY_LABEL: Record<CfCategory, string> = {
+  business_fixed: 'עסקי קבוע',
+  payroll: 'שכר',
+  taxes: 'מסים',
+  subscriptions: 'מינויים ותוכנות',
+  job_boards: 'לוחות דרושים',
+  vehicle: 'רכב ונסיעות',
+  private: 'פרטי',
+}
+export const FREQUENCIES = ['monthly', 'bimonthly', 'quarterly', 'annual', 'one_time', 'installments'] as const
+export type CfFrequency = (typeof FREQUENCIES)[number]
+export const FREQUENCY_LABEL: Record<CfFrequency, string> = {
+  monthly: 'חודשי',
+  bimonthly: 'דו-חודשי',
+  quarterly: 'רבעוני',
+  annual: 'שנתי',
+  one_time: 'חד-פעמי',
+  installments: 'תשלומים',
+}
+const STEP: Record<Exclude<CfFrequency, 'one_time' | 'installments'>, number> = { monthly: 1, bimonthly: 2, quarterly: 3, annual: 12 }
+
+export const HE_MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר']
+export const cfMonthLabel = (ym: string) => `${HE_MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`
+
+// ── input types ─────────────────────────────────────────────────────────────
+export type CfExpense = {
+  id: string
+  name: string
+  category: CfCategory
+  amount_agorot: number | string
+  includes_vat: boolean
+  frequency: CfFrequency
+  day_of_month: number
+  start_month: string // YYYY-MM-01
+  end_month: string | null
+  installments_count: number | null
+  review_note: string | null
+  active: boolean
+}
+export type CfSettings = {
+  vat_rate_bp: number
+  advance_tax_rate_bp: number
+  tax_payment_day: number
+  salary_payment_day: number
+  include_overdue_in_current_month: boolean
+  include_planned_not_invoiced: boolean
+}
+export const DEFAULT_SETTINGS: CfSettings = {
+  vat_rate_bp: 1800, advance_tax_rate_bp: 1100, tax_payment_day: 15, salary_payment_day: 9,
+  include_overdue_in_current_month: true, include_planned_not_invoiced: true,
+}
+export type CfBalance = { id: string; as_of: string; amount_agorot: number | string; note: string | null; created_at?: string | null }
+export type CfEvent = {
+  id: string
+  transaction_id: string
+  amount: number | string
+  status: 'pending' | 'to_bill' | 'billed' | 'paid' | 'cancelled'
+  description: string | null
+  invoice_number: string | null
+  invoice_date: string | null
+  due_date: string | null
+  billing_date: string | null
+  payment_date: string | null
+}
+export type CfDeal = {
+  id: string
+  client_id: string | null
+  client_name: string
+  net_invoice_amount: number | string | null
+  placement_status?: string | null
+  needs_approval?: boolean | null
+  approved_at?: string | null
+  position_name?: string | null
+  candidate_name?: string | null
+}
+export type CfClient = { id: string; name: string; payment_terms: string | null }
+/** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
+export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
+
+// ── output types ────────────────────────────────────────────────────────────
+export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance'
+export type CfLine = {
+  id: string
+  kind: CfLineKind
+  /** when the money moves */
+  date: string
+  /** agorot, signed in its own direction: an inflow > 0 is money in, an outflow > 0 is money out (a VAT refund is < 0) */
+  amount: number
+  /** before VAT (inflows only) */
+  net?: number
+  /** client / expense / employee */
+  label: string
+  desc?: string | null
+  dealId?: string | null
+  clientId?: string | null
+  invoice?: string | null
+  /** outflow group: an expense category (bonus → payroll, VAT / מקדמות → taxes) */
+  category?: CfCategory
+  /** the row an outflow line belongs to inside its category (expense id, 'bonus:<name>', 'vat', 'advance') */
+  itemKey?: string
+  flag?: string | null
+  /** expense lines: the amount includes deductible input VAT */
+  vatIncluded?: boolean
+  /** the work month a tax / bonus line is computed from */
+  forMonth?: string
+}
+export type CfMonth = {
+  key: string
+  label: string
+  opening: number
+  invoiced: CfLine[]
+  overdue: CfLine[]
+  planned: CfLine[]
+  inflow: number
+  /** every outflow line of the month (expenses, bonuses, VAT, מקדמות) */
+  out: CfLine[]
+  outflow: number
+  closing: number
+  negative: boolean
+  lowBalance: boolean
+}
+export type CfResult = {
+  today: string
+  months: CfMonth[]
+  balance: CfBalance | null
+  noBalance: boolean
+  /** flows between the balance date (exclusive) and today (inclusive) — signed: + in, − out */
+  carried: CfLine[]
+  carriedNet: number
+  /** every overdue invoice (listed even when the toggle keeps them out of the month) */
+  overdueAll: CfLine[]
+  /** money with no date: invoices without due_date, planned events without a planned date, deal remainders */
+  unplaced: CfLine[]
+  /** item rows of each category: itemKey → label (ordered as first seen; expenses in table order) */
+  items: { category: CfCategory; itemKey: string; label: string; reviewNote?: string | null; expenseId?: string }[]
+}
+
+// ── month / date helpers (string math only) ────────────────────────────────
+export const monthIdx = (ym: string) => Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1
+export const idxMonth = (i: number) => `${Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`
+export const addMonths = (ym: string, n: number) => idxMonth(monthIdx(ym) + n)
+export const daysInMonth = (ym: string) => {
+  const y = Number(ym.slice(0, 4)), m = Number(ym.slice(5, 7))
+  if (m === 2) return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28
+  return [4, 6, 9, 11].includes(m) ? 30 : 31
+}
+/** The day-of-month of `ym`, clamped to its last day (a 31 in February is the 28th/29th). */
+export const dateIn = (ym: string, day: number) => `${ym}-${String(Math.min(Math.max(1, day), daysInMonth(ym))).padStart(2, '0')}`
+
+// ── money helpers ───────────────────────────────────────────────────────────
+/** amount before VAT → amount charged incl. VAT (agorot, one rounding). */
+export const grossOf = (netAgorot: number, vatBp: number) => Math.round((netAgorot * (10000 + vatBp)) / 10000)
+/** VAT contained in an amount that includes VAT: round(amount × 18 / 118). */
+export const vatInside = (grossAgorot: number, vatBp: number) => Math.round((grossAgorot * vatBp) / (10000 + vatBp))
+
+// ── expenses ────────────────────────────────────────────────────────────────
+export type Occurrence = { date: string; amount: number; n?: number; of?: number }
+
+/** Every occurrence of an expense in the months [fromYm, toYm] (inclusive). Inactive → none. */
+export function expandExpense(e: CfExpense, fromYm: string, toYm: string): Occurrence[] {
+  if (!e.active) return []
+  const total = Math.round(Number(e.amount_agorot) || 0)
+  const start = e.start_month.slice(0, 7)
+  const endIdx = e.end_month ? monthIdx(e.end_month.slice(0, 7)) : Infinity
+  const lo = monthIdx(fromYm), hi = monthIdx(toYm)
+  const out: Occurrence[] = []
+  const push = (i: number, amount: number, n?: number, of?: number) => {
+    if (i < lo || i > hi || i > endIdx) return
+    out.push({ date: dateIn(idxMonth(i), e.day_of_month), amount, ...(n ? { n, of } : {}) })
+  }
+  const s = monthIdx(start)
+  if (e.frequency === 'one_time') { push(s, total); return out }
+  if (e.frequency === 'installments') {
+    const count = Math.max(1, Number(e.installments_count) || 1)
+    const each = Math.floor(total / count)
+    for (let k = 0; k < count; k++) push(s + k, k === count - 1 ? total - each * (count - 1) : each, k + 1, count)
+    return out
+  }
+  const step = STEP[e.frequency]
+  const first = s >= lo ? s : s + Math.ceil((lo - s) / step) * step
+  for (let i = first; i <= hi && i <= endIdx; i += step) push(i, total)
+  return out
+}
+
+/** Monthly-equivalent of an expense (agorot): monthly as is, bimonthly ÷ 2, quarterly ÷ 3, annual ÷ 12, installments ÷ 1 per month while running, one-time 0. */
+export function monthlyEquivalent(e: Pick<CfExpense, 'amount_agorot' | 'frequency' | 'installments_count'>): number {
+  const a = Number(e.amount_agorot) || 0
+  switch (e.frequency) {
+    case 'monthly': return a
+    case 'bimonthly': return Math.round(a / 2)
+    case 'quarterly': return Math.round(a / 3)
+    case 'annual': return Math.round(a / 12)
+    case 'installments': return Math.round(a / Math.max(1, Number(e.installments_count) || 1))
+    default: return 0
+  }
+}
+
+/** An expense is "used" once one of its occurrences fell on or before today — it can then only be deactivated, never deleted. */
+export function expenseUsed(e: CfExpense, today: string): boolean {
+  const occ = expandExpense({ ...e, active: true }, e.start_month.slice(0, 7), today.slice(0, 7))
+  return occ.some((o) => o.date <= today)
+}
+
+// ── bonus input (the /bonuses engine, unchanged) ───────────────────────────
+/**
+ * Bonus per employee per work month from bonus.ts (buildBonusLedger — the same engine as /bonuses).
+ * Past work months = the actual bonus; the current and later months = the תחזית (forecast = actual + expected).
+ */
+export function bonusInputs(
+  profiles: { full_name: string | null; bonus_model: { tiers?: BonusTier[] } | null }[],
+  events: BonusEvent[],
+  todayKey: string,
+  fromYm: string,
+  toYm: string,
+): CfBonus[] {
+  const out: CfBonus[] = []
+  for (const p of profiles) {
+    const tiers = p.bonus_model?.tiers ?? []
+    if (!p.full_name || tiers.length === 0) continue
+    const mine = events.filter((e) => normalizeLead(e.service_lead) === normalizeLead(p.full_name))
+    const ledger = buildBonusLedger(mine, tiers, todayKey)
+    for (let i = monthIdx(fromYm); i <= monthIdx(toYm); i++) {
+      const ym = idxMonth(i)
+      const m = ledger.get(ym)
+      if (!m) continue
+      const forecast = ym >= todayKey
+      const amount = toAgorot(forecast ? m.forecastBonus : m.actualBonus)
+      if (amount > 0) out.push({ employee: p.full_name, month: ym, amount, forecast })
+    }
+  }
+  return out
+}
+
+// ── the engine ──────────────────────────────────────────────────────────────
+export type CfInput = {
+  today: string
+  settings: CfSettings
+  expenses: CfExpense[]
+  balances: CfBalance[]
+  events: CfEvent[]
+  deals: CfDeal[]
+  clients: CfClient[]
+  bonuses: CfBonus[]
+  includePrivate: boolean
+  includeOverdue: boolean
+  includePlanned: boolean
+  horizon?: number
+}
+
+/** The latest bank-balance entry: by as_of, then by created_at. */
+export function latestBalance(balances: CfBalance[]): CfBalance | null {
+  let best: CfBalance | null = null
+  for (const b of balances) {
+    if (!best || b.as_of > best.as_of || (b.as_of === best.as_of && (b.created_at ?? '') > (best.created_at ?? ''))) best = b
+  }
+  return best
+}
+
+export function buildCashflow(input: CfInput): CfResult {
+  const { today, settings, events, deals, clients, bonuses } = input
+  const horizon = input.horizon ?? 12
+  const vat = settings.vat_rate_bp
+  const ym0 = today.slice(0, 7)
+  const keys = Array.from({ length: horizon }, (_, k) => addMonths(ym0, k))
+  const lastYm = keys[keys.length - 1]
+  const balance = latestBalance(input.balances)
+  const anchor = balance && balance.as_of < today ? balance.as_of : null // flows in (anchor, today] are carried
+  const anchorYm = anchor ? anchor.slice(0, 7) : ym0
+  // First work month whose taxes / bonus can be PAID inside the window we look at (anchor month or the current month).
+  const firstWorkYm = addMonths(anchorYm < ym0 ? anchorYm : ym0, -1)
+
+  const dealById = new Map(deals.map((d) => [d.id, d]))
+  const clientById = new Map(clients.map((c) => [c.id, c]))
+  const approved = (d: CfDeal | undefined) => !!d && (!d.needs_approval || d.approved_at != null)
+  const what = (d: CfDeal | undefined) => (d ? [d.position_name, d.candidate_name].filter(Boolean).join(' · ') : '')
+
+  // ── inflows ──
+  const invoicedAll: CfLine[] = [], overdueAll: CfLine[] = [], plannedAll: CfLine[] = [], unplaced: CfLine[] = []
+  const evLine = (e: CfEvent, kind: CfLineKind, date: string, extra: Partial<CfLine> = {}): CfLine => {
+    const d = dealById.get(e.transaction_id)
+    const net = toAgorot(e.amount)
+    return {
+      id: `${kind}:${e.id}`, kind, date, amount: grossOf(net, vat), net,
+      label: d?.client_name ?? 'לקוח לא ידוע', desc: [e.description, what(d)].filter(Boolean).join(' · ') || null,
+      dealId: e.transaction_id, clientId: d?.client_id ?? null, invoice: e.invoice_number, ...extra,
+    }
+  }
+  const eventsByDeal = new Map<string, CfEvent[]>()
+  for (const e of events) {
+    const l = eventsByDeal.get(e.transaction_id) ?? []; l.push(e); eventsByDeal.set(e.transaction_id, l)
+    if (e.status === 'cancelled') continue
+    const hasInvoice = !!(e.invoice_number ?? '').trim()
+    if (e.status === 'billed' && hasInvoice) {
+      const due = e.due_date?.slice(0, 10) ?? null
+      if (!due) unplaced.push(evLine(e, 'invoiced', today, { flag: 'ללא תאריך תשלום צפוי' }))
+      else if (due < today) overdueAll.push(evLine(e, 'overdue', due, { flag: 'באיחור' }))
+      else invoicedAll.push(evLine(e, 'invoiced', due))
+      continue
+    }
+    if (e.status === 'pending' || e.status === 'to_bill') {
+      if (hasInvoice) continue // defensive: a number without status billed is not a forecast
+      const d = dealById.get(e.transaction_id)
+      if (!approved(d) || isFallenDeal(d)) continue
+      if (!isPlannedNotBilledBy(e, '9999-12-31')) {
+        unplaced.push(evLine(e, 'planned', today, { flag: 'ללא תאריך חיוב מתוכנן' }))
+        continue
+      }
+      const invoiceOn = e.billing_date!.slice(0, 10) > today ? e.billing_date!.slice(0, 10) : today
+      const terms = d?.client_id ? clientById.get(d.client_id)?.payment_terms ?? null : null
+      const spec = parsePaymentTermSpec(terms)
+      const due = spec ? calculateTaxInvoiceDate(invoiceOn, spec) : null
+      plannedAll.push(evLine(e, 'planned', due ?? invoiceOn, {
+        flag: due ? null : 'ללא תנאי תשלום — שובץ בחודש החיוב המתוכנן',
+        desc: [e.description, what(d), `חיוב מתוכנן ${dmy(e.billing_date!)}`].filter(Boolean).join(' · '),
+      }))
+    }
+  }
+  for (const d of deals) {
+    if (!approved(d)) continue
+    const rem = ungeneratedRemainderAgorot(d, eventsByDeal.get(d.id) ?? [])
+    if (rem <= 0) continue
+    unplaced.push({
+      id: `rem:${d.id}`, kind: 'planned', date: today, amount: grossOf(rem, vat), net: rem, label: d.client_name,
+      desc: ['יתרה שטרם נוצר לה חיוב', what(d)].filter(Boolean).join(' · '), dealId: d.id, clientId: d.client_id,
+      flag: 'ללא מועד חיוב — לא שובץ',
+    })
+  }
+
+  const inMonth = (l: CfLine, ym: string) => l.date.slice(0, 7) === ym
+  const monthInflows = (ym: string) => {
+    const isFirst = ym === ym0
+    const invoiced = invoicedAll.filter((l) => inMonth(l, ym))
+    const overdue = isFirst && input.includeOverdue ? overdueAll.map((l) => ({ ...l, date: today })) : []
+    const planned = input.includePlanned ? plannedAll.filter((l) => inMonth(l, ym)) : []
+    return { invoiced, overdue, planned }
+  }
+
+  // ── actual collections (gross) ──
+  const collected: CfLine[] = events
+    .filter((e) => e.status === 'paid' && !!e.payment_date)
+    .map((e) => evLine(e, 'collected', e.payment_date!.slice(0, 10), { flag: null }))
+
+  // ── expenses ──
+  const exps = input.expenses.filter((e) => e.active && (input.includePrivate || e.category !== 'private'))
+  const items: CfResult['items'] = []
+  const expLines: CfLine[] = []
+  const occFrom = addMonths(firstWorkYm, 0)
+  for (const e of exps) {
+    items.push({ category: e.category, itemKey: e.id, label: e.name, reviewNote: e.review_note, expenseId: e.id })
+    for (const o of expandExpense(e, occFrom, lastYm)) {
+      expLines.push({
+        id: `exp:${e.id}:${o.date}`, kind: 'expense', date: o.date, amount: o.amount, label: e.name,
+        desc: [CATEGORY_LABEL[e.category], FREQUENCY_LABEL[e.frequency], o.n ? `תשלום ${o.n} מתוך ${o.of}` : null,
+          e.includes_vat ? 'כולל מע"מ' : null].filter(Boolean).join(' · '),
+        category: e.category, itemKey: e.id, flag: e.review_note ? 'לבדיקה' : null,
+        vatIncluded: e.includes_vat,
+      })
+    }
+  }
+  const inputVatOf = (ym: string) => expLines.filter((l) => inMonth(l, ym) && l.vatIncluded).reduce((s, l) => s + vatInside(l.amount, vat), 0)
+
+  // ── bonus payments (work month W → salary day of W+1) ──
+  const bonusLines: CfLine[] = []
+  const bonusNames = new Set<string>()
+  for (const b of bonuses) {
+    const payYm = addMonths(b.month, 1)
+    if (monthIdx(payYm) < monthIdx(firstWorkYm) || monthIdx(payYm) > monthIdx(lastYm)) continue
+    bonusNames.add(b.employee)
+    bonusLines.push({
+      id: `bonus:${b.employee}:${b.month}`, kind: 'bonus', date: dateIn(payYm, settings.salary_payment_day), amount: b.amount,
+      label: `בונוס ${b.employee}`, desc: `בונוס ${cfMonthLabel(b.month)}${b.forecast ? ' · תחזית' : ' · בפועל'}`,
+      category: 'payroll', itemKey: `bonus:${b.employee}`, forMonth: b.month, flag: b.forecast ? 'תחזית' : null,
+    })
+  }
+  for (const n of bonusNames) items.push({ category: 'payroll', itemKey: `bonus:${n}`, label: `בונוס ${n}` })
+
+  // ── taxes: work month W → paid on the tax day of W+1 ──
+  const collectedIn = (ym: string): { gross: number; lines: number } => {
+    let gross = 0, n = 0
+    if (ym <= ym0) for (const l of collected) if (inMonth(l, ym)) { gross += l.amount; n++ }
+    if (ym >= ym0) {
+      const f = monthInflows(ym)
+      for (const l of [...f.invoiced, ...f.overdue, ...f.planned]) { gross += l.amount; n++ }
+    }
+    return { gross, lines: n }
+  }
+  const taxLines: CfLine[] = []
+  for (let i = monthIdx(firstWorkYm); i <= monthIdx(addMonths(lastYm, -1)); i++) {
+    const w = idxMonth(i)
+    const payDate = dateIn(addMonths(w, 1), settings.tax_payment_day)
+    const { gross } = collectedIn(w)
+    const outVat = vatInside(gross, vat)
+    const inVat = inputVatOf(w)
+    const vatDue = outVat - inVat
+    const before = gross - outVat
+    const adv = Math.round((before * settings.advance_tax_rate_bp) / 10000)
+    const src = w < ym0 ? 'גבייה בפועל' : w === ym0 ? 'גבייה בפועל עד היום + צפי לשאר החודש' : 'צפי גבייה'
+    taxLines.push({
+      id: `vat:${w}`, kind: 'vat', date: payDate, amount: vatDue, label: vatDue < 0 ? 'החזר מע"מ' : 'מע"מ',
+      desc: `מע"מ ${cfMonthLabel(w)}: עסקאות ${fmtAg(outVat)} − תשומות ${fmtAg(inVat)} (${src})`,
+      category: 'taxes', itemKey: 'vat', forMonth: w, flag: vatDue < 0 ? 'החזר' : null,
+    })
+    taxLines.push({
+      id: `advance:${w}`, kind: 'advance', date: payDate, amount: adv, label: 'מקדמות מס הכנסה',
+      desc: `מקדמות ${cfMonthLabel(w)}: ${settings.advance_tax_rate_bp / 100}% × ${fmtAg(before)} מחזור לפני מע"מ (${src})`,
+      category: 'taxes', itemKey: 'advance', forMonth: w,
+    })
+  }
+  items.push({ category: 'taxes', itemKey: 'vat', label: 'מע"מ' }, { category: 'taxes', itemKey: 'advance', label: 'מקדמות מס הכנסה' })
+
+  const allOut = [...expLines, ...bonusLines, ...taxLines]
+
+  // ── carry forward: (anchor, today] ──
+  const carried: CfLine[] = []
+  if (anchor) {
+    for (const l of collected) if (l.date > anchor && l.date <= today) carried.push(l)
+    for (const l of allOut) if (l.date > anchor && l.date <= today) carried.push({ ...l, amount: -l.amount })
+  }
+  carried.sort((a, b) => a.date.localeCompare(b.date))
+  const carriedNet = carried.reduce((s, l) => s + l.amount, 0)
+
+  // ── months ──
+  const months: CfMonth[] = []
+  let opening = balance ? Math.round(Number(balance.amount_agorot) || 0) + carriedNet : 0
+  for (const ym of keys) {
+    const f = monthInflows(ym)
+    const out = allOut.filter((l) => inMonth(l, ym) && (ym !== ym0 || l.date > today)).sort((a, b) => a.date.localeCompare(b.date))
+    const inflow = [...f.invoiced, ...f.overdue, ...f.planned].reduce((s, l) => s + l.amount, 0)
+    const outflow = out.reduce((s, l) => s + l.amount, 0)
+    const closing = opening + inflow - outflow
+    months.push({
+      key: ym, label: cfMonthLabel(ym), opening, ...f, inflow, out, outflow, closing,
+      negative: closing < 0, lowBalance: false,
+    })
+    opening = closing
+  }
+  for (let k = 0; k < months.length - 1; k++) months[k].lowBalance = months[k].closing < months[k + 1].outflow
+
+  return {
+    today, months, balance, noBalance: !balance, carried, carriedNet,
+    overdueAll: overdueAll.map((l) => ({ ...l })), unplaced, items,
+  }
+}
+
+/** Σ amount of a month's outflow lines of one category / item. */
+export const sumOut = (m: CfMonth, pred: (l: CfLine) => boolean) => m.out.filter(pred).reduce((s, l) => s + l.amount, 0)
+
+function dmy(iso: string) { return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` }
+const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
+const ILS2 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
+/** ₪ display of agorot: whole shekels when round, agorot otherwise. */
+export const fmtAg = (ag: number) => (ag % 100 === 0 ? ILS0 : ILS2).format(ag / 100)
+
+/**
+ * A typed shekel amount ("1,234.56", "₪ 500", "-12.5") → integer agorot WITHOUT floating point; null when invalid.
+ * At most 2 decimals. `allowNegative` for a bank balance (an overdraft).
+ */
+export function parseShekelsToAgorot(input: string, allowNegative = false): number | null {
+  const s = String(input ?? '').replace(/[₪,\s‏‎]/g, '')
+  const m = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(s)
+  if (!m) return null
+  if (m[1] && !allowNegative) return null
+  const ag = Number(m[2]) * 100 + Number((m[3] ?? '').padEnd(2, '0') || '0')
+  if (!Number.isSafeInteger(ag)) return null
+  return m[1] ? -ag : ag
+}
+/** agorot → an editable shekel string ("1234.5" → "1234.50"; whole → "1234"). */
+export const agorotToInput = (ag: number) => {
+  const neg = ag < 0, a = Math.abs(ag)
+  const whole = Math.floor(a / 100), frac = a % 100
+  return `${neg ? '-' : ''}${whole}${frac ? '.' + String(frac).padStart(2, '0') : ''}`
+}

@@ -42,6 +42,8 @@ export type DrillItem = {
   text?: string | null
   /** per-row action cell (the shared "הפק" component) */
   action?: ReactNode
+  /** Repair 62: the 'client' cell is not a client (an expense, a tax, a bonus) → plain text, no /clients link */
+  plainClient?: boolean
 }
 
 export type DrillColumnKey = 'client' | 'desc' | 'invoice' | 'due' | 'late' | 'planned' | 'paid' | 'date' | 'text' | 'amount' | 'amount2' | 'action'
@@ -140,7 +142,7 @@ export default function DrillDownDialog({
   const renderCell = (c: DrillColumn, i: DrillItem) => {
     switch (c.key) {
       case 'client':
-        if (readOnly) return <span className="font-medium" data-testid="drill-client-text">{i.client}</span>
+        if (readOnly || i.plainClient) return <span className="font-medium" data-testid="drill-client-text">{i.client}</span>
         return (
           <div className="min-w-0">
             <Link to={`/clients?q=${encodeURIComponent(i.client)}`} onClick={onClose} className="font-medium text-purple-700 hover:underline" data-testid="drill-client-link">{i.client}</Link>

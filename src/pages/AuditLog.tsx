@@ -42,6 +42,9 @@ const ENTITY_OPTIONS = [
   { value: 'attendance_absences', label: 'היעדרויות' },
   { value: 'attendance_month_approvals', label: 'אישורי דוח נוכחות' },
   { value: 'attendance_log', label: 'דיווחי נוכחות (קישור מילוי)' },
+  { value: 'cashflow_expenses', label: 'הוצאות (תזרים)' },
+  { value: 'cashflow_bank_balances', label: 'יתרות בנק (תזרים)' },
+  { value: 'cashflow_settings', label: 'הגדרות תזרים' },
 ]
 const ACTION_BADGE = {
   insert: { label: 'נוצר', cls: 'text-green-700 border-green-400' },

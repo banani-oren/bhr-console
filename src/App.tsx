@@ -14,6 +14,7 @@ import AuditLog from '@/pages/AuditLog'
 import Services from '@/pages/Services'
 import Suppliers from '@/pages/Suppliers'
 import BillingReports from '@/pages/BillingReports'
+import Cashflow from '@/pages/Cashflow'
 import Reports from '@/pages/Reports'
 import Bonuses from '@/pages/Bonuses'
 import Attendance from '@/pages/Attendance'
@@ -156,6 +157,15 @@ function Console() {
               element={
                 <RequireRole allow={['admin', 'administration']}>
                   <BillingReports />
+                </RequireRole>
+              }
+            />
+            {/* Repair 62: תזרים — admin only, desktop only (RequireRole sends any phone to /m) */}
+            <Route
+              path="/cashflow"
+              element={
+                <RequireRole allow={['admin']}>
+                  <Cashflow />
                 </RequireRole>
               }
             />
