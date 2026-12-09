@@ -46,7 +46,6 @@ import {
   SelectTrigger,
 } from '@/components/ui/select'
 import {
-  Table,
   TableBody,
   TableCell,
   TableHead,
@@ -117,22 +116,101 @@ const formatCurrency = (n: number | null | undefined) => {
   return new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 }).format(n)
 }
 
-// Repair 29 column-fit (13 columns since Repair 36): compact cells so all columns fit at 1440px (content
-// ≈ 1136px beside the w-64 sidebar). Below that the table scrolls inside its card;
-// the checkbox + לקוח columns are sticky on the right (RTL) with opaque backgrounds.
-const CELL = 'px-1.5 py-1.5 align-middle'
-// Headers wrap to two lines (text unchanged, only wrapped), bottom-aligned, right-aligned.
-const HEAD = 'px-1.5 whitespace-normal leading-tight h-auto py-2 align-bottom text-right'
-// Column widths: dates sized to dd/MM/yy or a dd/MM/yyyy input, document numbers to ~8 digits;
-// the space freed goes to לקוח.
-const W_DATE = 'w-[4.25rem] min-w-[4.25rem] max-w-[4.25rem]'
-const W_DATE_INPUT = 'w-[7.5rem] min-w-[7.5rem]'
-const W_DOC = 'w-[5.25rem] min-w-[5.25rem] max-w-[5.25rem]'
-// Repair 36: the narrow "נשלח ללקוח" checkbox column.
-const W_SENT = 'w-14 min-w-14 max-w-14'
-const STICKY_CHK = 'sticky right-0 z-10 w-8 min-w-8'
-const STICKY_CLIENT = 'sticky right-8 z-10 w-[7.5rem] min-w-[7.5rem] max-w-[7.5rem]'
-const stickyBg = (selected: boolean) => (selected ? 'bg-purple-50' : 'bg-background group-hover:bg-purple-50')
+// Repair 57 layout (replaces the Repair 29/30/36 width rules): a FIXED table layout with an explicit <colgroup>, so widths
+// are deliberate and never depend on content. Two width sets: compact below 1700px (all 13 columns fit at 1440 —
+// ≈ 1120px beside the w-64 sidebar — with תיאור ≥ ~7rem) and roomy from 1700px (Oren works at ~1900). תיאור has no
+// width: it takes whatever is left; free space therefore goes to תיאור (and, in the roomy set, to לקוח).
+// The table wrapper is the table's own scroll area (max height ≈ the viewport below the filters): the header row is
+// sticky at its top and the totals row at its bottom. Below ~1430px it also scrolls sideways (min width 69rem) with
+// checkbox + לקוח sticky on the right (RTL). (Sticking to the PAGE is not possible: Layout's <main> is overflow-y-auto
+// but never scrolls itself — the document does.)
+const COLS: { key: string; cls?: string }[] = [
+  { key: 'chk', cls: 'w-9' },                                           // ☐ 2.25rem (fixed: the sticky offset below)
+  { key: 'client', cls: 'w-[6.75rem] min-[1700px]:w-40' },                     // לקוח 7 → 10rem
+  { key: 'service', cls: 'w-20 min-[1700px]:w-[5.5rem]' },       // שירות
+  { key: 'description' },                                              // תיאור — flexible
+  { key: 'amount', cls: 'w-20 min-[1700px]:w-[6.5rem]' },               // סכום
+  { key: 'status', cls: 'w-20' },                                       // סטטוס — chip only
+  { key: 'billing_date', cls: 'w-[4.5rem] min-[1700px]:w-[5.5rem]' },   // תאריך חיוב מתוכנן
+  { key: 'invoice', cls: 'w-32 min-[1700px]:w-[8.5rem]' },              // מספר חשבון עסקה (+ one row of 24px icons)
+  { key: 'invoice_date', cls: 'w-[5.25rem] min-[1700px]:w-[6.5rem]' },  // תאריך הפקה
+  { key: 'sent', cls: 'w-14 min-[1700px]:w-16' },                        // נשלח ללקוח
+  { key: 'due_date', cls: 'w-[4.75rem] min-[1700px]:w-[5.5rem]' },      // תאריך תשלום צפוי
+  { key: 'receipt', cls: 'w-28 min-[1700px]:w-[7.5rem]' },              // מספר חשבונית מס קבלה
+  { key: 'payment_date', cls: 'w-[5.75rem] min-[1700px]:w-[7.5rem]' },  // תאריך תשלום (incl. the card-edge breathing room)
+]
+// One padding + one vertical alignment for every cell; the outer edge cells get extra room from the card edge.
+const CELL = 'px-1.5 py-2 align-middle whitespace-normal'
+const CELL_DOC = 'px-1 py-2 align-middle whitespace-normal' // the two document cells: room for 5 × 24px icons
+const CELL_EDGE = 'pl-4' // last column (left edge in RTL)
+// Headers wrap to two lines (text unchanged, only wrapped), bottom-aligned, right-aligned; tinted + sticky (see above).
+const HEAD = 'px-1.5 whitespace-normal leading-tight h-auto py-2 align-bottom text-right bg-purple-50 sticky top-0 z-20'
+const STICKY_CHK = 'sticky right-0 z-10'
+const STICKY_CLIENT = 'sticky right-9 z-10'
+const STICKY_HEAD = 'sticky z-30' // header cells that are also sticky on the right
+const stickyBg = (selected: boolean) => (selected ? 'bg-purple-50' : 'bg-background group-hover:bg-purple-50/60')
+const ROW = 'group h-[4.25rem] border-b border-gray-100 hover:bg-purple-50/40'
+const EMPTY_DASH = <span className="text-muted-foreground/60">—</span>
+
+// Repair 57: compact inline inputs. Empty + editable = a quiet dashed box with "—"; filled = a subtle border; disabled
+// empty = just "—". Behaviour (value / onChange / onBlur save, disabled, title) is exactly what the caller passes.
+const inlineInputCls = (empty: boolean, disabled: boolean) => cn(
+  'h-8 w-full px-1.5 text-xs tabular-nums shadow-none placeholder:text-muted-foreground/60',
+  empty ? 'border-dashed border-gray-200 bg-transparent' : 'border-gray-200 bg-white',
+  disabled && empty && 'border-transparent',
+  !disabled && 'hover:border-purple-300',
+)
+
+/**
+ * Repair 57: a date input that SHOWS dd/MM/yy (or a quiet "—") and turns into the same native date input on focus.
+ * The real <input type="date"> is always there (transparent while not focused) so a click / Tab focuses it exactly as
+ * before; while focused it widens to the full dd/mm/yyyy editor (7.5rem, anchored to the cell's left edge so it never
+ * leaves the table). value / onChange / onBlur are untouched — every validation, autosave and rollback stays the caller's.
+ */
+function InlineDate({ value, onChange, onBlur, disabled, title, label, testId }: {
+  label: string
+  value: string
+  onChange: (v: string) => void
+  onBlur: () => void
+  disabled: boolean
+  title?: string
+  testId: string
+}) {
+  const [editing, setEditing] = useState(false)
+  const shown = value ? formatDate(value) : ''
+  return (
+    <div className="relative h-8 w-full" title={title} data-testid={testId}>
+      <div
+        aria-hidden
+        dir="ltr"
+        className={cn(
+          'flex h-8 w-full items-center justify-end rounded-md border px-1.5 text-xs tabular-nums',
+          shown ? 'border-gray-200 bg-white text-foreground' : 'border-dashed border-gray-200 text-muted-foreground/60',
+          disabled && (shown ? 'border-transparent bg-transparent text-muted-foreground' : 'border-transparent'),
+          editing && 'invisible',
+        )}
+        data-testid={testId + '-display'}
+      >
+        {shown || '—'}
+      </div>
+      <DateInput
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onFocus={() => setEditing(true)}
+        onBlur={() => { setEditing(false); onBlur() }}
+        disabled={disabled}
+        title={title}
+        aria-label={label}
+        data-testid={testId + '-input'}
+        className={cn(
+          'absolute left-0 top-0 h-8 min-w-0 px-1 text-xs',
+          editing ? 'z-20 w-[7.5rem] bg-white opacity-100 shadow-sm' : 'w-full cursor-pointer opacity-0 disabled:opacity-0',
+          disabled && 'cursor-default',
+        )}
+      />
+    </div>
+  )
+}
 
 export default function BillingReports() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -623,10 +701,14 @@ export default function BillingReports() {
         ) : rowCount === 0 ? (
           <div className="p-8 text-center text-muted-foreground">אין חיובים להצגה</div>
         ) : (
-          <Table className="text-sm">
+          <div data-slot="table-container" className="relative w-full overflow-auto max-h-[max(24rem,calc(100dvh-15rem))]" data-testid="billing-table-wrap">
+          <table data-slot="table" className="w-full min-w-[69rem] table-fixed caption-bottom text-sm" data-testid="billing-table">
+            <colgroup>
+              {COLS.map((c) => <col key={c.key} className={c.cls} />)}
+            </colgroup>
             <TableHeader>
-              <TableRow className="bg-purple-50">
-                <TableHead className={cn(HEAD, 'text-center', STICKY_CHK, 'bg-purple-50')}>
+              <TableRow className="hover:bg-transparent border-purple-100">
+                <TableHead className={cn(HEAD, 'text-center', STICKY_CHK, STICKY_HEAD, 'right-0')}>
                   <input
                     type="checkbox"
                     aria-label="בחר הכל"
@@ -634,12 +716,12 @@ export default function BillingReports() {
                     onChange={toggleSelectAll}
                   />
                 </TableHead>
-                <SortableHead col="client_name" label="לקוח" sort={sort} onToggle={toggleSort} className={cn(HEAD, STICKY_CLIENT, 'bg-purple-50')} />
+                <SortableHead col="client_name" label="לקוח" sort={sort} onToggle={toggleSort} className={cn(HEAD, STICKY_CLIENT, STICKY_HEAD, 'right-9')} />
                 <TableHead className={cn(HEAD, 'text-purple-800')}>שירות</TableHead>
                 <SortableHead col="description" label="תיאור" sort={sort} onToggle={toggleSort} className={HEAD} />
                 <SortableHead col="amount" label="סכום" sort={sort} onToggle={toggleSort} className={HEAD} />
-                <TableHead className={cn(HEAD, 'text-right text-purple-800 font-semibold')}>
-                  <span className="inline-flex items-center gap-1">
+                <TableHead className={cn(HEAD, 'text-center text-purple-800 font-semibold')}>
+                  <span className="inline-flex items-center justify-center gap-1">
                     <button
                       type="button"
                       className="inline-flex items-center gap-1 cursor-pointer select-none hover:text-purple-600"
@@ -674,13 +756,13 @@ export default function BillingReports() {
                     </Popover>
                   </span>
                 </TableHead>
-                <SortableHead col="billing_date" label="תאריך חיוב מתוכנן" sort={sort} onToggle={toggleSort} className={cn(HEAD, W_DATE)} />
-                <TableHead className={cn(HEAD, 'text-purple-800', W_DOC)}>מספר חשבון עסקה</TableHead>
-                <SortableHead col="invoice_date" label="תאריך הפקה" sort={sort} onToggle={toggleSort} className={cn(HEAD, W_DATE_INPUT)} />
-                <TableHead className={cn(HEAD, 'text-purple-800', W_SENT)} data-testid="sent-head">נשלח ללקוח</TableHead>
-                <SortableHead col="due_date" label="תאריך תשלום צפוי" sort={sort} onToggle={toggleSort} className={cn(HEAD, W_DATE)} />
-                <TableHead className={cn(HEAD, 'text-purple-800', W_DOC)}>מספר חשבונית מס קבלה</TableHead>
-                <SortableHead col="payment_date" label="תאריך תשלום" sort={sort} onToggle={toggleSort} className={cn(HEAD, W_DATE_INPUT)} />
+                <SortableHead col="billing_date" label="תאריך חיוב מתוכנן" sort={sort} onToggle={toggleSort} className={HEAD} />
+                <TableHead className={cn(HEAD, 'text-purple-800')}>מספר חשבון עסקה</TableHead>
+                <SortableHead col="invoice_date" label="תאריך הפקה" sort={sort} onToggle={toggleSort} className={HEAD} />
+                <TableHead className={cn(HEAD, 'text-center text-purple-800')} data-testid="sent-head">נשלח ללקוח</TableHead>
+                <SortableHead col="due_date" label="תאריך תשלום צפוי" sort={sort} onToggle={toggleSort} className={HEAD} />
+                <TableHead className={cn(HEAD, 'text-purple-800')}>מספר חשבונית מס קבלה</TableHead>
+                <SortableHead col="payment_date" label="תאריך תשלום" sort={sort} onToggle={toggleSort} className={cn(HEAD, CELL_EDGE)} />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -705,34 +787,40 @@ export default function BillingReports() {
                 ),
               )}
             </TableBody>
-          </Table>
-        )}
-
-        {!failed && !loading && rowCount > 0 && (
-          <div className="flex items-center justify-between flex-wrap gap-4 px-4 py-3 border-t bg-purple-50/40 text-sm">
-            <div className="flex items-center gap-4">
-              <span className="text-gray-600">טרם חויב:</span>
-              <span className="font-semibold text-gray-700" data-testid="total-not-billed">{formatCurrency(totals.notBilled)}</span>
-            </div>
-            <div className="flex items-center gap-4">
-              <span className="text-amber-700">ממתין לתשלום:</span>
-              <span className="font-semibold text-amber-700">
-                {formatCurrency(totals.awaitingPayment)}
-                <span className="font-normal text-xs text-muted-foreground mr-1">
-                  (בפירעון {formatCurrency(totals.awaitingNotYetDue)} · <span className="text-red-600">באיחור {formatCurrency(totals.awaitingOverdue)}</span>)
-                </span>
-              </span>
-            </div>
-            <div className="flex items-center gap-4">
-              <span className="text-emerald-700">שולם:</span>
-              <span className="font-semibold text-emerald-700">{formatCurrency(totals.paid)}</span>
-            </div>
-            <div className="flex items-center gap-4 border-r pr-4">
-              <span className="text-muted-foreground">סה&quot;כ:</span>
-              <span className="font-bold" data-testid="total-all">{formatCurrency(totals.total)}</span>
-            </div>
+            {/* Repair 57: the totals footer sits on the table's own columns — סה"כ under סכום, the buckets under the rest. */}
+            <tfoot className="sticky bottom-0 z-20 bg-purple-50 text-sm shadow-[0_-1px_0_0_var(--color-purple-100)]" data-testid="billing-totals">
+              <tr>
+                <td colSpan={4} className={cn(CELL, 'text-left font-medium text-muted-foreground')}>סה&quot;כ:</td>
+                <td className={cn(CELL, 'text-left tabular-nums whitespace-nowrap')} dir="rtl">
+                  <span className="font-bold" data-testid="total-all">{formatCurrency(totals.total)}</span>
+                </td>
+                <td colSpan={8} className={cn(CELL, CELL_EDGE)}>
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="text-gray-600">טרם חויב:</span>
+                      <span className="font-semibold text-gray-700 tabular-nums" data-testid="total-not-billed">{formatCurrency(totals.notBilled)}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-2">
+                      <span className="text-amber-700">ממתין לתשלום:</span>
+                      <span className="font-semibold text-amber-700 tabular-nums">
+                        {formatCurrency(totals.awaitingPayment)}
+                        <span className="font-normal text-xs text-muted-foreground mr-1">
+                          (בפירעון {formatCurrency(totals.awaitingNotYetDue)} · <span className="text-red-600">באיחור {formatCurrency(totals.awaitingOverdue)}</span>)
+                        </span>
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-2">
+                      <span className="text-emerald-700">שולם:</span>
+                      <span className="font-semibold text-emerald-700 tabular-nums">{formatCurrency(totals.paid)}</span>
+                    </span>
+                  </div>
+                </td>
+              </tr>
+            </tfoot>
+          </table>
           </div>
         )}
+
         {!failed && !loading && rowCount > 0 && fallenOnly && (
           <div className="flex items-center gap-8 flex-wrap px-4 py-3 border-t bg-red-50/40 text-sm" data-testid="fallen-totals">
             <div className="flex items-center gap-4">
@@ -782,7 +870,7 @@ function RemainderDashRow({ row, onOpen }: { row: RemainderRow; onOpen: () => vo
   const unapproved = deal.needs_approval && !deal.approved_at
   return (
     <TableRow
-      className="group cursor-pointer hover:bg-purple-50/30"
+      className={cn(ROW, 'cursor-pointer')}
       onClick={onOpen}
       data-testid="remainder-row"
       title="פתח את העסקה — שם ניתן להפיק את החיובים"
@@ -791,19 +879,21 @@ function RemainderDashRow({ row, onOpen }: { row: RemainderRow; onOpen: () => vo
       <TableCell className={cn(CELL, 'font-medium', STICKY_CLIENT, stickyBg(false))}>
         <div className="line-clamp-2 break-words whitespace-normal leading-tight text-purple-700 group-hover:underline" title={deal.client_name}>{deal.client_name}</div>
       </TableCell>
-      <TableCell className={cn(CELL, 'min-w-20 max-w-[5.5rem] whitespace-normal leading-tight')}>{deal.service_type || '—'}</TableCell>
-      <TableCell className={cn(CELL, 'text-xs min-w-28 max-w-40 whitespace-normal leading-tight')}>
+      <TableCell className={cn(CELL, 'text-xs leading-tight')}><div className="line-clamp-2 break-words" title={deal.service_type || undefined}>{deal.service_type || '—'}</div></TableCell>
+      <TableCell className={cn(CELL, 'text-xs leading-tight')}>
         <div className="line-clamp-2" title={row.description}>{row.description}</div>
       </TableCell>
-      <TableCell className={cn(CELL, 'whitespace-nowrap')}>{formatCurrency(fromAgorot(row.amountAgorot))}</TableCell>
-      <TableCell className={CELL}>
-        <Badge variant="outline" className={`${STATUS_BADGE.pending} text-xs whitespace-nowrap`}>טרם חויב</Badge>
-        {unapproved && (
-          <Badge variant="outline" className="mt-1 bg-amber-50 text-amber-700 border-amber-200 text-[10px] whitespace-nowrap">ממתין לאישור</Badge>
-        )}
+      <TableCell className={cn(CELL, 'text-left tabular-nums whitespace-nowrap')}>{formatCurrency(fromAgorot(row.amountAgorot))}</TableCell>
+      <TableCell className={cn(CELL, 'text-center')}>
+        <div className="flex flex-col items-center gap-1">
+          <Badge variant="outline" className={`${STATUS_BADGE.pending} text-xs whitespace-nowrap`}>טרם חויב</Badge>
+          {unapproved && (
+            <Badge variant="outline" className="bg-amber-50 text-amber-700 border-amber-200 text-[10px] whitespace-nowrap">ממתין לאישור</Badge>
+          )}
+        </div>
       </TableCell>
       {Array.from({ length: 7 }).map((_, i) => (
-        <TableCell key={i} className={cn(CELL, 'text-muted-foreground')}>—</TableCell>
+        <TableCell key={i} className={cn(CELL, i === 3 && 'text-center', i === 6 && CELL_EDGE)}>{EMPTY_DASH}</TableCell>
       ))}
     </TableRow>
   )
@@ -885,6 +975,19 @@ function BillingEventDashRow({
 
   const transactionApproved = !event.transactions.needs_approval || !!event.transactions.approved_at
   const awaitingApprovalTitle = transactionApproved ? undefined : 'העסקה ממתינה לאישור — לא ניתן להפיק מסמכים'
+  // Repair 51 "הורד דוח" — Repair 57: an icon in the row's one line of actions (tooltip + aria-label carry the text).
+  const reportBtn = (
+    <Button
+      type="button" size="sm" variant="ghost"
+      disabled={!transactionApproved || busy === 'report'}
+      title={transactionApproved ? 'הורד דוח חיוב ללקוח (PDF)' : awaitingApprovalTitle}
+      aria-label="הורד דוח" data-testid="row-report-download-btn"
+      onClick={() => void downloadRowReport()}
+      className="h-6 w-6 px-0 text-purple-700 hover:bg-purple-50"
+    >
+      <Download className={cn('h-3.5 w-3.5', busy === 'report' && 'animate-pulse')} />
+    </Button>
+  )
 
   // Repair 17: the ONLY status-computation + document-pairing logic lives in
   // buildBillingEventPatch — never set status or a paired date/number here.
@@ -946,7 +1049,7 @@ function BillingEventDashRow({
 
   return (
     <Fragment>
-    <TableRow className={`group hover:bg-purple-50/30 ${selected ? 'bg-purple-50/40' : ''}`}>
+    <TableRow className={cn(ROW, selected && 'bg-purple-50/40')}>
       <TableCell className={cn(CELL, 'text-center', STICKY_CHK, stickyBg(selected))}>
         <input
           type="checkbox"
@@ -974,8 +1077,8 @@ function BillingEventDashRow({
           <span className="line-clamp-2 break-words whitespace-normal leading-tight">{event.transactions.client_name}</span>
         </button>
       </TableCell>
-      <TableCell className={cn(CELL, 'min-w-20 max-w-[5.5rem] whitespace-normal leading-tight')}>{event.transactions.service_type ?? '—'}</TableCell>
-      <TableCell className={cn(CELL, 'text-xs min-w-28 max-w-40 whitespace-normal leading-tight')}>
+      <TableCell className={cn(CELL, 'text-xs leading-tight')}><div className="line-clamp-2 break-words" title={event.transactions.service_type ?? undefined}>{event.transactions.service_type ?? '—'}</div></TableCell>
+      <TableCell className={cn(CELL, 'text-xs leading-tight')}>
         <div className="line-clamp-2" title={event.description ?? undefined}>{event.description ?? '—'}</div>
         {isFallenDeal(event.transactions) && (
           <span className="mt-0.5 inline-block rounded bg-red-50 px-1 text-[10px] leading-4 text-red-700 whitespace-nowrap" data-testid="fallen-chip">
@@ -983,31 +1086,35 @@ function BillingEventDashRow({
           </span>
         )}
       </TableCell>
-      <TableCell className={cn(CELL, 'whitespace-nowrap')}>{formatCurrency(event.amount)}</TableCell>
-      <TableCell className={CELL}>
-        <Badge variant="outline" className={`${STATUS_BADGE[event.status]} text-xs whitespace-nowrap`}>
-          {STATUS_LABEL[event.status]}
-        </Badge>
-        {!transactionApproved && (
-          <Badge variant="outline" className="mt-1 bg-amber-50 text-amber-700 border-amber-200 text-[10px] whitespace-nowrap">ממתין לאישור</Badge>
-        )}
+      <TableCell className={cn(CELL, 'text-left tabular-nums whitespace-nowrap')}>{formatCurrency(event.amount)}</TableCell>
+      <TableCell className={cn(CELL, 'text-center')}>
+        <div className="flex flex-col items-center gap-1">
+          <Badge variant="outline" className={`${STATUS_BADGE[event.status]} text-xs whitespace-nowrap`}>
+            {STATUS_LABEL[event.status]}
+          </Badge>
+          {!transactionApproved && (
+            <Badge variant="outline" className="bg-amber-50 text-amber-700 border-amber-200 text-[10px] whitespace-nowrap">ממתין לאישור</Badge>
+          )}
+        </div>
       </TableCell>
-      <TableCell className={cn(CELL, billingRed ? 'text-red-600 font-medium' : '')}>
-        <DateCell value={event.billing_date} />
+      <TableCell className={cn(CELL, 'tabular-nums', billingRed ? 'text-red-600 font-medium' : '')}>
+        <DateCell value={event.billing_date} empty="—" className={event.billing_date ? undefined : 'text-muted-foreground/60'} />
       </TableCell>
-      <TableCell className={CELL}>
+      <TableCell className={CELL_DOC}>
         <Input
           value={invoice}
           onChange={(e) => setInvoice(e.target.value)}
           onBlur={() => invoice !== (event.invoice_number ?? '') && void saveField('invoice_number', invoice)}
-          className="h-7 w-[4.5rem] px-1.5 text-xs"
+          className={inlineInputCls(!invoice, !transactionApproved)}
+          aria-label="מספר חשבון עסקה"
           disabled={!transactionApproved}
           title={awaitingApprovalTitle ?? (paperless.isAdmin && event.invoice_number && event.paperless_tax_confirm ? `מספר הקצאה: ${event.paperless_tax_confirm}`
             : paperless.isAdmin && event.invoice_number && event.paperless_issue_status === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_tax_confirm) ? MSG_NO_ALLOCATION : undefined)}
           data-allocation={paperless.isAdmin && event.invoice_number ? event.paperless_tax_confirm ?? '' : undefined}
           data-testid="row-invoice-number"
-          placeholder={busy === 'invoice_number' ? 'שומר...' : ''}
+          placeholder={busy === 'invoice_number' ? 'שומר...' : '—'}
         />
+        {paperless.isAdmin ? (
         <PaperlessEventActions
           isAdmin={paperless.isAdmin}
           event={event}
@@ -1019,29 +1126,24 @@ function BillingEventDashRow({
           onError={setRowError}
           reminder={paperless.reminder}
           allocationRow
+          extra={reportBtn}
         />
-        <Button
-          type="button" size="sm" variant="ghost"
-          disabled={!transactionApproved || busy === 'report'}
-          title={transactionApproved ? 'הורד דוח חיוב ללקוח (PDF)' : awaitingApprovalTitle}
-          aria-label="הורד דוח" data-testid="row-report-download-btn"
-          onClick={() => void downloadRowReport()}
-          className="mt-1 h-6 gap-1 px-1.5 text-[11px] text-purple-700 hover:bg-purple-50"
-        >
-          <Download className="h-3.5 w-3.5" />{busy === 'report' ? '…' : 'הורד דוח'}
-        </Button>
+        ) : (
+          <div className="mt-1 flex h-6 items-center" data-testid="row-actions-plain">{reportBtn}</div>
+        )}
       </TableCell>
       <TableCell className={CELL}>
-        <DateInput
+        <InlineDate
           value={invoiceDate}
-          onChange={(e) => setInvoiceDate(e.target.value)}
-          onBlur={() => invoiceDate !== (event.invoice_date ?? '') && void saveField('invoice_date', invoiceDate)}
-          className="h-7 w-[7rem] min-w-0 px-1 text-xs"
+          onChange={setInvoiceDate}
+          onBlur={() => { if (invoiceDate !== (event.invoice_date ?? '')) void saveField('invoice_date', invoiceDate) }}
           disabled={!transactionApproved}
           title={awaitingApprovalTitle}
+          label="תאריך הפקה"
+          testId="row-invoice-date"
         />
       </TableCell>
-      <TableCell className={cn(CELL, 'text-center', W_SENT)} data-testid="sent-cell">
+      <TableCell className={cn(CELL, 'text-center')} data-testid="sent-cell">
         {hasInvoiceNumber ? (
           <span className="inline-flex items-center justify-center gap-1" title={lateSendTitle}>
             <Checkbox
@@ -1054,28 +1156,29 @@ function BillingEventDashRow({
             {lateSend && <span className="inline-block h-2 w-2 rounded-full bg-red-500" data-testid="sent-late-dot" aria-label={lateSendTitle} />}
           </span>
         ) : (
-          <span className="text-muted-foreground" title="יוזן לאחר הפקת חשבון עסקה">—</span>
+          <span className="text-muted-foreground/60" title="יוזן לאחר הפקת חשבון עסקה">—</span>
         )}
       </TableCell>
-      <TableCell className={cn(CELL, dueRed ? 'text-red-600 font-medium' : '')}>
+      <TableCell className={cn(CELL, 'tabular-nums leading-tight', dueRed ? 'text-red-600 font-medium' : '')}>
         <DueDateCell
           dueDate={event.due_date}
           isManual={event.due_date_is_manual}
           hasBasis={!!event.invoice_date}
         />
       </TableCell>
-      <TableCell className={CELL}>
+      <TableCell className={CELL_DOC}>
         <Input
           value={receipt}
           onChange={(e) => setReceipt(e.target.value)}
           onBlur={() => receipt !== (event.receipt_number ?? '') && void saveField('receipt_number', receipt)}
-          className="h-7 w-[4.5rem] px-1.5 text-xs"
+          className={inlineInputCls(!receipt, !transactionApproved || receiptLocked)}
+          aria-label="מספר חשבונית מס קבלה"
           disabled={!transactionApproved || receiptLocked}
           title={awaitingApprovalTitle ?? ([receiptLocked ? RECEIPT_LOCKED_TITLE : null, paperless.isAdmin && event.receipt_number && event.paperless_receipt_tax_confirm ? `מספר הקצאה: ${event.paperless_receipt_tax_confirm}`
             : paperless.isAdmin && event.receipt_number && event.paperless_receipt_status === 'issued' && allocationMissing(toAgorot(event.amount), event.paperless_receipt_tax_confirm) ? MSG_NO_ALLOCATION : null].filter(Boolean).join(' · ') || undefined)}
           data-allocation={paperless.isAdmin && event.receipt_number ? event.paperless_receipt_tax_confirm ?? '' : undefined}
           data-testid="row-receipt-number"
-          placeholder={busy === 'receipt_number' ? 'שומר...' : ''}
+          placeholder={busy === 'receipt_number' ? 'שומר...' : '—'}
         />
         <PaperlessReceiptActions
           role={paperless.role}
@@ -1090,18 +1193,19 @@ function BillingEventDashRow({
           allocationRow
         />
       </TableCell>
-      <TableCell className={CELL}>
-        <DateInput
+      <TableCell className={cn(CELL, CELL_EDGE)}>
+        <InlineDate
           value={paymentDate}
-          onChange={(e) => setPaymentDate(e.target.value)}
+          onChange={setPaymentDate}
           onBlur={() => {
             if (paymentDate === (event.payment_date ?? '')) return
             const opensReceipt = !!paymentDate && opensReceiptDialog(paperless.role, event)
             void saveField('payment_date', paymentDate).then((ok) => { if (ok && opensReceipt) setReceiptSignal((n) => n + 1) })
           }}
-          className="h-7 w-[7rem] min-w-0 px-1 text-xs"
           disabled={!transactionApproved || !paymentDateEditable(event)}
           title={awaitingApprovalTitle ?? paymentDateTitle(event)}
+          label="תאריך תשלום"
+          testId="row-payment-date"
         />
       </TableCell>
     </TableRow>

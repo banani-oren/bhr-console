@@ -143,36 +143,37 @@ export default function PaperlessReceiptActions({
   // Opened by the host after a payment date was saved on a row without a חשבון עסקה number (should not happen — the input
   // is disabled there — but the dialog then says why instead of offering anything).
   const blockedReason = !(event.invoice_number ?? '').trim() ? 'יש להפיק חשבון עסקה תחילה' : null
-  const hasAnything = showIssue || needsCheck || issued || releasable || marker || sentAt || dlgOpen
+  // Repair 57: in the compact table cell the amber marker is a muted SECOND line, not part of the icon row.
+  const hasButtons = showIssue || needsCheck || issued || releasable || (showLabels && marker) || dlgOpen
 
   return (
     <Fragment>
-      {hasAnything && (
-        <div className={cn('flex flex-wrap items-center gap-1', showLabels ? 'mt-2' : 'mt-1')} data-testid="receipt-actions">
+      {hasButtons && (
+        <div className={cn('flex items-center', showLabels ? 'mt-2 flex-wrap gap-1' : 'mt-1 h-6 flex-nowrap gap-0')} data-testid="receipt-actions">
           {needsCheck && (
             <Button type="button" size="sm" variant="outline" onClick={() => { setDlgMode('reconcile'); setDlgOpen(true) }} title="תוצאת ההפקה אינה ודאית — בדוק בפייפרלס" aria-label="בדוק בפייפרלס" data-testid="receipt-reconcile-btn"
-              className={cn(btn, 'border-amber-400 text-amber-800 hover:bg-amber-50')}>
-              <SearchCheck className="h-3 w-3" />בדוק
+              className={cn(btn, 'border-amber-400 text-amber-800 hover:bg-amber-50', !showLabels && 'w-6 px-0')}>
+              <SearchCheck className="h-3.5 w-3.5" />{showLabels && 'בדוק'}
             </Button>
           )}
           {showIssue && (
             <span title={issueTitle} className="inline-block">
               <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setDlgMode('issue'); setDlgOpen(true) }} aria-label="הפק חשבונית מס/קבלה" data-testid="receipt-issue-btn"
-                className={cn(btn, 'border-purple-300 text-purple-700 hover:bg-purple-50')}>
-                <FilePlus className="h-3 w-3" />{showLabels ? 'הפק חשבונית מס/קבלה' : 'הפק'}
+                className={cn(btn, 'border-purple-300 text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
+                <FilePlus className="h-3.5 w-3.5" />{showLabels && 'הפק חשבונית מס/קבלה'}
               </Button>
             </span>
           )}
           {canSend && (
             <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void download()}
-              title="הורד חשבונית מס/קבלה (PDF)" aria-label="הורד חשבונית מס/קבלה (PDF)" data-testid="receipt-pdf-btn" className={cn(btn, 'text-purple-700 hover:bg-purple-50')}>
-              <FileDown className="h-3.5 w-3.5" />PDF
+              title="הורד חשבונית מס/קבלה (PDF)" aria-label="הורד חשבונית מס/קבלה (PDF)" data-testid="receipt-pdf-btn" className={cn(btn, 'text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
+              <FileDown className="h-3.5 w-3.5" />{showLabels && 'PDF'}
             </Button>
           )}
           {pdfMissing && (
             <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void fetchPdf()}
-              title="הורד PDF מפייפרלס — הקובץ לא נשמר בקונסול" aria-label="הורד PDF של חשבונית המס/קבלה מפייפרלס" data-testid="receipt-fetch-pdf-btn" className={cn(btn, 'text-amber-800 hover:bg-amber-50')}>
-              <FileDown className="h-3.5 w-3.5" />{busy === 'fetch' ? '…' : 'הורד'}
+              title="הורד PDF מפייפרלס — הקובץ לא נשמר בקונסול" aria-label="הורד PDF של חשבונית המס/קבלה מפייפרלס" data-testid="receipt-fetch-pdf-btn" className={cn(btn, 'text-amber-800 hover:bg-amber-50', !showLabels && 'w-6 px-0')}>
+              <FileDown className={cn('h-3.5 w-3.5', busy === 'fetch' && 'animate-pulse')} />{showLabels && (busy === 'fetch' ? '…' : 'הורד')}
             </Button>
           )}
           {canSend && (
@@ -187,7 +188,7 @@ export default function PaperlessReceiptActions({
               <Ban className="h-3.5 w-3.5" />{showLabels && 'בטל הפקה'}
             </Button>
           )}
-          {marker && (
+          {showLabels && marker && (
             <button type="button" onClick={() => setCloseOpen(true)} data-testid="bill-not-closed-marker"
               title={`נשאר לסגור את חשבון העסקה ${event.invoice_number ?? ''} בפייפרלס`}
               className="inline-flex items-center rounded border border-amber-300 bg-amber-50 px-1 text-[10px] leading-4 text-amber-800 hover:bg-amber-100 whitespace-nowrap">
@@ -196,11 +197,18 @@ export default function PaperlessReceiptActions({
           )}
         </div>
       )}
+      {!showLabels && marker && (
+        <button type="button" onClick={() => setCloseOpen(true)} data-testid="bill-not-closed-marker"
+          title={`נשאר לסגור את חשבון העסקה ${event.invoice_number ?? ''} בפייפרלס`}
+          className="mt-0.5 block max-w-full truncate text-[10px] leading-tight text-amber-700 hover:underline">
+          ● לסגור בפייפרלס
+        </button>
+      )}
       {allocationRow && issued && (
         <AllocationRowAction kind="receipt" eventId={event.id} documentId={event.paperless_receipt_document_id} missing={sendAllocMissing}
           onRefreshed={changed} testId="row-receipt-allocation" />
       )}
-      {sentAt && <div className="mt-0.5 text-[10px] leading-tight text-muted-foreground" data-testid="receipt-sent-line">נשלח ללקוח ב-{jerusalemDmy(sentAt)}</div>}
+      {sentAt && <div className={cn('mt-0.5 text-[10px] leading-tight text-muted-foreground', !showLabels && 'truncate')} data-testid="receipt-sent-line">נשלח ללקוח ב-{jerusalemDmy(sentAt)}</div>}
 
       {dlgOpen && (
         <PaperlessReceiptDialog

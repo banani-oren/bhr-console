@@ -1,7 +1,7 @@
 // Repair 45/46 — THE Paperless actions of one billing event, used by BOTH דוחות חיוב (a table row) and the deal dialog
 // (BillingEventRow). One implementation: eligibility (billEligibility), "הפק" / "בדוק" / PDF download / "שלח ללקוח" /
 // "בטל הפקה", and the three dialogs they open. Admin only — renders nothing for anyone else (the server enforces it too).
-import { Fragment, useState } from 'react'
+import { Fragment, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { FileDown, FilePlus, Ban, Send, SearchCheck, BellRing } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -52,7 +52,7 @@ export type ReminderCtx = { clientId: string | null; today: string; stat?: Remin
 export type PaperlessLink = { paperless_client_id: string | null; paperless_client_name: string | null; company_id: string | null } | null
 
 export default function PaperlessEventActions({
-  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder, allocationRow = false,
+  isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder, allocationRow = false, extra,
 }: {
   isAdmin: boolean
   event: PaperlessActionEvent
@@ -69,6 +69,8 @@ export default function PaperlessEventActions({
   reminder?: ReminderCtx
   /** Repair 60: דוחות חיוב passes true → "רענן מספר הקצאה" + "פתח בפייפרלס" while a console-issued bill has no value. */
   allocationRow?: boolean
+  /** Repair 57: extra compact buttons rendered at the END of the same icon row (דוחות חיוב passes "הורד דוח"). */
+  extra?: ReactNode
 }) {
   const qc = useQueryClient()
   const [pdOpen, setPdOpen] = useState(false)
@@ -138,30 +140,30 @@ export default function PaperlessEventActions({
 
   return (
     <Fragment>
-      <div className={cn('flex flex-wrap items-center gap-1', showLabels ? 'mt-2' : 'mt-1')} data-testid="paperless-actions">
+      <div className={cn('flex items-center', showLabels ? 'mt-2 flex-wrap gap-1' : 'h-6 flex-nowrap gap-0')} data-testid="paperless-actions">
         {showIssue && (needsCheck ? (
           <Button type="button" size="sm" variant="outline" onClick={() => { setPdMode('reconcile'); setPdOpen(true) }} title={issueTitle} aria-label="בדוק בפייפרלס" data-testid="paperless-reconcile-btn"
-            className={cn(btn, 'border-amber-400 text-amber-800 hover:bg-amber-50')}>
-            <SearchCheck className="h-3 w-3" />בדוק
+            className={cn(btn, 'border-amber-400 text-amber-800 hover:bg-amber-50', !showLabels && 'w-6 px-0')}>
+            <SearchCheck className="h-3.5 w-3.5" />{showLabels && 'בדוק'}
           </Button>
         ) : (
           <span title={issueTitle} className="inline-block">
-            <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setPdMode('issue'); setPdOpen(true) }} data-testid="paperless-issue-btn"
-              className={cn(btn, 'border-purple-300 text-purple-700 hover:bg-purple-50')}>
-              <FilePlus className="h-3 w-3" />הפק
+            <Button type="button" size="sm" variant="outline" disabled={!elig.ok} onClick={() => { setPdMode('issue'); setPdOpen(true) }} data-testid="paperless-issue-btn" aria-label="הפק חשבון עסקה"
+              className={cn(btn, 'border-purple-300 text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
+              <FilePlus className="h-3.5 w-3.5" />{showLabels && 'הפק'}
             </Button>
           </span>
         ))}
         {hasInvoiceNumber && event.paperless_pdf_path && (
           <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void downloadPdf()}
-            title="הורד חשבון עסקה (PDF)" aria-label="הורד חשבון עסקה (PDF)" data-testid="paperless-pdf-btn" className={cn(btn, 'text-purple-700 hover:bg-purple-50')}>
-            <FileDown className="h-3.5 w-3.5" />PDF
+            title="הורד חשבון עסקה (PDF)" aria-label="הורד חשבון עסקה (PDF)" data-testid="paperless-pdf-btn" className={cn(btn, 'text-purple-700 hover:bg-purple-50', !showLabels && 'w-6 px-0')}>
+            <FileDown className="h-3.5 w-3.5" />{showLabels && 'PDF'}
           </Button>
         )}
         {pdfMissing && (
           <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void fetchPdf()}
-            title="הורד PDF מפייפרלס — הקובץ לא נשמר בקונסול" aria-label="הורד PDF מפייפרלס" data-testid="paperless-fetch-pdf-btn" className={cn(btn, 'text-amber-800 hover:bg-amber-50')}>
-            <FileDown className="h-3.5 w-3.5" />{busy === 'fetch' ? '…' : 'הורד'}
+            title="הורד PDF מפייפרלס — הקובץ לא נשמר בקונסול" aria-label="הורד PDF מפייפרלס" data-testid="paperless-fetch-pdf-btn" className={cn(btn, 'text-amber-800 hover:bg-amber-50', !showLabels && 'w-6 px-0')}>
+            <FileDown className={cn('h-3.5 w-3.5', busy === 'fetch' && 'animate-pulse')} />{showLabels && (busy === 'fetch' ? '…' : 'הורד')}
           </Button>
         )}
         {canSend && (
@@ -184,12 +186,13 @@ export default function PaperlessEventActions({
             </Button>
           </span>
         )}
+        {extra}
       </div>
       {allocationRow && hasInvoiceNumber && issueStatus === 'issued' && (
         <AllocationRowAction kind="bill" eventId={event.id} documentId={event.paperless_document_id} missing={sendAllocMissing}
           onRefreshed={changed} testId="row-bill-allocation" />
       )}
-      {remindedText && <div className="mt-0.5 text-[10px] leading-tight text-muted-foreground" data-testid="row-last-reminder">{remindedText}</div>}
+      {remindedText && <div className={cn('mt-0.5 text-[10px] leading-tight text-muted-foreground', !showLabels && 'truncate')} title={remindedText} data-testid="row-last-reminder">{remindedText}</div>}
 
       {remindOpen && reminder?.clientId && (
         <SendReminderDialog open onOpenChange={setRemindOpen} clientId={reminder.clientId} preselectEventId={event.id} onSent={changed} />
