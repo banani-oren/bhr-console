@@ -10,8 +10,8 @@
 //  • Break-even: steady month, no other income → R × (1+v) − R × v − R × a = fixed − input VAT  ⇒  R = (F − inVAT) ÷ (1 − a).
 //  • Scenario: pause from X / amount from X, applied exactly like cashflow_apply_scenario() (SQL) would apply it.
 import {
-  CATEGORY_LABEL, addMonths, buildCashflow, fmtAg, grossOf, monthIdx, monthlyEquivalent, vatInside,
-  type CfCategory, type CfEvent, type CfDeal, type CfExpense, type CfInput, type CfMonth, type CfResult, type CfSettings,
+  CATEGORY_LABEL, HE_MONTHS, addMonths, buildCashflow, cfMonthLabel, fmtAg, grossOf, monthIdx, monthlyEquivalent, vatInside,
+  type CfCategory, type CfEvent, type CfDeal, type CfExpense, type CfInput, type CfLine, type CfMonth, type CfResult, type CfSettings,
 } from '@/lib/cashflow'
 import { isFallenDeal, isGiyusName, toAgorot } from '@/lib/finance'
 import { isUnsentInvoiceDue } from '@/lib/billingEvents'
@@ -353,3 +353,140 @@ export function savingsInsights(a: {
 }
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
 const fmt = (ag: number) => ILS0.format(Math.round(ag / 100))
+
+// ── Repair 64: ONE decision ("בכמה חודשים לסגור את המינוס?") → one monthly target ────────────────────────────
+// The decision lives in cashflow_settings.recover_months (server-side, 1–24, default 6) — the single source of truth
+// for /cashflow, the dashboard and /m/dashboard. No new math: requiredRevenuePlan() with
+// recoverByMonth = current month + N − 1, on the "plan basis" input (persisted toggles, private included).
+export const RECOVER_DEFAULT = 6
+export const RECOVER_MIN = 1
+export const RECOVER_MAX = 24
+export const RECOVER_CHOICES = [3, 6, 9, 12] as const
+export const clampRecover = (n: number | null | undefined) => {
+  const v = Math.round(Number(n))
+  return Number.isFinite(v) && v >= RECOVER_MIN ? Math.min(RECOVER_MAX, v) : RECOVER_DEFAULT
+}
+export const recoverByMonth = (today: string, n: number) => addMonths(today.slice(0, 7), clampRecover(n) - 1)
+/** Months computed for the plan basis: 12 (the page's horizon), longer when the decision reaches beyond it. */
+export const planHorizon = (n: number) => Math.max(12, clampRecover(n))
+
+/** Money that entered the bank in a month: paid events by payment_date, incl. VAT — the engine's own "collected" lines. */
+export function collectedLines(input: Pick<CfInput, 'events' | 'deals' | 'settings'>, ym: string): CfLine[] {
+  const dealById = new Map(input.deals.map((d) => [d.id, d]))
+  const vat = input.settings.vat_rate_bp
+  return input.events
+    .filter((e) => e.status === 'paid' && !!e.payment_date && e.payment_date.slice(0, 7) === ym)
+    .map((e) => {
+      const d = dealById.get(e.transaction_id)
+      const net = toAgorot(e.amount)
+      return {
+        id: `collected:${e.id}`, kind: 'collected' as const, date: e.payment_date!.slice(0, 10), amount: grossOf(net, vat), net,
+        label: d?.client_name ?? 'לקוח לא ידוע', desc: [e.description, d ? [d.position_name, d.candidate_name].filter(Boolean).join(' · ') : ''].filter(Boolean).join(' · ') || null,
+        dealId: e.transaction_id, clientId: d?.client_id ?? null, invoice: e.invoice_number, flag: 'נכנס',
+      }
+    })
+}
+
+export type MonthTarget = {
+  month: string
+  recoverMonths: number
+  recoverBy: string
+  /** required total money IN this month incl. VAT = collected so far + the plan's inflow of the month (forecast + new) */
+  targetCashIn: number
+  /** the same before VAT (tooltip only) */
+  targetRevenueBeforeVat: number
+  /** paid events with payment_date in the current Jerusalem month, incl. VAT (real bank money) */
+  collectedSoFar: number
+  collectedNet: number
+  /** R_upcoming incl. VAT = the engine's "חשבונות שהופקו" of the current month */
+  expectedRestOfMonth: number
+  /** target − collected − expected (≤ 0 → "היעד מכוסה") */
+  gap: number
+  /** additional new revenue the plan puts in this month (before VAT / incl. VAT) */
+  extraNet: number
+  extraGross: number
+  collected: CfLine[]
+}
+
+/** The current month's target of a plan (plan = requiredRevenuePlan on `input`). */
+export function currentMonthTarget(input: CfInput, plan: CfPlan, recoverMonths: number): MonthTarget {
+  const ym0 = input.today.slice(0, 7)
+  const m0 = plan.result.months[0]
+  const collected = collectedLines(input, ym0)
+  const collectedSoFar = collected.reduce((s, l) => s + l.amount, 0)
+  const collectedNet = collected.reduce((s, l) => s + (l.net ?? 0), 0)
+  const expectedRestOfMonth = m0.invoiced.reduce((s, l) => s + l.amount, 0)
+  const targetCashIn = collectedSoFar + m0.inflow
+  const extraGross = (m0.target ?? []).reduce((s, l) => s + l.amount, 0)
+  return {
+    month: ym0, recoverMonths: clampRecover(recoverMonths), recoverBy: plan.recoverBy,
+    targetCashIn, targetRevenueBeforeVat: collectedNet + plan.months[0].requiredNet,
+    collectedSoFar, collectedNet, expectedRestOfMonth, gap: targetCashIn - collectedSoFar - expectedRestOfMonth,
+    extraNet: plan.months[0].extraNet, extraGross, collected,
+  }
+}
+
+export type PlanSummary = {
+  months: number
+  /** average money IN per month up to the target month, incl. VAT (the current month counts what already entered) */
+  perMonthGross: number
+  /** the same before VAT (tooltip, placements) */
+  perMonthNet: number
+  /** ≈ placements per month (null without placement history) */
+  placements: number | null
+  /** last 6 complete months: average money in per month incl. VAT */
+  recentGross: number
+  /** perMonthGross − recentGross (≤ 0 → "אתם בקצב") */
+  gapGross: number
+}
+export function planSummary(plan: CfPlan, target: MonthTarget, hist: HistAvg, placement: PlacementAvg, vatBp: number): PlanSummary {
+  const n = plan.monthsToTarget
+  let gross = target.targetCashIn, net = target.targetRevenueBeforeVat
+  for (let i = 1; i < n; i++) { gross += plan.result.months[i].inflow; net += plan.months[i].requiredNet }
+  const perMonthGross = Math.round(gross / n), perMonthNet = Math.round(net / n)
+  const recentGross = Math.round(grossOf(hist.sum6, vatBp) / 6)
+  return {
+    months: n, perMonthGross, perMonthNet,
+    placements: placement.avg > 0 ? Math.ceil(perMonthNet / placement.avg) : null,
+    recentGross, gapGross: perMonthGross - recentGross,
+  }
+}
+
+/** Block 3 ("החודשים הקרובים"): the next 3 months one by one, then the rest of the 12 months in 3-month blocks. */
+export type PlanColumn = {
+  key: string
+  label: string
+  months: string[]
+  /** contains the current month (its inflow / target also count what already entered this month) */
+  current: boolean
+  opening: number
+  /** in incl. VAT: forecast (+ collected so far in the current month) */
+  inflow: number
+  outflow: number
+  /** the plan's money in incl. VAT (+ collected so far in the current month) */
+  target: number
+  closing: number
+  closingPlan: number
+}
+export function planColumns(base: CfResult, plan: CfPlan, target: MonthTarget, count = 12): PlanColumn[] {
+  const ms = base.months.slice(0, count)
+  const groups: string[][] = ms.slice(0, 3).map((m) => [m.key])
+  for (let i = 3; i < ms.length; i += 3) groups.push(ms.slice(i, i + 3).map((m) => m.key))
+  const byKey = new Map(ms.map((m, i) => [m.key, { b: m, p: plan.result.months[i] }]))
+  return groups.map((keys) => {
+    const first = byKey.get(keys[0])!, last = byKey.get(keys[keys.length - 1])!
+    const current = keys.includes(target.month)
+    const add = current ? target.collectedSoFar : 0
+    const label = keys.length === 1 ? cfMonthLabel(keys[0])
+      : `${HE_MONTHS[Number(keys[0].slice(5, 7)) - 1]}–${HE_MONTHS[Number(keys[keys.length - 1].slice(5, 7)) - 1]} ${keys[keys.length - 1].slice(0, 4)}`
+    return {
+      key: keys.join('|'), label, months: keys, current,
+      opening: first.b.opening,
+      inflow: add + keys.reduce((s, k) => s + byKey.get(k)!.b.inflow, 0),
+      outflow: keys.reduce((s, k) => s + byKey.get(k)!.b.outflow, 0),
+      target: add + keys.reduce((s, k) => s + byKey.get(k)!.p.inflow, 0),
+      closing: last.b.closing,
+      closingPlan: last.p.closing,
+    }
+  })
+}

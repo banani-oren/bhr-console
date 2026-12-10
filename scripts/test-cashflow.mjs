@@ -337,6 +337,49 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   const p = C.placementAverage(deals, (d) => d.service_type, '2026-12-10')
   check('placement average: גיוס closed Dec 2025–Nov 2026, not fallen → (20,000 + 10,000) ÷ 2', [p.count, p.avg, p.from, p.to], [2, 1500000, '2025-12', '2026-11'])
 }
+// Repair 64: the current-month target of the persisted plan (recover_months) ties to the engine.
+{
+  // −₪200,000 today; ₪50,000 a month out; this month: ₪10,000 paid on 03/12, ₪5,000 due 20/12 (R_upcoming),
+  // ₪3,000 overdue (due 30/11), ₪8,000 planned → due in January.
+  const input = base({
+    balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -20000000, note: null }], deals: [deal('d1')], clients,
+    expenses: [exp({ amount: 5000000, day: 20 })],
+    events: [ev('p', { amount: 10000, status: 'paid', inv: '1', paid: '2026-12-03' }), ev('old', { amount: 7777, status: 'paid', inv: '0', paid: '2026-11-28' }),
+      ev('u', { amount: 5000, status: 'billed', inv: '2', due: '2026-12-20' }), ev('l', { amount: 3000, status: 'billed', inv: '3', due: '2026-11-30' }),
+      ev('f', { amount: 8000, status: 'pending', billing: '2026-12-15' })],
+  })
+  const N = 6
+  const plan = C.requiredRevenuePlan({ ...input, horizon: C.planHorizon(N) }, { recoverByMonth: C.recoverByMonth(input.today, N) })
+  const t = C.currentMonthTarget(input, plan, N)
+  check('recoverByMonth: N = 6 from 10/12/2026 → May 2027; N = 1 → this month', [C.recoverByMonth('2026-12-10', 6), C.recoverByMonth('2026-12-10', 1), plan.recoverBy], ['2027-05', '2026-12', '2027-05'])
+  check('clampRecover: 0 / null → 6 (default), 30 → 24, 9.4 → 9', [C.clampRecover(0), C.clampRecover(null), C.clampRecover(30), C.clampRecover(9.4)], [6, 6, 24, 9])
+  check('collectedSoFar = paid by payment_date in December, incl. VAT (November payment excluded)', [t.collectedSoFar, t.collectedNet], [1180000, 1000000])
+  check('expectedRestOfMonth = R_upcoming incl. VAT = the engine\'s "חשבונות שהופקו" of December', [t.expectedRestOfMonth, plan.result.months[0].invoiced.reduce((s, l) => s + l.amount, 0)], [590000, 590000])
+  check('targetCashIn = collected + the plan\'s December inflow (forecast incl. overdue + new revenue, incl. VAT)', t.targetCashIn, 1180000 + plan.result.months[0].inflow)
+  check('the plan adds new revenue this month (overdraft)', t.extraNet > 0 && t.extraGross === C.grossOf(t.extraNet, S.vat_rate_bp), true)
+  check('targetCashIn = collected + upcoming + overdue + new (each incl. VAT)', t.targetCashIn, 1180000 + 590000 + 354000 + t.extraGross)
+  check('gap = target − collected − expected', t.gap, t.targetCashIn - t.collectedSoFar - t.expectedRestOfMonth)
+  check('targetRevenueBeforeVat = collected net + required net of the month', t.targetRevenueBeforeVat, 1000000 + plan.months[0].requiredNet)
+  // the engine's own "collected in December" (it drives the January מקדמות) equals the target
+  const adv = plan.result.months[1].out.find((l) => l.id === 'advance:2026-12').amount
+  check('tie: January מקדמות of the plan = 11% × (targetCashIn − VAT inside)', adv, Math.round(((t.targetCashIn - C.vatInside(t.targetCashIn, 1800)) * 1100) / 10000))
+  // monotonic: a longer recovery never asks for more this month
+  const tOf = (n) => C.currentMonthTarget(input, C.requiredRevenuePlan({ ...input, horizon: C.planHorizon(n) }, { recoverByMonth: C.recoverByMonth(input.today, n) }), n).targetCashIn
+  const ts = [1, 6, 12, 24].map(tOf)
+  check('targets for N = 1 / 6 / 12 / 24 are non-increasing (and 1 > 24)', ts.every((v, i) => i === 0 || v <= ts[i - 1]) && ts[0] > ts[3], true)
+  check('planHorizon: 12 unless the decision reaches beyond', [C.planHorizon(6), C.planHorizon(12), C.planHorizon(24)], [12, 12, 24])
+  // Block 3 columns: 3 months, then 3-month blocks; in time order; current column adds what already entered
+  const baseR = C.buildCashflow({ ...input, horizon: 12 })
+  const cols = C.planColumns(baseR, plan, t)
+  check('columns: Dec, Jan, Feb, then Mar–May, Jun–Aug, Sep–Nov', cols.map((c) => c.months.join(',')), ['2026-12', '2027-01', '2027-02', '2027-03,2027-04,2027-05', '2027-06,2027-07,2027-08', '2027-09,2027-10,2027-11'])
+  check('column labels', cols.map((c) => c.label), ['דצמבר 2026', 'ינואר 2027', 'פברואר 2027', 'מרץ–מאי 2027', 'יוני–אוגוסט 2027', 'ספטמבר–נובמבר 2027'])
+  check('current column target = the dashboard target', cols[0].target, t.targetCashIn)
+  check('closing of a block = its last month; plan closing ≥ 0 from May', [cols[3].closing, cols[3].closingPlan >= 0, cols[5].closingPlan >= 0], [baseR.months[5].closing, true, true])
+  const hist = C.historicalAverages(input.events, input.today)
+  const sm = C.planSummary(plan, t, hist, { count: 1, total: 1000000, avg: 1000000, from: '', to: '' }, 1800)
+  check('summary: average per month = Σ (target this month + plan inflows) ÷ N', sm.perMonthGross, Math.round((t.targetCashIn + plan.result.months.slice(1, 6).reduce((s, m) => s + m.inflow, 0)) / 6))
+  check('summary: recent = 6 complete months incl. VAT ÷ 6; gap = X − recent', [sm.recentGross, sm.gapGross], [Math.round(C.grossOf(777700, 1800) / 6), sm.perMonthGross - Math.round(C.grossOf(777700, 1800) / 6)])
+}
 
 console.log(`\n${passes} passed, ${fails} failed`)
 if (fails) process.exit(1)

@@ -29,6 +29,7 @@ import TransactionDialog from '@/components/TransactionDialog'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { nameWithStatus } from '@/lib/userStatus'
+import MonthTargetCard from '@/pages/dashboards/MonthTargetCard'
 import { cn } from '@/lib/utils'
 
 type ClientLink = PicClient & { company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
@@ -122,6 +123,11 @@ const COLS = {
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
     { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'סכום' },
   ] as DrillColumn[],
+  // Repair 64: the merged "צריך להיכנס החודש" drill — both lists with a סטטוס column (בפירעון / באיחור)
+  due: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'text', label: 'סטטוס' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'סכום' },
+  ] as DrillColumn[],
   tBill: [
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'planned', label: 'תאריך חיוב מתוכנן' },
     { key: 'amount', label: 'סכום' }, { key: 'action', label: 'פעולה' },
@@ -174,6 +180,42 @@ function BonusLine() {
         <Metric key={r.id} label={r.name} value={ILS0.format(r.actual)} sub={`בפועל · תחזית ${ILS0.format(r.forecast)}`} onClick={mobile ? undefined : () => navigate('/bonuses')} testid={`m-bonus-${r.id}`} />
       ))}
     </>
+  )
+}
+
+// Repair 64 (Oren 2026-12-10): rows 2 + 3 merged — ONE card "צריך להיכנס החודש": the total (R_upcoming + R_late) as the
+// big number (→ the combined drill), and the two parts as separate clickable lines (→ their own, unchanged drills).
+function DueCard({ upcoming, late, onTotal, onUpcoming, onLate }: {
+  upcoming: { total: number; count: number }
+  late: { total: number; count: number }
+  onTotal: () => void
+  onUpcoming: () => void
+  onLate: () => void
+}) {
+  const mobile = useContext(MobileCtx)
+  const total = upcoming.total + late.total
+  const line = 'flex w-full items-baseline justify-between gap-3 rounded-md px-2 py-1 text-right text-sm transition-colors cursor-pointer hover:bg-purple-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400'
+  return (
+    <div className={cn('rounded-lg border border-border bg-background p-1.5', mobile ? 'w-full min-w-0' : 'min-w-[18rem] max-w-[26rem] flex-1')} data-testid="due-card">
+      <button type="button" onClick={onTotal} data-testid="m-due"
+        className="flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1 text-right transition-colors cursor-pointer hover:bg-purple-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400">
+        <span className="text-xs text-muted-foreground">סה״כ החודש</span>
+        <span className="text-xl font-bold leading-tight text-foreground" data-testid="m-due-value">{money(total)}</span>
+        <span className="text-[11px] leading-tight text-muted-foreground">{upcoming.count + late.count} חיובים</span>
+      </button>
+      <div className="mt-1 space-y-0.5 border-t border-border/60 pt-1">
+        <button type="button" onClick={onUpcoming} data-testid="m-r2" className={line}>
+          <span className="text-amber-800">בפירעון עד סוף החודש</span>
+          <span className="whitespace-nowrap"><span className="font-semibold text-amber-700" data-testid="m-r2-value">{money(upcoming.total)}</span>
+            <span className="text-xs text-muted-foreground"> · {upcoming.count} חיובים</span></span>
+        </button>
+        <button type="button" onClick={onLate} data-testid="m-r3" className={line}>
+          <span className={late.total > 0 ? 'text-red-700' : 'text-foreground'}>באיחור</span>
+          <span className="whitespace-nowrap"><span className={cn('font-semibold', late.total > 0 ? 'text-red-600' : 'text-foreground')} data-testid="m-r3-value">{money(late.total)}</span>
+            <span className="text-xs text-muted-foreground"> · {late.count} חיובים</span></span>
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -262,6 +304,14 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
         }),
         link: { label: 'פתח בדוחות חיוב', to: '/billing-reports?bill=overdue' },
       }
+      case 'r23': return {
+        id: key, title: 'צריך להיכנס החודש', subtitle: 'חיובים שהופקו — בפירעון החודש ובאיחור', columns: COLS.due, groupByClient: true,
+        items: [
+          ...r.row2.items.map((i) => ({ ...i, id: 'u:' + i.id, text: 'בפירעון' })),
+          ...r.row3.items.map((i) => ({ ...i, id: 'l:' + i.id, text: 'באיחור' })),
+        ],
+        link: { label: 'פתח בדוחות חיוב', to: '/billing-reports?bill=overdue' },
+      }
       case 'r4': return { id: key, title: 'לחייב עכשיו', subtitle: 'מאושר, תאריך החיוב המתוכנן הגיע, טרם הופק חשבון עסקה', columns: COLS.tBill, items: r.row4.items.map((i) => ({ ...i, action: mobile ? null : actionFor(i) })) }
       case 'r4rem': return { id: key, title: 'יתרות שטרם נוצר להן חיוב', subtitle: 'סכום העסקה פחות חיובים קיימים — אין עדיין אירוע חיוב', columns: COLS.rem, items: r.row4.remainder }
       case 'm1': case 'm2': case 'm3': {
@@ -333,6 +383,7 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
           {isFetching && !isLoading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
         </CardHeader>
         <CardContent>
+          <MonthTargetCard mobile={mobile} />
           {isLoading ? (
             <p className="py-6 text-center text-sm text-muted-foreground" data-testid="picture-loading">טוען תמונת מצב…</p>
           ) : isError || !pic ? (
@@ -353,12 +404,12 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
                 />
               </Row>
 
-              <Row title="נותר לגבות החודש" hint="חויב, טרם הגיע מועד הפירעון" testid="row-upcoming">
-                <Metric label="עד סוף החודש" value={money(pic.row2.total)} sub={`${pic.row2.items.length} חיובים · ${pic.row2.clients} לקוחות`} tone="warn" onClick={drill('r2')} testid="m-r2" />
-              </Row>
-
-              <Row title="באיחור" hint="חויב, עבר מועד הפירעון, טרם שולם" testid="row-late">
-                <Metric label="סה״כ באיחור" value={money(pic.row3.total)} sub={`${pic.row3.clients} לקוחות · ${pic.row3.items.length} חיובים`} tone={pic.row3.total > 0 ? 'bad' : 'default'} onClick={drill('r3')} testid="m-r3" />
+              <Row title="צריך להיכנס החודש" hint="חיובים שהופקו — בפירעון החודש ובאיחור" testid="row-due">
+                <DueCard
+                  upcoming={{ total: pic.row2.total, count: pic.row2.items.length }}
+                  late={{ total: pic.row3.total, count: pic.row3.items.length }}
+                  onTotal={drill('r23')} onUpcoming={drill('r2')} onLate={drill('r3')}
+                />
                 {!mobile && (
                   <div className="flex items-end pb-1">
                     <Link to="/billing-reports?bill=overdue" className="text-xs text-purple-700 hover:underline" data-testid="late-open-reports">פתח בדוחות חיוב</Link>

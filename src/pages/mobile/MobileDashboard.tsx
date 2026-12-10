@@ -13,7 +13,7 @@ export default function MobileDashboard() {
   const qc = useQueryClient()
   if (profile?.role !== 'admin') return <Navigate to="/m" replace />
 
-  const refresh = () => Promise.all(['status-picture', 'profiles-with-bonus', 'bonus-events'].map((k) => qc.invalidateQueries({ queryKey: [k] })))
+  const refresh = () => Promise.all(['status-picture', 'profiles-with-bonus', 'bonus-events', 'cashflow'].map((k) => qc.invalidateQueries({ queryKey: [k] })))
   return (
     <div className="space-y-3 p-3" data-testid="mobile-dashboard">
       <div className="flex items-center justify-between">

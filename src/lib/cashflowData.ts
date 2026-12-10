@@ -1,10 +1,14 @@
 // Repair 62 — data layer of /cashflow (admin only; RLS lets nobody else read the cashflow_* tables).
 // One query key per table; the page builds the forecast from them with the pure engine in cashflow.ts.
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { fetchBonusEvents, type BonusEvent } from '@/lib/bonus'
-import type { CfBalance, CfClient, CfDeal, CfEvent, CfExpense, CfSettings } from '@/lib/cashflow'
-import type { CfScenarioItem } from '@/lib/cashflowPlan'
+import { DEFAULT_SETTINGS, addMonths, bonusInputs, buildCashflow, type CfBalance, type CfClient, type CfDeal, type CfEvent, type CfExpense, type CfInput, type CfSettings } from '@/lib/cashflow'
+import {
+  RECOVER_DEFAULT, clampRecover, currentMonthTarget, planHorizon, recoverByMonth, requiredRevenuePlan, type CfScenarioItem,
+} from '@/lib/cashflowPlan'
+import { jerusalemYearMonth } from '@/lib/finance'
 import type { Profile } from '@/lib/types'
 
 export const CF_KEYS = {
@@ -15,7 +19,8 @@ export const CF_KEYS = {
   scenario: ['cashflow', 'scenario'] as const, // Repair 63
 }
 
-export type CfSettingsRow = CfSettings & { id: string }
+/** Repair 64: + recover_months (THE plan decision, 1–24) and its server-stamped recover_months_set_at */
+export type CfSettingsRow = CfSettings & { id: string; recover_months?: number | null; recover_months_set_at?: string | null }
 
 const must = <T,>(r: { data: T | null; error: { message: string } | null }): T => {
   if (r.error) throw new Error(r.error.message)
@@ -100,6 +105,53 @@ export async function updateSettings(id: string, patch: Partial<CfSettings>) {
   const r = await supabase.from('cashflow_settings').update(patch).eq('id', id).select('id')
   if (r.error) throw new Error(r.error.message)
   if (!r.data?.length) throw new Error('השמירה נדחתה (אין הרשאה)')
+}
+
+// ── Repair 64: the persisted plan decision + the "plan basis" shared by /cashflow, the dashboard and /m/dashboard ──
+/** Saves "בכמה חודשים לסגור את המינוס?" (the server stamps recover_months_set_at; the audit trigger logs the change). */
+export async function saveRecoverMonths(id: string, months: number) {
+  const r = await supabase.from('cashflow_settings').update({ recover_months: clampRecover(months) }).eq('id', id).select('id, recover_months, recover_months_set_at')
+  if (r.error) throw new Error(r.error.message)
+  if (!r.data?.length) throw new Error('השמירה נדחתה (אין הרשאה)')
+}
+
+/**
+ * THE plan every surface shows (one computation, so the dashboard target and /cashflow can never disagree):
+ * input = the persisted settings (incl. the "כולל באיחור" / "כולל צפי" toggles), private expenses INCLUDED (the
+ * default of the per-screen "כולל פרטי" switch), horizon = planHorizon(N); plan = requiredRevenuePlan to
+ * current month + N − 1; target = the current month's numbers. Admin only (RLS): mount it only for an admin.
+ */
+export function usePlanBasis() {
+  const today = jerusalemYearMonth().today
+  const ym0 = today.slice(0, 7)
+  const settingsQ = useCfSettings()
+  const expensesQ = useCfExpenses()
+  const balancesQ = useCfBalances()
+  const sourcesQ = useCfSources()
+  const profilesQ = useBonusProfiles()
+  const bonusEventsQ = useBonusEvents()
+  const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ]
+  const loading = queries.some((q) => q.isLoading)
+  const error = queries.find((q) => q.error)?.error ?? null
+  const settings = settingsQ.data ?? null
+  const recoverMonths = clampRecover(settings?.recover_months ?? RECOVER_DEFAULT)
+  const horizon = planHorizon(recoverMonths)
+  const input: CfInput | null = useMemo(() => {
+    if (!sourcesQ.data || !expensesQ.data || !balancesQ.data) return null
+    const s = settings ?? DEFAULT_SETTINGS
+    const profiles = (profilesQ.data ?? []).filter((p) => p.status !== 'inactive')
+    // bonuses far enough for any decision (a bonus paid after the horizon is never placed — proven by the parity checks)
+    const bonuses = bonusInputs(profiles, bonusEventsQ.data ?? [], ym0, addMonths(ym0, -24), addMonths(ym0, 30))
+    return {
+      today, settings: s, expenses: expensesQ.data, balances: balancesQ.data,
+      events: sourcesQ.data.events, deals: sourcesQ.data.deals, clients: sourcesQ.data.clients, bonuses,
+      includePrivate: true, includeOverdue: s.include_overdue_in_current_month, includePlanned: s.include_planned_not_invoiced,
+    }
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data])
+  const base = useMemo(() => (input ? buildCashflow({ ...input, horizon }) : null), [input, horizon])
+  const plan = useMemo(() => (input ? requiredRevenuePlan({ ...input, horizon }, { recoverByMonth: recoverByMonth(today, recoverMonths) }) : null), [input, horizon, today, recoverMonths])
+  const target = useMemo(() => (input && plan ? currentMonthTarget(input, plan, recoverMonths) : null), [input, plan, recoverMonths])
+  return { today, settings, recoverMonths, horizon, input, base, plan, target, loading, error, sources: sourcesQ.data ?? null }
 }
 
 // ── Repair 63: the savings scenario (a draft — never changes a real expense until "החל") ──

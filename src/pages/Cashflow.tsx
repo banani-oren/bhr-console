@@ -4,11 +4,17 @@
 // Repair 63: default view = 4 quarters (hero card + chart first; table and "איפה אפשר לחסוך" collapsed), "פירוט חודשי" =
 // the Repair 62 view; "הצג יעד" = required-revenue target (hero, green series + rows); "הצג תרחיש חיסכון" = the what-if
 // scenario (cashflowPlan.ts). URL: view=month · goal=0 · scn=1 · target=YYYY-MM (defaults omitted).
+// Repair 64 (Oren 2026-12-10): ONE decision, one result, details folded. The top of the page = three blocks
+// (CashflowPlanBlocks: "איפה אני עומד היום" · "התוכנית שלי" · "החודשים הקרובים") on usePlanBasis() — the very plan the
+// dashboard's "יעד החודש" shows. The decision (recover_months) is stored server-side; the URL / quarter-chip target and
+// the view / goal switches are gone (Repair 63's hero + quarter table were replaced by Blocks 2 + 3). Everything else of
+// Repair 62/63 — the 12-month chart + table with the plan rows, the category breakdown, the toggles, the scenario, the
+// insights, settings, "ללא מועד" — lives unchanged in the collapsed "כלים מתקדמים". URL keeps tab= and scn=.
 import { useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, ChevronDown, ChevronLeft, Landmark, RefreshCw, Wallet } from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { AlertTriangle, ChevronDown, ChevronLeft, RefreshCw, SlidersHorizontal, Wallet } from 'lucide-react'
+import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import DrillDownDialog, { type DrillColumn, type DrillItem, type DrillSpec } from '@/components/DrillDownDialog'
@@ -17,8 +23,7 @@ import CashflowTable, { type CellRef } from '@/components/cashflow/CashflowTable
 import CashflowChart from '@/components/cashflow/CashflowChart'
 import ExpensesTab from '@/components/cashflow/ExpensesTab'
 import { BankBalanceDialog, CashflowSettingsPopover } from '@/components/cashflow/CashflowDialogs'
-import CashflowQuarterTable, { type QuarterCellRef } from '@/components/cashflow/CashflowQuarterTable'
-import CashflowHero, { type HeroNumbers } from '@/components/cashflow/CashflowHero'
+import { MonthsBlock, NowBlock, PlanBlock, type PlanCellKind, type PlanCellRef } from '@/components/cashflow/CashflowPlanBlocks'
 import CashflowInsights from '@/components/cashflow/CashflowInsights'
 import { ScenarioBar } from '@/components/cashflow/ScenarioControls'
 import { jerusalemYearMonth } from '@/lib/finance'
@@ -28,11 +33,12 @@ import {
   CATEGORY_LABEL, DEFAULT_SETTINGS, addMonths, bonusInputs, buildCashflow, cfMonthLabel, fmtAg, type CfInput, type CfLine, type CfMonth,
 } from '@/lib/cashflow'
 import {
-  CF_KEYS, cfErrorText, saveScenarioItem, updateSettings, useBonusEvents, useBonusProfiles, useCfBalances, useCfExpenses, useCfScenario, useCfSettings, useCfSources,
+  CF_KEYS, cfErrorText, saveRecoverMonths, saveScenarioItem, updateSettings, useBonusEvents, useBonusProfiles, useCfBalances, useCfExpenses, useCfScenario,
+  useCfSettings, useCfSources, usePlanBasis,
 } from '@/lib/cashflowData'
 import {
-  applyScenario, breakEvenRevenue, historicalAverages, horizonToQuarter, nextQuarters, placementAverage, quarterEnd, quarterLabel, quarterOf,
-  requiredRevenuePlan, savingsInsights, toQuarters, type InsightLine,
+  applyScenario, breakEvenRevenue, currentMonthTarget, historicalAverages, placementAverage, planColumns, planSummary, recoverByMonth,
+  requiredRevenuePlan, savingsInsights, type InsightLine,
 } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
@@ -66,7 +72,7 @@ function closingItems(ms: CfMonth[]): DrillItem[] {
   for (const m of ms) { for (const l of inLines(m)) items.push(toItem(l)); for (const l of m.out) items.push(toItem(l, -1)) }
   return items
 }
-type QPlan = { required: number; gap: number; targetClosing: number }
+type DrillRef = CellRef | PlanCellRef | 'unplaced'
 
 export default function Cashflow() {
   const qc = useQueryClient()
@@ -74,19 +80,16 @@ export default function Cashflow() {
   const [params, setParams] = useSearchParams()
   const tab = params.get('tab') === 'expenses' ? 'expenses' : 'forecast'
   const setTab = (t: 'forecast' | 'expenses') => setParams((p) => { const n = new URLSearchParams(p); if (t === 'forecast') n.delete('tab'); else n.set('tab', t); return n }, { replace: true })
-  // Repair 63: view / target / scenario state in the URL
+  // Repair 63: the scenario switch in the URL (Repair 64: view / goal / target params removed — the target is recover_months)
   const setParam = (k: string, v: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (v == null) n.delete(k); else n.set(k, v); return n }, { replace: true })
-  const view: 'quarter' | 'month' = params.get('view') === 'month' ? 'month' : 'quarter'
-  const showGoal = params.get('goal') !== '0'
   const showScn = params.get('scn') === '1'
   const ym0 = today.slice(0, 7)
-  const qOptions = useMemo(() => nextQuarters(today), [today])
-  const H = useMemo(() => horizonToQuarter(today), [today])
-  const monthOptions = useMemo(() => Array.from({ length: H }, (_, k) => addMonths(ym0, k)), [H, ym0])
-  const defaultTarget = quarterEnd(qOptions[1])
-  const targetParam = params.get('target')
-  const target = targetParam && monthOptions.includes(targetParam) ? targetParam : defaultTarget
-  const [quarterTableOpen, setQuarterTableOpen] = useState(false)
+  // ── Repair 64: the plan basis (shared with the dashboard) + the persisted decision ──
+  const basis = usePlanBasis()
+  const N = basis.recoverMonths
+  const H = basis.horizon
+  const target = recoverByMonth(today, N)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [insightBusy, setInsightBusy] = useState<string | null>(null)
   const [insightErr, setInsightErr] = useState<string | null>(null)
 
@@ -109,33 +112,33 @@ export default function Cashflow() {
   const includePlanned = override.planned ?? settings?.include_planned_not_invoiced ?? true
 
   const [balanceOpen, setBalanceOpen] = useState(false)
-  const [drill, setDrill] = useState<CellRef | QuarterCellRef | 'unplaced' | null>(null)
-  const [returnDrill, setReturnDrill] = useState<CellRef | QuarterCellRef | 'unplaced' | null>(null)
+  const [drill, setDrill] = useState<DrillRef | null>(null)
+  const [returnDrill, setReturnDrill] = useState<DrillRef | null>(null)
   const [dealOpen, setDealOpen] = useState<Transaction | null>(null)
   const [dealErr, setDealErr] = useState<string | null>(null)
 
-  // the engine input (Repair 63: bonuses computed far enough for the quarter horizon; the 12-month result is unchanged —
-  // a bonus paid after the horizon is never placed, proven by the parity checks)
+  // the engine input of the advanced tools (follows the toggles). Bonuses as far as the plan basis computes them; the
+  // 12-month result is unchanged — a bonus paid after the horizon is never placed (parity checks, Repair 63 + 64)
   const engineInput: CfInput | null = useMemo(() => {
     if (!sourcesQ.data || !expensesQ.data || !balancesQ.data) return null
     const profiles = (profilesQ.data ?? []).filter((p) => p.status !== 'inactive')
-    const bonuses = bonusInputs(profiles, bonusEventsQ.data ?? [], ym0, addMonths(ym0, -24), addMonths(ym0, Math.max(11, H)))
+    const bonuses = bonusInputs(profiles, bonusEventsQ.data ?? [], ym0, addMonths(ym0, -24), addMonths(ym0, 30))
     return {
       today, settings: settings ?? DEFAULT_SETTINGS, expenses: expensesQ.data, balances: balancesQ.data,
       events: sourcesQ.data.events, deals: sourcesQ.data.deals, clients: sourcesQ.data.clients, bonuses,
       includePrivate, includeOverdue, includePlanned,
     }
-  }, [today, ym0, H, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned])
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned])
   // Repair 62: the 12-month forecast (the monthly view)
   const result = useMemo(() => (engineInput ? buildCashflow(engineInput) : null), [engineInput])
 
-  // ── Repair 63 ──
+  // ── Repair 63 tools (advanced), on the toggled input; target month = the persisted decision ──
   const resultH = useMemo(() => (engineInput ? buildCashflow({ ...engineInput, horizon: H }) : null), [engineInput, H])
-  const plan = useMemo(() => (engineInput && showGoal ? requiredRevenuePlan({ ...engineInput, horizon: H }, { recoverByMonth: target }) : null), [engineInput, showGoal, H, target])
+  const plan = useMemo(() => (engineInput ? requiredRevenuePlan({ ...engineInput, horizon: H }, { recoverByMonth: target }) : null), [engineInput, H, target])
   const scnItems = useMemo(() => scenarioQ.data ?? [], [scenarioQ.data])
   const scnInput = useMemo(() => (engineInput && showScn ? { ...engineInput, expenses: applyScenario(engineInput.expenses, scnItems), horizon: H } : null), [engineInput, showScn, scnItems, H])
   const resultScn = useMemo(() => (scnInput ? buildCashflow(scnInput) : null), [scnInput])
-  const planScn = useMemo(() => (scnInput && showGoal ? requiredRevenuePlan(scnInput, { recoverByMonth: target }) : null), [scnInput, showGoal, target])
+  const planScn = useMemo(() => (scnInput ? requiredRevenuePlan(scnInput, { recoverByMonth: target }) : null), [scnInput, target])
   const hist = useMemo(() => (sourcesQ.data ? historicalAverages(sourcesQ.data.events, today) : null), [sourcesQ.data, today])
   const placement = useMemo(() => {
     if (!sourcesQ.data) return null
@@ -143,61 +146,30 @@ export default function Cashflow() {
     return placementAverage(sourcesQ.data.deals, (d) => (d.service_type_id ? names.get(d.service_type_id) : null) ?? d.service_type, today)
   }, [sourcesQ.data, today])
   const breakEven = useMemo(() => (expensesQ.data ? breakEvenRevenue(expensesQ.data, settings ?? DEFAULT_SETTINGS, includePrivate) : null), [expensesQ.data, settings, includePrivate])
-  const allQuarters = useMemo(() => (resultH ? toQuarters(resultH.months) : []), [resultH])
-  // 4 quarters (the current one + 3), plus the target's quarter when it lies beyond them
-  const quarters = useMemo(() => allQuarters.filter((q, i) => i < 4 || q.key <= quarterOf(target)), [allQuarters, target])
-  const lastOf = (q: string, ms: CfMonth[]) => ms.filter((m) => quarterOf(m.key) === q).at(-1)
   const planByMonth = useMemo(() => (plan ? new Map(plan.months.map((m) => [m.key, m])) : null), [plan])
-  const planByQuarter = useMemo(() => {
-    if (!plan) return null
-    const out = new Map<string, QPlan>()
-    for (const m of plan.months) {
-      const q = quarterOf(m.key)
-      const cur = out.get(q) ?? { required: 0, gap: 0, targetClosing: 0 }
-      out.set(q, { required: cur.required + m.requiredNet, gap: cur.gap + m.extraNet, targetClosing: m.closingWithTarget })
-    }
-    return out
-  }, [plan])
   const savingByMonth = useMemo(() => {
     if (!resultH || !resultScn) return null
     return new Map(resultH.months.map((m, i) => [m.key, m.outflow - resultScn.months[i].outflow]))
   }, [resultH, resultScn])
-  const savingByQuarter = useMemo(() => {
-    if (!savingByMonth) return null
-    const out = new Map<string, number>()
-    for (const [k, v] of savingByMonth) out.set(quarterOf(k), (out.get(quarterOf(k)) ?? 0) + v)
-    return out
-  }, [savingByMonth])
-  const scnClosingByQuarter = useMemo(() => (resultScn ? new Map(allQuarters.map((q) => [q.key, lastOf(q.key, resultScn.months)?.closing ?? 0])) : null), [resultScn, allQuarters])
-  const chartTarget = useMemo(() => {
-    if (!plan) return null
-    if (view === 'month') return new Map(plan.months.slice(0, 12).map((m) => [m.key, m.closingWithTarget]))
-    return new Map([...(planByQuarter ?? new Map<string, QPlan>()).entries()].map(([q, v]) => [q, v.targetClosing]))
-  }, [plan, planByQuarter, view])
-  const chartScn = useMemo(() => {
-    if (!resultScn) return null
-    if (view === 'month') return new Map(resultScn.months.slice(0, 12).map((m) => [m.key, m.closing]))
-    return scnClosingByQuarter
-  }, [resultScn, scnClosingByQuarter, view])
-  const hero: HeroNumbers | null = useMemo(() => {
-    if (!plan || !hist || !breakEven || !placement) return null
-    const perQuarter = plan.avgRequiredToTarget * 3
-    const q = qOptions.find((x) => quarterEnd(x) === target)
-    const adv = (settings ?? DEFAULT_SETTINGS).advance_tax_rate_bp / 100
-    return {
-      targetLabel: q ? `סוף ${quarterLabel(q)}` : `סוף ${cfMonthLabel(target)}`,
-      perQuarter,
-      placements: placement.avg > 0 ? Math.ceil(perQuarter / placement.avg) : null,
-      placementBasis: placement.count
-        ? `לפי ממוצע עסקת גיוס ${fmtAg(placement.avg)} לפני מע״מ (${placement.count} עסקאות שנסגרו ${placement.from.slice(5)}/${placement.from.slice(0, 4)}–${placement.to.slice(5)}/${placement.to.slice(0, 4)}) · ${fmtAg(perQuarter)} ÷ ${fmtAg(placement.avg)}, מעוגל למעלה`
-        : 'אין עסקאות גיוס ב-12 החודשים האחרונים',
-      gapPerQuarter: perQuarter - hist.avg6 * 3,
-      scenarioPerQuarter: planScn ? planScn.avgRequiredToTarget * 3 : null,
-      breakEven: breakEven.revenue,
-      breakEvenTip: `(הוצאות קבועות ${fmtAg(breakEven.fixed)} − מע״מ תשומות ${fmtAg(breakEven.inputVat)}) ÷ ${(breakEven.factorBp / 10000).toFixed(2)} = ${fmtAg(breakEven.revenue)} · ${(breakEven.factorBp / 10000).toFixed(2)} = 1 − ${adv}% מקדמות; המע״מ שנגבה מועבר לרשויות ולכן מתקזז · שווה ערך חודשי, ללא בונוסים והוצאות חד-פעמיות${includePrivate ? ' · כולל פרטי' : ''}`,
-      avg6: hist.avg6, avg12: hist.avg12, perMonth: plan.avgRequiredToTarget,
-    }
-  }, [plan, planScn, hist, breakEven, placement, qOptions, target, settings, includePrivate])
+  const chartTarget = useMemo(() => (plan ? new Map(plan.months.slice(0, 12).map((m) => [m.key, m.closingWithTarget])) : null), [plan])
+  const chartScn = useMemo(() => (resultScn ? new Map(resultScn.months.slice(0, 12).map((m) => [m.key, m.closing])) : null), [resultScn])
+
+  // ── Repair 64: Blocks 1–3 on the plan basis ──
+  const vatBp = (settings ?? DEFAULT_SETTINGS).vat_rate_bp
+  const columns = useMemo(() => (basis.base && basis.plan && basis.target ? planColumns(basis.base, basis.plan, basis.target) : []), [basis.base, basis.plan, basis.target])
+  const summary = useMemo(() => (basis.plan && basis.target && hist && placement ? planSummary(basis.plan, basis.target, hist, placement, vatBp) : null), [basis.plan, basis.target, hist, placement, vatBp])
+  const summaryScn = useMemo(() => {
+    if (!planScn || !scnInput || !hist || !placement) return null
+    return planSummary(planScn, currentMonthTarget(scnInput, planScn, N), hist, placement, vatBp)
+  }, [planScn, scnInput, hist, placement, vatBp, N])
+  const placementBasis = placement?.count
+    ? `לפי ממוצע עסקת גיוס ${fmtAg(placement.avg)} לפני מע״מ (${placement.count} עסקאות שנסגרו ${placement.from.slice(5)}/${placement.from.slice(0, 4)}–${placement.to.slice(5)}/${placement.to.slice(0, 4)}), מעוגל למעלה`
+    : 'אין עסקאות גיוס ב-12 החודשים האחרונים'
+  const onSaveRecover = async (n: number) => {
+    if (!settings) throw new Error('הגדרות התזרים לא נטענו')
+    try { await saveRecoverMonths(settings.id, n) } catch (e) { throw new Error(cfErrorText(e)) }
+    await qc.invalidateQueries({ queryKey: CF_KEYS.settings })
+  }
   const insights = useMemo(() => {
     if (!result || !expensesQ.data || !sourcesQ.data || !hist) return []
     return savingsInsights({ expenses: expensesQ.data, result, events: sourcesQ.data.events, settings: settings ?? DEFAULT_SETTINGS, includePrivate, today, hist })
@@ -237,25 +209,30 @@ export default function Cashflow() {
     if (!drill || !result) return null
     // ── Repair 63: target / scenario cells and the quarter table ──
     const itemLabel = (k: string) => [...(resultH?.items ?? []), ...(resultScn?.items ?? [])].find((i) => i.itemKey === k)?.label ?? k
-    if (drill !== 'unplaced' && drill.row === 'quarter') {
-      if (!resultH) return null
-      const ms = resultH.months.filter((m) => quarterOf(m.key) === drill.quarter)
-      if (!ms.length) return null
-      const keys = new Set(ms.map((m) => m.key))
-      const pm = plan?.result.months.filter((m) => keys.has(m.key)) ?? []
-      const sm = resultScn?.months.filter((m) => keys.has(m.key)) ?? []
-      const when = `${quarterLabel(drill.quarter)} (${ms.map((m) => m.label.split(' ')[0]).join(', ')})`
+    // ── Repair 64: Blocks 1 + 3 (the plan basis) ──
+    if (drill !== 'unplaced' && drill.row === 'plan') {
+      const B = basis.base, P = basis.plan, T0 = basis.target
+      const c = columns[drill.col]
+      if (!B || !P || !T0 || !c) return null
+      const keys = new Set(c.months)
+      const bm = B.months.filter((m) => keys.has(m.key)), pm = P.result.months.filter((m) => keys.has(m.key))
       const id = JSON.stringify(drill)
+      const when = c.label
+      const already = c.current ? T0.collected.map((l) => toItem(l)) : []
       switch (drill.kind) {
-        case 'opening': return { id, title: `יתרת פתיחה — ${when}`, columns: COLS, items: [{ id: 'o', dealId: null, clientId: null, client: `יתרת פתיחה ${ms[0].label}`, amount: ms[0].opening, plainClient: true }] }
-        case 'inflow': return { id, title: `כניסות — ${when}`, subtitle: 'כולל מע״מ', columns: COLS, items: ms.flatMap((m) => inLines(m).map((l) => toItem(l))) }
-        case 'outflow': return { id, title: `יציאות — ${when}`, columns: COLS, items: ms.flatMap((m) => m.out.map((l) => toItem(l))) }
-        case 'closing': return { id, title: `יתרת סגירה — ${when}`, subtitle: 'פתיחה + כניסות − יציאות', columns: COLS, items: closingItems(ms), totalLabel: 'יתרת סגירה' }
-        case 'required': return { id, title: `הכנסה נדרשת (לפני מע״מ) — ${when}`, subtitle: 'הצפי הקיים + הכנסה חדשה נדרשת · לא כולל בונוס על הכנסה חדשה', columns: COLS, items: pm.flatMap((m) => inLines(m).map(toNetItem)) }
-        case 'gap': return { id, title: `פער מול הצפי — ${when}`, subtitle: 'הכנסה חדשה נדרשת מעבר לצפי, לפני מע״מ', columns: COLS, items: pm.flatMap((m) => (m.target ?? []).map(toNetItem)) }
-        case 'targetClosing': return pm.length ? { id, title: `יתרת סגירה עם היעד — ${when}`, columns: COLS, items: closingItems(pm), totalLabel: 'יתרת סגירה עם היעד' } : null
-        case 'saving': return { id, title: `חיסכון בתרחיש — ${when}`, subtitle: 'יציאות בלי התרחיש − יציאות בתרחיש', columns: COLS, items: savingItems(ms, sm, itemLabel) }
-        case 'scenarioClosing': return sm.length ? { id, title: `יתרה בתרחיש — ${when}`, columns: COLS, items: closingItems(sm), totalLabel: 'יתרה בתרחיש' } : null
+        case 'opening': {
+          if (!c.current) return { id, title: `יתרת פתיחה — ${when}`, columns: COLS, items: [{ id: 'o', dealId: null, clientId: null, client: `יתרת סגירה ${cfMonthLabel(addMonths(c.months[0], -1))}`, amount: bm[0].opening, plainClient: true }] }
+          const b = B.balance
+          const items: DrillItem[] = b ? [{ id: 'bal', dealId: null, clientId: null, client: 'יתרת בנק', desc: b.note, date: b.as_of, amount: Number(b.amount_agorot), plainClient: true }] : []
+          for (const l of B.carried) items.push(toItem(l))
+          return { id, title: `יתרה בבנק היום (${dmy(today)})`, subtitle: b ? `יתרת הבנק מ-${dmy(b.as_of)} ועוד/פחות התנועות מאז ועד היום (כולל)` : 'לא הוזנה יתרת בנק — התחזית מתחילה מ-₪0', columns: COLS, items }
+        }
+        case 'inflow': return { id, title: `נכנס/צפוי להיכנס — ${when}`, subtitle: c.current ? 'כולל מע״מ · כולל מה שכבר נכנס החודש' : 'כולל מע״מ', columns: COLS, items: [...already, ...bm.flatMap((m) => inLines(m).map((l) => toItem(l)))] }
+        case 'inflowRest': return { id, title: `ייכנס עוד החודש — ${when}`, subtitle: 'חשבונות שהופקו, באיחור וצפוי · כולל מע״מ', columns: COLS, items: bm.flatMap((m) => inLines(m).map((l) => toItem(l))) }
+        case 'outflow': return { id, title: `יוצא — ${when}`, subtitle: c.current ? 'מהיום ועד סוף החודש' : undefined, columns: COLS, items: bm.flatMap((m) => m.out.map((l) => toItem(l))) }
+        case 'target': return { id, title: `יעד הכנסה לפי התוכנית — ${when}`, subtitle: `הצפי הקיים + הכנסה חדשה נדרשת · כולל מע״מ${c.current ? ' · כולל מה שכבר נכנס החודש' : ''} · לא כולל בונוס על הכנסה חדשה`, columns: COLS, items: [...already, ...pm.flatMap((m) => inLines(m).map((l) => toItem(l)))] }
+        case 'closing': return { id, title: `יתרת סגירה לפי הצפי — ${when}`, subtitle: 'יתרה היום/פתיחה + כניסות − יציאות', columns: COLS, items: closingItems(bm), totalLabel: 'יתרת סגירה' }
+        case 'closingPlan': return { id, title: `יתרת סגירה אם עומדים ביעד — ${when}`, subtitle: 'כולל ההכנסה החדשה, המע״מ והמקדמות שלה', columns: COLS, items: closingItems(pm), totalLabel: 'יתרת סגירה אם עומדים ביעד' }
       }
     }
     if (drill !== 'unplaced' && (drill.row === 'required' || drill.row === 'gap' || drill.row === 'targetClosing' || drill.row === 'saving')) {
@@ -317,41 +294,33 @@ export default function Cashflow() {
       }
     }
     return null
-  }, [drill, result, resultH, resultScn, plan, today, includeOverdue])
+  }, [drill, result, resultH, resultScn, plan, today, includeOverdue, basis.base, basis.plan, basis.target, columns])
 
   const negatives = result?.months.filter((m) => m.negative) ?? []
   const unplacedTotal = result?.unplaced.reduce((s, l) => s + l.amount, 0) ?? 0
   const overdueOff = !includeOverdue && (result?.overdueAll.length ?? 0) > 0
+  const B0 = basis.base?.months[0] ?? null
+  const basisUnplaced = basis.base?.unplaced ?? []
+  const openCell = (k: PlanCellKind) => setDrill({ row: 'plan', kind: k, col: 0 })
 
-  // the Repair 62 notices (monthly view: above the chart, as before; quarter view: under the chart)
-  const noticesEl = result && (
-    (result.noBalance || negatives.length > 0 || unplacedTotal > 0 || overdueOff) && (
-      <div className="space-y-1.5" data-testid="cf-notices">
-        {result.noBalance && (
-          <p className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-sm text-red-700" data-testid="cf-notice-no-balance">
-            <AlertTriangle className="size-4" /> לא הוזנה יתרת בנק — התחזית מתחילה מ-₪0. לחץ "עדכן יתרת בנק".
-          </p>
-        )}
-        {negatives.length > 0 && (
-          <p className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-sm text-red-700" data-testid="cf-notice-negative">
-            <AlertTriangle className="size-4" /> יתרה שלילית צפויה ב: {negatives.map((m) => m.label).join(', ')}
-          </p>
-        )}
-        {overdueOff && (
-          <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-sm text-amber-800">
-            {result.overdueAll.length} חשבונות באיחור ({fmtAg(result.overdueAll.reduce((s, l) => s + l.amount, 0))} כולל מע״מ) אינם נכללים בתזרים.
-          </p>
-        )}
-        {unplacedTotal > 0 && (
-          <button type="button" onClick={() => setDrill('unplaced')} data-testid="cf-notice-unplaced"
-            className="block w-full rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-right text-sm text-amber-800 hover:bg-amber-100 cursor-pointer">
-            {fmtAg(unplacedTotal)} (כולל מע״מ) ללא מועד — לא נכלל בתזרים · {result.unplaced.length} פריטים · לפירוט
-          </button>
-        )}
-      </div>
-    )
+  // the Repair 62 notices that are not the "ללא מועד" line (that one moved into Block 1) — inside "כלים מתקדמים"
+  const noticesEl = result && (negatives.length > 0 || overdueOff) && (
+    <div className="space-y-1.5" data-testid="cf-notices">
+      {negatives.length > 0 && (
+        <p className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-sm text-red-700" data-testid="cf-notice-negative">
+          <AlertTriangle className="size-4" /> יתרה שלילית צפויה ב: {negatives.map((m) => m.label).join(', ')}
+        </p>
+      )}
+      {overdueOff && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-sm text-amber-800">
+          {result.overdueAll.length} חשבונות באיחור ({fmtAg(result.overdueAll.reduce((s, l) => s + l.amount, 0))} כולל מע״מ) אינם נכללים בתזרים.
+        </p>
+      )}
+    </div>
   )
 
+  const pageLoading = loading || basis.loading
+  const pageError = error ?? basis.error
   return (
     <div className="min-w-0 space-y-4" dir="rtl">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -364,106 +333,101 @@ export default function Cashflow() {
         </div>
       </div>
 
-      {loading && <Card><CardContent className="py-12 text-center text-muted-foreground" data-testid="cf-loading">טוען תזרים…</CardContent></Card>}
-      {!loading && error && (
+      {pageLoading && <Card><CardContent className="py-12 text-center text-muted-foreground" data-testid="cf-loading">טוען תזרים…</CardContent></Card>}
+      {!pageLoading && pageError && (
         <Card><CardContent className="space-y-3 py-10 text-center" data-testid="cf-error">
-          <p className="text-destructive">לא ניתן לטעון את נתוני התזרים: {cfErrorText(error)}</p>
+          <p className="text-destructive">לא ניתן לטעון את נתוני התזרים: {cfErrorText(pageError)}</p>
           <Button variant="outline" onClick={refreshAll}><RefreshCw className="size-4" /> נסה שוב</Button>
         </CardContent></Card>
       )}
 
-      {!loading && !error && result && (
+      {!pageLoading && !pageError && result && (
         <>
-          <Card>
-            <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-3 py-3">
-              <div className="flex items-center gap-2" data-testid="cf-balance">
-                <Landmark className="size-5 text-muted-foreground" />
-                {result.balance ? (
-                  <div>
-                    <p className="text-sm">יתרת בנק: <span dir="ltr" className={cn('font-bold tabular-nums', Number(result.balance.amount_agorot) < 0 && 'text-red-600')}>{fmtAg(Number(result.balance.amount_agorot))}</span>
-                      <span className="text-muted-foreground"> · נכון ל-{dmy(result.balance.as_of)}</span></p>
-                    {result.carried.length > 0 && (
-                      <p className="text-xs text-muted-foreground" data-testid="cf-balance-today">משוער להיום: <span dir="ltr" className="tabular-nums">{fmtAg(result.months[0].opening)}</span></p>
-                    )}
-                  </div>
-                ) : <p className="text-sm font-semibold text-red-600" data-testid="cf-no-balance">לא הוזנה יתרת בנק</p>}
-              </div>
-              <Button size="sm" variant={result.balance ? 'outline' : 'default'} onClick={() => setBalanceOpen(true)} data-testid="cf-balance-btn">עדכן יתרת בנק</Button>
-              <div className="flex flex-wrap items-center gap-4 text-sm">
-                <label className="inline-flex items-center gap-2"><Switch checked={includePrivate} onCheckedChange={setIncludePrivate} data-testid="cf-toggle-private" /> כולל פרטי</label>
-                <label className="inline-flex items-center gap-2"><Switch checked={includeOverdue} onCheckedChange={(v) => void setToggle('overdue', v)} data-testid="cf-toggle-overdue" /> כולל באיחור</label>
-                <label className="inline-flex items-center gap-2"><Switch checked={includePlanned} onCheckedChange={(v) => void setToggle('planned', v)} data-testid="cf-toggle-planned" /> כולל צפי (טרם הופק)</label>
-              </div>
-              {settings && <div className="mr-auto"><CashflowSettingsPopover settings={settings} onSaved={() => void qc.invalidateQueries({ queryKey: CF_KEYS.settings })} /></div>}
-              {toggleErr && <p className="w-full text-xs text-destructive" role="alert">{toggleErr}</p>}
-            </CardContent>
-          </Card>
-
           {tab === 'forecast' && (
             <>
-              {view === 'month' && noticesEl}
-              {showGoal && hero && (
-                <CashflowHero n={hero} quarterOptions={qOptions} monthOptions={monthOptions} targetMonth={target}
-                  onTarget={(ym) => setParam('target', ym === defaultTarget ? null : ym)} />
+              {/* ── Block 1: איפה אני עומד היום ── */}
+              {basis.base && B0 && (
+                <NowBlock
+                  balanceToday={basis.base.noBalance ? null : B0.opening}
+                  balanceAsOf={basis.base.balance?.as_of ?? null}
+                  carried={basis.base.carried.length > 0}
+                  inRest={B0.inflow} outRest={B0.outflow} endOfMonth={B0.closing}
+                  unplaced={{ count: basisUnplaced.length, total: basisUnplaced.reduce((s, l) => s + l.amount, 0) }}
+                  onBalance={() => setBalanceOpen(true)} onCell={openCell} onUnplaced={() => setDrill('unplaced')}
+                />
               )}
-              <Card>
-                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-0">
-                  <CardTitle className="text-base font-semibold">
-                    {view === 'month' ? 'יתרה, כניסות ויציאות — 12 חודשים' : 'יתרה, כניסות ויציאות — לפי רבעון'}
-                  </CardTitle>
-                  <div className="flex flex-wrap items-center gap-4 text-sm" data-testid="cf-view-toggles">
-                    <label className="inline-flex items-center gap-2"><Switch checked={view === 'month'} onCheckedChange={(v) => setParam('view', v ? 'month' : null)} data-testid="cf-toggle-monthly" /> פירוט חודשי</label>
-                    <label className="inline-flex items-center gap-2"><Switch checked={showGoal} onCheckedChange={(v) => setParam('goal', v ? null : '0')} data-testid="cf-toggle-goal" /> הצג יעד</label>
-                    <label className="inline-flex items-center gap-2" title={scnItems.length ? undefined : 'הוסיפו פריטים בלשונית "הוצאות קבועות" (עמודת תרחיש) או מ"איפה אפשר לחסוך"'}>
-                      <Switch checked={showScn} disabled={!showScn && scnItems.length === 0} onCheckedChange={(v) => setParam('scn', v ? '1' : null)} data-testid="cf-toggle-scenario" /> הצג תרחיש חיסכון
-                      {scnItems.length > 0 && <span className="text-xs text-muted-foreground">({scnItems.length})</span>}
-                    </label>
-                  </div>
-                </CardHeader>
-                <CardContent>
-                  {view === 'month'
-                    ? <CashflowChart months={result.months} target={chartTarget} scenario={chartScn} />
-                    : <CashflowChart months={result.months} quarters={quarters} target={chartTarget} scenario={chartScn} />}
-                  {showGoal && <p className="mt-1 text-xs text-muted-foreground">הקו הירוק: היתרה אם ההכנסות יעמדו ביעד · לא כולל בונוס על הכנסה חדשה</p>}
-                </CardContent>
-              </Card>
-              {view === 'quarter' && (
-                <>
-                  {noticesEl}
-                  <Card className="min-w-0">
-                    <CardContent className="py-3">
-                      <button type="button" onClick={() => setQuarterTableOpen((o) => !o)} aria-expanded={quarterTableOpen} data-testid="cfq-table-toggle"
-                        className="flex w-full items-center gap-2 text-right font-semibold cursor-pointer">
-                        {quarterTableOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />} טבלה לפי רבעון
-                      </button>
-                      {quarterTableOpen && (
-                        <div className="mt-3">
-                          <CashflowQuarterTable quarters={quarters} plan={planByQuarter} saving={savingByQuarter} scenarioClosing={showScn ? scnClosingByQuarter : null} onCell={setDrill} />
-                          <p className="mt-2 text-xs text-muted-foreground">כל הסכומים כוללים מע״מ, חוץ מ"הכנסה נדרשת" ו"פער מול הצפי" (לפני מע״מ). לחיצה על סכום פותחת את הפירוט; כל השורות לפי חודש ב"פירוט חודשי".</p>
-                          {dealErr && <p className="mt-1 text-sm text-destructive" role="alert">{dealErr}</p>}
+              {/* ── Block 2: התוכנית שלי ── */}
+              {basis.plan && summary && B0 && (
+                <PlanBlock months={N} recoverBy={basis.plan.recoverBy} setAt={settings?.recover_months_set_at ?? null} canSave={!!settings}
+                  onSave={onSaveRecover} summary={summary} positiveNow={B0.opening >= 0} placementBasis={placementBasis} />
+              )}
+              {/* ── Block 3: החודשים הקרובים ── */}
+              {columns.length > 0 && <MonthsBlock columns={columns} onCell={setDrill} />}
+              {dealErr && <p className="text-sm text-destructive" role="alert">{dealErr}</p>}
+
+              {/* ── כלים מתקדמים (collapsed): every Repair 62/63 capability, unchanged in function ── */}
+              <Card className="min-w-0" data-testid="cf-advanced">
+                <CardContent className="py-3">
+                  <button type="button" onClick={() => setAdvancedOpen((o) => !o)} aria-expanded={advancedOpen} data-testid="cf-advanced-toggle"
+                    className="flex w-full items-center gap-2 text-right font-semibold cursor-pointer">
+                    {advancedOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />}
+                    <SlidersHorizontal className="size-4 text-muted-foreground" /> כלים מתקדמים
+                    <span className="text-xs font-normal text-muted-foreground">טבלת 12 חודשים, פירוט לפי קטגוריה, מתגים, תרחיש חיסכון, תובנות, הגדרות</span>
+                  </button>
+                  {advancedOpen && (
+                    <div className="mt-4 space-y-4" data-testid="cf-advanced-body">
+                      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-md border p-3" data-testid="cf-toggles">
+                        <div className="flex flex-wrap items-center gap-4 text-sm">
+                          <label className="inline-flex items-center gap-2"><Switch checked={includePrivate} onCheckedChange={setIncludePrivate} data-testid="cf-toggle-private" /> כולל פרטי</label>
+                          <label className="inline-flex items-center gap-2"><Switch checked={includeOverdue} onCheckedChange={(v) => void setToggle('overdue', v)} data-testid="cf-toggle-overdue" /> כולל באיחור</label>
+                          <label className="inline-flex items-center gap-2"><Switch checked={includePlanned} onCheckedChange={(v) => void setToggle('planned', v)} data-testid="cf-toggle-planned" /> כולל צפי (טרם הופק)</label>
+                          <label className="inline-flex items-center gap-2" title={scnItems.length ? undefined : 'הוסיפו פריטים בלשונית "הוצאות קבועות" (עמודת תרחיש) או מ"איפה אפשר לחסוך"'}>
+                            <Switch checked={showScn} disabled={!showScn && scnItems.length === 0} onCheckedChange={(v) => setParam('scn', v ? '1' : null)} data-testid="cf-toggle-scenario" /> הצג תרחיש חיסכון
+                            {scnItems.length > 0 && <span className="text-xs text-muted-foreground">({scnItems.length})</span>}
+                          </label>
+                        </div>
+                        {settings && <div className="mr-auto"><CashflowSettingsPopover settings={settings} onSaved={() => void qc.invalidateQueries({ queryKey: CF_KEYS.settings })} /></div>}
+                        <p className="w-full text-xs text-muted-foreground">"כולל באיחור" ו"כולל צפי" נשמרים ומשפיעים גם על התוכנית למעלה ועל יעד החודש בדשבורד. "כולל פרטי" משפיע רק על הכלים כאן — התוכנית כוללת תמיד הוצאות פרטיות.</p>
+                        {toggleErr && <p className="w-full text-xs text-destructive" role="alert">{toggleErr}</p>}
+                      </div>
+                      {noticesEl}
+                      {hist && breakEven && (
+                        <div className="grid gap-2 rounded-md border bg-muted/30 p-3 text-sm md:grid-cols-2" data-testid="cf-background">
+                          <p data-testid="cf-break-even" data-agorot={breakEven.revenue}>
+                            נקודת איזון: <span dir="ltr" className="font-semibold tabular-nums">{fmtAg(breakEven.revenue)}</span> לפני מע״מ בחודש
+                            <span className="mr-1 cursor-help text-muted-foreground" title={`(הוצאות קבועות ${fmtAg(breakEven.fixed)} − מע״מ תשומות ${fmtAg(breakEven.inputVat)}) ÷ ${(breakEven.factorBp / 10000).toFixed(2)} · שווה ערך חודשי, ללא בונוסים והוצאות חד-פעמיות${includePrivate ? ' · כולל פרטי' : ''}`} data-testid="cf-break-even-tip">ⓘ</span>
+                          </p>
+                          <p data-testid="cf-averages">ממוצע 6 חודשים אחרונים: <span dir="ltr" className="font-semibold tabular-nums">{fmtAg(hist.avg6)}</span> · 12 חודשים: <span dir="ltr" className="font-semibold tabular-nums">{fmtAg(hist.avg12)}</span> (לפני מע״מ)</p>
+                          {placement && <p data-testid="cf-placement-avg">ממוצע עסקת גיוס: <span dir="ltr" className="font-semibold tabular-nums">{fmtAg(placement.avg)}</span> לפני מע״מ ({placement.count} עסקאות)</p>}
+                          {plan && <p data-testid="cf-per-month" data-agorot={plan.avgRequiredToTarget}>הכנסה נדרשת בממוצע עד סוף {cfMonthLabel(target)}: <span dir="ltr" className="font-semibold tabular-nums text-green-700">{fmtAg(plan.avgRequiredToTarget)}</span> לפני מע״מ בחודש</p>}
+                          {summaryScn && <p className="md:col-span-2" data-testid="cf-scenario-target">חיסכון בתרחיש מקטין את היעד הממוצע ל-<span dir="ltr" className="font-semibold tabular-nums">{fmtAg(summaryScn.perMonthGross)}</span> בחודש (כולל מע״מ)</p>}
                         </div>
                       )}
-                    </CardContent>
-                  </Card>
-                </>
-              )}
-              {view === 'month' && (
-                <>
-                <Card className="min-w-0">
-                  <CardContent className="pt-4">
-                    <CashflowTable result={result} includePrivate={includePrivate} includeOverdue={includeOverdue} onCell={setDrill}
-                      plan={planByMonth} saving={savingByMonth} />
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      כל הסכומים כוללים מע״מ כפי שהם יוצאים ונכנסים מהחשבון. מע״מ ומקדמות (11% מהמחזור לפני מע״מ) של חודש משולמים ב-{settings?.tax_payment_day ?? 15} לחודש שאחריו; בונוס של חודש משולם עם המשכורת של החודש שאחריו. לחיצה על כל סכום פותחת את הפירוט.
-                    </p>
-                    {dealErr && <p className="mt-1 text-sm text-destructive" role="alert">{dealErr}</p>}
-                  </CardContent>
-                </Card>
-                </>
-              )}
-              {showScn && <ScenarioBar items={scnItems} expenses={expensesQ.data ?? []} onChanged={() => { void qc.invalidateQueries({ queryKey: CF_KEYS.scenario }); void qc.invalidateQueries({ queryKey: CF_KEYS.expenses }) }} />}
-              <CashflowInsights groups={insights} inScenario={inScenario} onAdd={(l) => void addToScenario(l)} busy={insightBusy} error={insightErr}
-                onOpen={(w) => setDrill(w === 'unplaced' ? 'unplaced' : { row: 'overdue', month: ym0 })} />
+                      <div>
+                        <p className="mb-1 text-sm font-semibold">יתרה, כניסות ויציאות — 12 חודשים</p>
+                        <CashflowChart months={result.months} target={chartTarget} scenario={chartScn} />
+                        <p className="mt-1 text-xs text-muted-foreground">הקו הירוק: היתרה אם ההכנסות יעמדו בתוכנית ({N} חודשים) · לא כולל בונוס על הכנסה חדשה</p>
+                      </div>
+                      <div className="min-w-0">
+                        <CashflowTable result={result} includePrivate={includePrivate} includeOverdue={includeOverdue} onCell={setDrill}
+                          plan={planByMonth} saving={savingByMonth} />
+                        <p className="mt-2 text-xs text-muted-foreground">
+                          כל הסכומים כוללים מע״מ כפי שהם יוצאים ונכנסים מהחשבון, חוץ מ"הכנסה נדרשת" ו"פער מול הצפי" (לפני מע״מ). מע״מ ומקדמות (11% מהמחזור לפני מע״מ) של חודש משולמים ב-{settings?.tax_payment_day ?? 15} לחודש שאחריו; בונוס של חודש משולם עם המשכורת של החודש שאחריו. לחיצה על כל סכום פותחת את הפירוט.
+                        </p>
+                      </div>
+                      {unplacedTotal > 0 && (
+                        <button type="button" onClick={() => setDrill('unplaced')} data-testid="cf-advanced-unplaced"
+                          className="block w-full rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-right text-sm text-amber-800 hover:bg-amber-100 cursor-pointer">
+                          ללא מועד: {fmtAg(unplacedTotal)} (כולל מע״מ) — לא נכלל בתזרים · {result.unplaced.length} פריטים · לפירוט
+                        </button>
+                      )}
+                      {showScn && <ScenarioBar items={scnItems} expenses={expensesQ.data ?? []} onChanged={() => { void qc.invalidateQueries({ queryKey: CF_KEYS.scenario }); void qc.invalidateQueries({ queryKey: CF_KEYS.expenses }) }} />}
+                      <CashflowInsights groups={insights} inScenario={inScenario} onAdd={(l) => void addToScenario(l)} busy={insightBusy} error={insightErr}
+                        onOpen={(w) => setDrill(w === 'unplaced' ? 'unplaced' : { row: 'overdue', month: ym0 })} />
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
             </>
           )}
 
