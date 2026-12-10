@@ -1,6 +1,7 @@
 // Repair 62 — tab "הוצאות קבועות": the editable list of cashflow_expenses (add · edit · duplicate · deactivate ·
 // delete only when never used), category filter, the amber "לבדיקה" badge with the note as its tooltip, the monthly
 // equivalent of every row and the per-category monthly totals.
+// Repair 63: column "תרחיש" (the what-if draft of each row) + the scenario bar (saving, החל / נקה).
 import { useMemo, useState } from 'react'
 import { Copy, Pencil, Plus, Trash2, Power } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -10,11 +11,22 @@ import {
 } from '@/lib/cashflow'
 import { cfErrorText, deleteExpense, setExpenseActive } from '@/lib/cashflowData'
 import { ExpenseDialog, type ExpenseDialogMode } from '@/components/cashflow/CashflowDialogs'
+import { ScenarioBar, ScenarioDialog } from '@/components/cashflow/ScenarioControls'
+import { scenarioText, type CfScenarioItem } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
 const ym = (iso: string | null) => (iso ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '—')
 
-export default function ExpensesTab({ expenses, today, onChanged }: { expenses: CfExpense[]; today: string; onChanged: () => void }) {
+export default function ExpensesTab({ expenses, today, onChanged, scenario, onScenarioChanged }: {
+  expenses: CfExpense[]
+  today: string
+  onChanged: () => void
+  /** Repair 63: the scenario draft rows */
+  scenario: CfScenarioItem[]
+  onScenarioChanged: () => void
+}) {
+  const [scnFor, setScnFor] = useState<CfExpense | null>(null)
+  const scnById = useMemo(() => new Map(scenario.map((i) => [i.expense_id, i])), [scenario])
   const [cat, setCat] = useState<CfCategory | 'all'>('all')
   const [showInactive, setShowInactive] = useState(false)
   const [mode, setMode] = useState<ExpenseDialogMode | null>(null)
@@ -73,6 +85,7 @@ export default function ExpensesTab({ expenses, today, onChanged }: { expenses: 
         <Button size="sm" className="mr-auto" onClick={() => setMode({ kind: 'new' })} data-testid="ex-add"><Plus className="size-4" /> הוצאה חדשה</Button>
       </div>
       {err && <p className="text-sm text-destructive" role="alert" data-testid="ex-row-error">{err}</p>}
+      <ScenarioBar items={scenario} expenses={expenses} onChanged={() => { onScenarioChanged(); onChanged() }} />
 
       <div className="overflow-x-auto rounded-md border">
         <Table className="text-sm" data-testid="expenses-table">
@@ -87,12 +100,13 @@ export default function ExpensesTab({ expenses, today, onChanged }: { expenses: 
               <TableHead className="text-right">מחודש</TableHead>
               <TableHead className="text-right">עד חודש</TableHead>
               <TableHead className="text-left">שווה ערך חודשי</TableHead>
+              <TableHead className="text-right">תרחיש</TableHead>
               <TableHead className="text-right">פעולות</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {rows.length === 0 && (
-              <TableRow><TableCell colSpan={10} className="py-8 text-center text-muted-foreground" data-testid="ex-empty">
+              <TableRow><TableCell colSpan={11} className="py-8 text-center text-muted-foreground" data-testid="ex-empty">
                 {expenses.length === 0 ? 'עדיין אין הוצאות — הוסף את הראשונה' : 'אין הוצאות בסינון הזה'}
               </TableCell></TableRow>
             )}
@@ -117,6 +131,12 @@ export default function ExpensesTab({ expenses, today, onChanged }: { expenses: 
                   <TableCell className="tabular-nums text-xs" dir="ltr" style={{ textAlign: 'right' }}>{ym(e.start_month)}</TableCell>
                   <TableCell className="tabular-nums text-xs" dir="ltr" style={{ textAlign: 'right' }}>{ym(e.end_month)}</TableCell>
                   <TableCell className="text-left tabular-nums whitespace-nowrap" dir="ltr">{e.frequency === 'one_time' ? '—' : fmtAg(monthlyEquivalent(e))}</TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <button type="button" onClick={() => setScnFor(e)} data-testid="ex-scenario" data-state={scnById.get(e.id)?.action ?? 'none'}
+                      className={cn('rounded border px-1.5 py-0.5 text-xs cursor-pointer hover:bg-muted', scnById.has(e.id) ? 'border-green-400 bg-green-50 text-green-800' : 'text-muted-foreground')}>
+                      {scenarioText(scnById.get(e.id))}
+                    </button>
+                  </TableCell>
                   <TableCell className="whitespace-nowrap">
                     {confirmDelete === e.id ? (
                       <span className="inline-flex items-center gap-1 text-xs">
@@ -146,6 +166,7 @@ export default function ExpensesTab({ expenses, today, onChanged }: { expenses: 
                 <TableCell colSpan={8} className="font-semibold">סה״כ ({rows.filter((r) => r.active).length} פעילות בתצוגה)</TableCell>
                 <TableCell className="text-left font-semibold tabular-nums" dir="ltr" data-testid="ex-footer-monthly">{fmtAg(rows.filter((r) => r.active).reduce((s, r) => s + monthlyEquivalent(r), 0))}</TableCell>
                 <TableCell />
+                <TableCell />
               </TableRow>
             </TableFooter>
           )}
@@ -153,6 +174,7 @@ export default function ExpensesTab({ expenses, today, onChanged }: { expenses: 
       </div>
 
       <ExpenseDialog mode={mode} onClose={() => setMode(null)} todayYm={today.slice(0, 7)} onSaved={onChanged} />
+      <ScenarioDialog expense={scnFor} item={scnFor ? scnById.get(scnFor.id) : undefined} todayYm={today.slice(0, 7)} onClose={() => setScnFor(null)} onSaved={onScenarioChanged} />
     </div>
   )
 }

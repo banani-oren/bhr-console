@@ -4,7 +4,12 @@
 // VAT + מקדמות worked examples, a negative VAT month, a bonus paid in M+1 (also through the real bonus.ts engine),
 // the overdue toggle, fallen / unapproved deals excluded, planned placement by terms, opening carried from a
 // mid-month balance entry, and the closing chain.
-import { writeFileSync } from 'node:fs'
+//
+// Repair 63 adds (bottom of the file): break-even ≈ fixed ÷ 0.89 by hand, the required-revenue plan (engine re-run
+// proves closing ≥ 0 from the target), 3 months asks for more than 12, scenario pause / amount, quarter sums, and
+// PARITY with the Repair 62 engine (taken from git, commit ea8fc39) when no Repair 63 feature is on.
+import { writeFileSync, unlinkSync } from 'node:fs'
+import { execSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import { build } from 'rolldown'
@@ -14,16 +19,28 @@ const tmp = (process.env.TEMP ?? '.').split(String.fromCharCode(92)).join('/')
 const stub = `${tmp}/r62-supabase-stub.ts`
 writeFileSync(stub, 'export const supabase = null as unknown as never\n')
 const bundle = `${tmp}/r62-cashflow.bundle.mjs`
-await build({
-  input: resolve(root, 'src/lib/cashflow.ts'),
-  resolve: { alias: { '@': resolve(root, 'src') } },
-  // billingEvents.ts imports the browser Supabase client — the engine never touches it; stub it out
-  plugins: [{ name: 'stub-supabase', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }],
-  platform: 'node',
-  output: { file: bundle, format: 'esm' },
-  logLevel: 'silent',
-})
+const r62bundle = `${tmp}/r62-engine-orig.bundle.mjs`
+// one entry = the engine + the Repair 63 plan module; the Repair 62 engine itself is rebuilt from git for parity
+const entry = resolve(root, 'src/lib/__r63_test_entry.ts')
+const r62src = resolve(root, 'src/lib/__r62_engine.ts')
+writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\n")
+writeFileSync(r62src, execSync('git show ea8fc39:src/lib/cashflow.ts', { cwd: root, encoding: 'utf8' }))
+// billingEvents.ts imports the browser Supabase client — the engine never touches it; stub it out
+const stubPlugin = { name: 'stub-supabase', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }
+try {
+  for (const [input, file] of [[entry, bundle], [r62src, r62bundle]]) {
+    await build({
+      input,
+      resolve: { alias: { '@': resolve(root, 'src') } },
+      plugins: [stubPlugin],
+      platform: 'node',
+      output: { file, format: 'esm' },
+      logLevel: 'silent',
+    })
+  }
+} finally { unlinkSync(entry); unlinkSync(r62src) }
 const C = await import(pathToFileURL(bundle).href + '?t=' + Date.now())
+const R62 = await import(pathToFileURL(r62bundle).href + '?t=' + Date.now())
 
 let fails = 0, passes = 0
 const check = (name, got, want) => {
@@ -197,6 +214,128 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   const a = C.buildCashflow(base({ expenses }))
   const b = C.buildCashflow(base({ expenses, includePrivate: false }))
   check('private toggle removes exactly the private rows', a.months[1].outflow - b.months[1].outflow, 630000)
+}
+
+// ═══ Repair 63 ═══════════════════════════════════════════════════════════════
+// Parity: with no Repair 63 feature on, the engine output is byte-identical to the Repair 62 engine (git ea8fc39).
+{
+  const fixtures = {
+    carried: base({
+      today: '2026-12-20',
+      balances: [{ id: 'b0', as_of: '2026-11-01', amount_agorot: 999, note: null }, { id: 'b1', as_of: '2026-12-08', amount_agorot: -4750000, note: null }],
+      deals: [deal('d1'), deal('d8', { net_invoice_amount: 500 })], clients,
+      events: [ev('e1', { amount: 1000, status: 'paid', inv: '1', paid: '2026-12-12' }), ev('e0', { amount: 4000, status: 'paid', inv: '2', paid: '2026-11-05' }),
+        ev('e2', { amount: 2000, status: 'billed', inv: '3', due: '2026-11-30' }), ev('e3', { amount: 3000, status: 'billed', inv: '4', due: '2027-02-02' }),
+        ev('e4', { amount: 6000, status: 'pending', billing: '2027-01-10' })],
+      expenses: [exp({ id: 'a', amount: 30000, day: 10, vat: true }), exp({ id: 'b', amount: 20000, freq: 'quarterly', day: 1 }), exp({ id: 'c', amount: 900000, freq: 'installments', count: 4, day: 25 }),
+        exp({ id: 'p', amount: 50000, category: 'private', day: 3 })],
+      bonuses: [{ employee: 'נועה', month: '2026-11', amount: 120000, forecast: false }, { employee: 'נועה', month: '2026-12', amount: 210000, forecast: true }],
+    }),
+  }
+  fixtures.noPrivateNoOverdue = { ...fixtures.carried, includePrivate: false, includeOverdue: false }
+  fixtures.noPlanned = { ...fixtures.carried, includePlanned: false }
+  fixtures.noBalance = { ...fixtures.carried, balances: [] }
+  for (const [k, x] of Object.entries(fixtures)) {
+    check(`parity with Repair 62: ${k}`, JSON.stringify(C.buildCashflow(x)) === JSON.stringify(R62.buildCashflow(x)), true)
+  }
+  const h13 = C.buildCashflow({ ...fixtures.carried, horizon: 13 }), h12 = C.buildCashflow(fixtures.carried)
+  // (only the last month's low-balance flag may differ: it looks at the NEXT month's outflows, unknown at horizon 12)
+  const strip = (ms) => JSON.stringify(ms.map((m, i) => (i === 11 ? { ...m, lowBalance: null } : m)))
+  check('horizon 13: the first 12 months are the 12-month result', strip(h13.months.slice(0, 12)) === strip(h12.months), true)
+  const z = C.buildCashflow({ ...fixtures.carried, extraRevenue: {} })
+  check('empty extraRevenue → same closings, empty target rows', [z.months.map((m) => m.closing).join(), z.months.every((m) => m.target.length === 0)], [h12.months.map((m) => m.closing).join(), true])
+  check('applyScenario with no items = the same expenses', JSON.stringify(C.buildCashflow({ ...fixtures.carried, expenses: C.applyScenario(fixtures.carried.expenses, []) })) === JSON.stringify(h12), true)
+}
+// Break-even = (fixed − input VAT) ÷ (1 − 11%), worked by hand.
+{
+  const be = C.breakEvenRevenue([exp({ amount: 8900000 })], S, true)
+  check('break-even: fixed ₪89,000, no VAT → ₪89,000 ÷ 0.89 = ₪100,000', [be.fixed, be.inputVat, be.revenue, be.factorBp], [8900000, 0, 10000000, 8900])
+  const be2 = C.breakEvenRevenue([exp({ amount: 8900000 }), exp({ id: 'v', amount: 1180000, vat: true }), exp({ id: 'o', amount: 999999, freq: 'one_time' }), exp({ id: 'p', amount: 100, category: 'private' })], S, false)
+  // fixed 89,000 + 11,800 = 100,800; input VAT 1,800 → 99,000 ÷ 0.89 = 111,235.955… → ₪111,235.96 (rounded up to the agora)
+  check('break-even with a VAT expense (one-time and private excluded) = ₪111,235.96', [be2.fixed, be2.inputVat, be2.revenue], [10080000, 180000, 11123596])
+  // engine proof: revenue = break-even every month → the closing stays flat from the 2nd month on
+  const months = Array.from({ length: 12 }, (_, k) => C.addMonths('2026-12', k))
+  const r = C.buildCashflow(base({ expenses: [exp({ amount: 8900000, day: 20 })], extraRevenue: Object.fromEntries(months.map((m) => [m, be.revenue])) }))
+  check('engine: at break-even every month after the first is flat (Δ = 0)', r.months.slice(1).map((m) => m.closing - m.opening), Array(11).fill(0))
+  check('engine: target line = ₪118,000 incl. VAT, its VAT and מקדמות paid next month', [r.months[1].target[0].amount, r.months[1].out.find((l) => l.kind === 'vat').amount, r.months[1].out.find((l) => l.kind === 'advance').amount], [11800000, 1800000, 1100000])
+}
+// Required-revenue plan: −₪500,000 today, ₪50,000 a month out.
+{
+  const input = base({ balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -50000000, note: null }], expenses: [exp({ amount: 5000000, day: 20 })] })
+  const p3 = C.requiredRevenuePlan(input, { recoverByMonth: '2027-03' })
+  const T = 3
+  const rerun = C.buildCashflow({ ...input, extraRevenue: p3.extra, horizon: p3.months.length })
+  check('plan: an independent engine re-run reproduces the plan closings', rerun.months.map((m) => m.closing), p3.months.map((m) => m.closingWithTarget))
+  check('plan: closing ≥ 0 from the target month (Mar 2027) on', rerun.months.slice(T).every((m) => m.closing >= 0), true)
+  check('plan: before the target, never worse than today\'s opening', rerun.months.slice(0, T).every((m) => m.closing >= rerun.months[0].opening), true)
+  check('plan: every closing ≥ its glide-path floor', rerun.months.every((m, i) => m.closing >= p3.months[i].floor), true)
+  check('plan: minimal — where revenue was added the closing sits on the floor (≤ 1 agora above)', p3.months.filter((m) => m.extraNet > 0).every((m) => m.closingWithTarget - m.floor <= 1), true)
+  check('plan: floors = glide path −375k, −250k, −125k, then 0', p3.months.slice(0, 5).map((m) => m.floor), [-37500000, -25000000, -12500000, 0, 0])
+  check('plan: required = forecast + extra (no forecast here)', p3.months.every((m) => m.requiredNet === m.forecastNet + m.extraNet), true)
+  check('plan: hypothetical revenue carries no bonus line', rerun.months.every((m) => m.out.every((l) => l.kind !== 'bonus')), true)
+  const p12 = C.requiredRevenuePlan(input, { recoverByMonth: '2027-12' })
+  check('plan to 12 months extends the horizon to 13', p12.months.length, 13)
+  check('a 3-month target asks for more revenue per month than a 12-month one', p3.avgRequiredToTarget > p12.avgRequiredToTarget, true)
+  check('…and more in its first month', p3.months[0].extraNet > p12.months[0].extraNet, true)
+  // a positive balance needs nothing until outflows eat it
+  const rich = C.requiredRevenuePlan(base({ balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: 100000000, note: null }], expenses: [exp({ amount: 5000000, day: 20 })] }), { recoverByMonth: '2027-03' })
+  check('plan: ₪1M positive → no extra in the first month', rich.months[0].extraNet, 0)
+  check('netForGross: smallest net whose gross ≥ need', [C.netForGross(118, 1800), C.netForGross(119, 1800), C.netForGross(0, 1800)], [100, 101, 0])
+}
+// Scenario (mirrors cashflow_apply_scenario()).
+{
+  const m = exp({ id: 'm', amount: 100000, day: 5 })
+  const q = exp({ id: 'q', amount: 30000, freq: 'quarterly', day: 5 })
+  const f = exp({ id: 'f', amount: 7000, start: '2027-04-01' })
+  const occ = (es, id) => es.filter((e) => e.id === id).flatMap((e) => C.expandExpense(e, '2026-12', '2027-06')).map((o) => [o.date.slice(0, 7), o.amount])
+  const paused = C.applyScenario([m], [{ id: 's', expense_id: 'm', action: 'pause', from_month: '2027-02-01', new_amount_agorot: null }])
+  check('scenario pause from 02/2027 → end_month 01/2027', [paused.length, paused[0].end_month], [1, '2027-01-01'])
+  check('scenario pause: occurrences only Dec + Jan', occ(paused, 'm'), [['2026-12', 100000], ['2027-01', 100000]])
+  const amt = C.applyScenario([m], [{ id: 's', expense_id: 'm', action: 'amount', from_month: '2027-03-01', new_amount_agorot: 40000 }])
+  check('scenario amount ₪400 from 03/2027 → split (same id)', [amt.length, amt[0].end_month, amt[1].start_month, amt[1].amount_agorot, amt[1].id], [2, '2027-02-01', '2027-03-01', 40000, 'm'])
+  check('scenario amount: ₪1,000 to Feb, ₪400 from Mar', occ(amt, 'm').map((x) => x[1]), [100000, 100000, 100000, 40000, 40000, 40000, 40000])
+  const qa = C.applyScenario([q], [{ id: 's', expense_id: 'q', action: 'amount', from_month: '2027-02-01', new_amount_agorot: 0 }])
+  check('scenario amount on a quarterly row keeps its phase (next charge 03/2027)', occ(qa, 'q'), [['2026-12', 30000], ['2027-03', 0], ['2027-06', 0]])
+  const early = C.applyScenario([f], [{ id: 's', expense_id: 'f', action: 'pause', from_month: '2027-01-01', new_amount_agorot: null }])
+  check('scenario pause before the expense starts → inactive', early[0].active, false)
+  const r = C.buildCashflow(base({ expenses: amt }))
+  check('engine on a split expense: one item row', r.items.filter((i) => i.itemKey === 'm').length, 1)
+  check('monthly saving: pause = monthly equivalent; amount = the difference', [C.scenarioMonthlySaving(m, { action: 'pause' }), C.scenarioMonthlySaving(m, { action: 'amount', new_amount_agorot: 40000 })], [100000, 60000])
+  check('amount change refused for installments / one-time', [C.scenarioAmountAllowed({ frequency: 'installments' }), C.scenarioAmountAllowed({ frequency: 'one_time' }), C.scenarioAmountAllowed({ frequency: 'annual' })], [false, false, true])
+}
+// Quarters.
+{
+  const input = base({ balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -4750000, note: null }], deals: [deal('d1')], clients,
+    events: [ev('e1', { amount: 10000, status: 'billed', inv: '1', due: '2027-01-20' }), ev('e2', { amount: 20000, status: 'pending', billing: '2027-04-10' })],
+    expenses: [exp({ amount: 3000000, day: 20 }), exp({ id: 'z', amount: 52400, freq: 'annual', start: '2027-06-01', day: 25 })] })
+  check('next quarters from 10/12/2026 = Q1–Q4 2027', C.nextQuarters('2026-12-10'), ['2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'])
+  check('horizon to the end of Q4 2027 = 13 months', C.horizonToQuarter('2026-12-10'), 13)
+  check('horizon from January = 15 months', C.horizonToQuarter('2027-01-05'), 15)
+  const r = C.buildCashflow({ ...input, horizon: 13 })
+  const qs = C.toQuarters(r.months)
+  check('quarters: Q4 2026 (partial, December) + Q1–Q4 2027', qs.map((q) => [q.key, q.months.length, q.partial]), [['2026-Q4', 1, true], ['2027-Q1', 3, false], ['2027-Q2', 3, false], ['2027-Q3', 3, false], ['2027-Q4', 3, false]])
+  let ok = true
+  for (const q of qs) {
+    const ms = r.months.filter((m) => q.months.includes(m.key))
+    if (q.inflow !== ms.reduce((s, m) => s + m.inflow, 0) || q.outflow !== ms.reduce((s, m) => s + m.outflow, 0)) ok = false
+    if (q.opening !== ms[0].opening || q.closing !== ms[ms.length - 1].closing) ok = false
+    if (q.closing !== q.opening + q.inflow - q.outflow) ok = false
+  }
+  check('quarter = Σ of its months (flows), first opening, last closing, closing = opening + in − out', ok, true)
+  check('sumByQuarter of the plan rows', C.sumByQuarter(r.months.map((m) => m.key), () => 1).map((x) => x.total), [1, 3, 3, 3, 3])
+  check('quarter end / label', [C.quarterEnd('2027-Q2'), C.quarterLabel('2027-Q2'), C.quarterOf('2027-06')], ['2027-06', 'Q2 2027', '2027-Q2'])
+}
+// History + placement average.
+{
+  const events = [ev('a', { amount: 6000, status: 'paid', paid: '2026-11-03' }), ev('b', { amount: 1200, status: 'paid', paid: '2026-06-30' }),
+    ev('c', { amount: 2400, status: 'paid', paid: '2026-05-01' }), ev('d', { amount: 99999, status: 'paid', paid: '2026-12-01' }), ev('e', { amount: 500, status: 'billed', inv: 'x' })]
+  const h = C.historicalAverages(events, '2026-12-10')
+  check('history: last 6 complete months = Jun–Nov (₪7,200 ÷ 6), 12 = Dec 2025–Nov 2026 (₪9,600 ÷ 12); current month ignored', [h.avg6, h.avg12], [120000, 80000])
+  const deals = [deal('g1', { service_type: 'גיוס', close_date: '2026-03-01', net_invoice_amount: 20000 }), deal('g2', { service_type: 'גיוס', close_date: '2026-11-30', net_invoice_amount: 10000 }),
+    deal('g3', { service_type: 'גיוס', close_date: '2026-12-01', net_invoice_amount: 99000 }), deal('g4', { service_type: 'גיוס', close_date: '2026-10-01', net_invoice_amount: 50000, placement_status: 'not_completed' }),
+    deal('h1', { service_type: 'הדרכה', close_date: '2026-10-01', net_invoice_amount: 7000 }), deal('g5', { service_type: 'גיוס', close_date: '2025-11-30', net_invoice_amount: 1 })]
+  const p = C.placementAverage(deals, (d) => d.service_type, '2026-12-10')
+  check('placement average: גיוס closed Dec 2025–Nov 2026, not fallen → (20,000 + 10,000) ÷ 2', [p.count, p.avg, p.from, p.to], [2, 1500000, '2025-12', '2026-11'])
 }
 
 console.log(`\n${passes} passed, ${fails} failed`)

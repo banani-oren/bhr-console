@@ -139,6 +139,11 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   salary_payment_day: 'יום תשלום משכורת',
   include_overdue_in_current_month: 'כולל באיחור',
   include_planned_not_invoiced: 'כולל צפי (טרם הופק)',
+  // cashflow scenario (Repair 63)
+  tag: 'תגית',
+  action: 'פעולה בתרחיש',
+  from_month: 'מחודש',
+  new_amount_agorot: 'סכום בתרחיש',
 }
 
 const MONEY_KEYS = new Set([
@@ -147,11 +152,11 @@ const MONEY_KEYS = new Set([
 ])
 const PERCENT_KEYS = new Set(['commission_percent', 'supplier_percent'])
 // Repair 62: cashflow amounts are integer agorot, rates are basis points
-const AGOROT_KEYS = new Set(['amount_agorot'])
+const AGOROT_KEYS = new Set(['amount_agorot', 'new_amount_agorot'])
 const BP_KEYS = new Set(['vat_rate_bp', 'advance_tax_rate_bp'])
-const MONTH_KEYS = new Set(['start_month', 'end_month'])
+const MONTH_KEYS = new Set(['start_month', 'end_month', 'from_month'])
 const BOOL_KEYS = new Set(['needs_approval', 'is_billable', 'due_date_is_manual', 'time_log_enabled', 'invoice_sent', 'invoice_send_date_is_manual', 'changed_after_approval'])
-const HIDDEN_DETAIL_KEYS = new Set(['id', 'transaction_id', 'client_id', 'service_type_id', 'supplier_id', 'created_by', 'approved_by', 'profile_id', 'team_member_id', 'month', 'year'])
+const HIDDEN_DETAIL_KEYS = new Set(['id', 'transaction_id', 'client_id', 'service_type_id', 'supplier_id', 'created_by', 'approved_by', 'profile_id', 'team_member_id', 'month', 'year', 'expense_id'])
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 2 })
 
@@ -175,7 +180,8 @@ export function formatAuditValue(key: string, v: unknown): string {
   if (PERCENT_KEYS.has(key) && Number.isFinite(Number(v))) return `${Number(v)}%`
   if (AGOROT_KEYS.has(key) && Number.isFinite(Number(v))) return ILS.format(Number(v) / 100)
   if (BP_KEYS.has(key) && Number.isFinite(Number(v))) return `${Number(v) / 100}%`
-  if (MONTH_KEYS.has(key) && typeof v === 'string' && /^d{4}-d{2}/.test(v)) return `${v.slice(5, 7)}/${v.slice(0, 4)}`
+  if (MONTH_KEYS.has(key) && typeof v === 'string' && /^\d{4}-\d{2}/.test(v)) return `${v.slice(5, 7)}/${v.slice(0, 4)}`
+  if (key === 'action' && (v === 'pause' || v === 'amount')) return v === 'pause' ? 'השהיה' : 'שינוי סכום'
   if (key === 'placement_status') return v === 'not_completed' ? 'לא הושלמה' : v === 'active' ? 'פעילה' : String(v)
   if (key === 'cancelled_reason' && v === 'placement_not_completed') return 'ההשמה לא הושלמה'
   if (key === 'billed_transaction_id') return `עסקה ${String(v).slice(0, 8)}`
@@ -195,6 +201,7 @@ export const ENTITY_LABEL: Record<string, string> = {
   cashflow_expenses: 'הוצאה (תזרים)', // Repair 62
   cashflow_bank_balances: 'יתרת בנק (תזרים)',
   cashflow_settings: 'הגדרות תזרים',
+  cashflow_scenario_items: 'תרחיש חיסכון (תזרים)', // Repair 63
 }
 
 /** Key fields of an insert/delete snapshot, for the collapsed "הצג פרטים" view. */

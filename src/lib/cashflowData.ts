@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { fetchBonusEvents, type BonusEvent } from '@/lib/bonus'
 import type { CfBalance, CfClient, CfDeal, CfEvent, CfExpense, CfSettings } from '@/lib/cashflow'
+import type { CfScenarioItem } from '@/lib/cashflowPlan'
 import type { Profile } from '@/lib/types'
 
 export const CF_KEYS = {
@@ -11,6 +12,7 @@ export const CF_KEYS = {
   expenses: ['cashflow', 'expenses'] as const,
   balances: ['cashflow', 'balances'] as const,
   sources: ['cashflow', 'sources'] as const,
+  scenario: ['cashflow', 'scenario'] as const, // Repair 63
 }
 
 export type CfSettingsRow = CfSettings & { id: string }
@@ -36,17 +38,19 @@ export const useCfBalances = () => useQuery({
     .map((b) => ({ ...b, amount_agorot: Number(b.amount_agorot) })),
 })
 
-export type CfSources = { events: CfEvent[]; deals: CfDeal[]; clients: CfClient[] }
+export type CfSources = { events: CfEvent[]; deals: CfDeal[]; clients: CfClient[]; serviceTypes: { id: string; name: string }[] }
 /** The billing data the inflows and the taxes are computed from — one batch, no per-row query. */
 export const useCfSources = () => useQuery({
   queryKey: CF_KEYS.sources,
   queryFn: async (): Promise<CfSources> => {
-    const [ev, tx, cl] = await Promise.all([
-      supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date'),
-      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name'),
+    // Repair 63: + invoice_sent / invoice_send_date (insights), service type + close date (average per placement)
+    const [ev, tx, cl, st] = await Promise.all([
+      supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
+      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date'),
       supabase.from('clients').select('id, name, payment_terms'),
+      supabase.from('service_types').select('id, name'),
     ])
-    return { events: must(ev) as CfEvent[], deals: must(tx) as CfDeal[], clients: must(cl) as CfClient[] }
+    return { events: must(ev) as CfEvent[], deals: must(tx) as CfDeal[], clients: must(cl) as CfClient[], serviceTypes: must(st) as { id: string; name: string }[] }
   },
 })
 
@@ -68,6 +72,8 @@ export async function saveExpense(id: string | null, draft: ExpenseDraft): Promi
     frequency: draft.frequency, day_of_month: draft.day_of_month, start_month: draft.start_month, end_month: draft.end_month,
     installments_count: draft.frequency === 'installments' ? draft.installments_count : null,
     review_note: draft.review_note?.trim() ? draft.review_note.trim() : null, active: draft.active,
+    // Repair 63: the optional tag travels only when the dialog sent one (undefined → column untouched)
+    ...(draft.tag !== undefined ? { tag: draft.tag || null } : {}),
   }
   const r = id
     ? await supabase.from('cashflow_expenses').update(payload).eq('id', id).select('id')
@@ -94,6 +100,35 @@ export async function updateSettings(id: string, patch: Partial<CfSettings>) {
   const r = await supabase.from('cashflow_settings').update(patch).eq('id', id).select('id')
   if (r.error) throw new Error(r.error.message)
   if (!r.data?.length) throw new Error('השמירה נדחתה (אין הרשאה)')
+}
+
+// ── Repair 63: the savings scenario (a draft — never changes a real expense until "החל") ──
+export const useCfScenario = () => useQuery({
+  queryKey: CF_KEYS.scenario,
+  queryFn: async () => (must(await supabase.from('cashflow_scenario_items').select('id, expense_id, action, from_month, new_amount_agorot').order('created_at')) as CfScenarioItem[])
+    .map((i) => ({ ...i, new_amount_agorot: i.new_amount_agorot == null ? null : Number(i.new_amount_agorot) })),
+})
+/** One scenario row per expense (upsert on expense_id). */
+export async function saveScenarioItem(expenseId: string, action: 'pause' | 'amount', fromMonth: string, amountAgorot: number | null) {
+  const r = await supabase.from('cashflow_scenario_items')
+    .upsert({ expense_id: expenseId, action, from_month: fromMonth, new_amount_agorot: action === 'amount' ? amountAgorot : null }, { onConflict: 'expense_id' })
+    .select('id')
+  if (r.error) throw new Error(r.error.message)
+  if (!r.data?.length) throw new Error('השמירה נדחתה (אין הרשאה)')
+}
+export async function deleteScenarioItem(expenseId: string) {
+  const r = await supabase.from('cashflow_scenario_items').delete().eq('expense_id', expenseId).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
+export async function clearScenario() {
+  const r = await supabase.from('cashflow_scenario_items').delete().not('id', 'is', null).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
+/** cashflow_apply_scenario(): applies every item to the real expenses (one DB transaction) and clears the scenario. */
+export async function applyScenarioToExpenses(): Promise<{ paused: number; changed: number; new_rows: number }> {
+  const r = await supabase.rpc('cashflow_apply_scenario')
+  if (r.error) throw new Error(r.error.message)
+  return r.data as { paused: number; changed: number; new_rows: number }
 }
 
 /** Hebrew text for a failed save (DB check violations included). */

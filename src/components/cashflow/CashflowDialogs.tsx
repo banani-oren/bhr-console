@@ -16,6 +16,7 @@ import {
   CATEGORIES, CATEGORY_LABEL, FREQUENCIES, FREQUENCY_LABEL, agorotToInput, fmtAg, parseShekelsToAgorot,
   type CfBalance, type CfCategory, type CfExpense, type CfFrequency, type CfSettings,
 } from '@/lib/cashflow'
+import { TAG_LABEL } from '@/lib/cashflowPlan'
 import { addBalance, cfErrorText, saveExpense, updateSettings, type CfSettingsRow, type ExpenseDraft } from '@/lib/cashflowData'
 
 const dmy = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`
@@ -97,17 +98,19 @@ export type ExpenseDialogMode = { kind: 'new' } | { kind: 'edit'; expense: CfExp
 type Form = {
   name: string; category: CfCategory; amount: string; includes_vat: boolean; frequency: CfFrequency; day: string
   start: string; end: string; count: string; note: string; active: boolean
+  /** Repair 63: optional tag ('' = none) */
+  tag: string
 }
 const formOf = (mode: ExpenseDialogMode, todayYm: string): Form => {
   if (mode.kind === 'new') {
-    return { name: '', category: 'business_fixed', amount: '', includes_vat: false, frequency: 'monthly', day: '1', start: todayYm, end: '', count: '', note: '', active: true }
+    return { name: '', category: 'business_fixed', amount: '', includes_vat: false, frequency: 'monthly', day: '1', start: todayYm, end: '', count: '', note: '', active: true, tag: '' }
   }
   const e = mode.expense
   return {
     name: mode.kind === 'duplicate' ? `${e.name} (עותק)` : e.name, category: e.category, amount: agorotToInput(Number(e.amount_agorot)),
     includes_vat: e.includes_vat, frequency: e.frequency, day: String(e.day_of_month), start: e.start_month.slice(0, 7),
     end: e.end_month ? e.end_month.slice(0, 7) : '', count: e.installments_count ? String(e.installments_count) : '', note: e.review_note ?? '',
-    active: mode.kind === 'duplicate' ? true : e.active,
+    active: mode.kind === 'duplicate' ? true : e.active, tag: e.tag ?? '',
   }
 }
 
@@ -139,7 +142,7 @@ export function ExpenseDialog({ mode, onClose, todayYm, onSaved }: {
     const draft: ExpenseDraft = {
       name: form.name, category: form.category, amount_agorot: amount, includes_vat: form.includes_vat, frequency: form.frequency,
       day_of_month: day, start_month: `${form.start}-01`, end_month: form.end ? `${form.end}-01` : null,
-      installments_count: count, review_note: form.note || null, active: form.active,
+      installments_count: count, review_note: form.note || null, active: form.active, tag: form.tag || null,
     }
     setBusy(true); setErr(null)
     try { await saveExpense(mode.kind === 'edit' ? mode.expense.id : null, draft); onSaved(); onClose() } catch (e) { setErr(cfErrorText(e)) } finally { setBusy(false) }
@@ -199,6 +202,16 @@ export function ExpenseDialog({ mode, onClose, todayYm, onSaved }: {
           <div className="col-span-2 grid gap-1">
             <Label htmlFor="ex-note">הערה לבדיקה (מסמן ״לבדיקה״)</Label>
             <Textarea id="ex-note" rows={2} maxLength={500} value={form.note} onChange={(e) => set('note', e.target.value)} data-testid="ex-note" />
+          </div>
+          <div className="col-span-2 grid gap-1">
+            <Label>תגית (רשות — לזיהוי כלים כפולים)</Label>
+            <Select value={form.tag || 'none'} onValueChange={(v) => set('tag', !v || v === 'none' ? '' : String(v))}>
+              <SelectTrigger className="w-full" data-testid="ex-tag"><span className="truncate text-sm">{form.tag ? (TAG_LABEL[form.tag] ?? form.tag) : 'ללא'}</span></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">ללא</SelectItem>
+                {Object.entries(TAG_LABEL).map(([k, l]) => <SelectItem key={k} value={k}>{l}</SelectItem>)}
+              </SelectContent>
+            </Select>
           </div>
           <div className="col-span-2 flex items-center gap-2">
             <Switch checked={form.active} onCheckedChange={(v) => set('active', v)} data-testid="ex-active" />

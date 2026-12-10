@@ -67,6 +67,8 @@ export type CfExpense = {
   installments_count: number | null
   review_note: string | null
   active: boolean
+  /** Repair 63: optional group of a subscription ("ai", "telecom" …) — the "כפילות אפשרית" insight */
+  tag?: string | null
 }
 export type CfSettings = {
   vat_rate_bp: number
@@ -92,6 +94,9 @@ export type CfEvent = {
   due_date: string | null
   billing_date: string | null
   payment_date: string | null
+  /** Repair 63 (insights only): the Repair 36 send state */
+  invoice_sent?: boolean | null
+  invoice_send_date?: string | null
 }
 export type CfDeal = {
   id: string
@@ -103,13 +108,17 @@ export type CfDeal = {
   approved_at?: string | null
   position_name?: string | null
   candidate_name?: string | null
+  /** Repair 63 (average per placement only) */
+  service_type?: string | null
+  service_type_id?: string | null
+  close_date?: string | null
 }
 export type CfClient = { id: string; name: string; payment_terms: string | null }
 /** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
 export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
 
 // ── output types ────────────────────────────────────────────────────────────
-export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance'
+export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance' | 'target'
 export type CfLine = {
   id: string
   kind: CfLineKind
@@ -149,6 +158,8 @@ export type CfMonth = {
   closing: number
   negative: boolean
   lowBalance: boolean
+  /** Repair 63: hypothetical new revenue (only when CfInput.extraRevenue is given; counted in inflow and in the taxes) */
+  target?: CfLine[]
 }
 export type CfResult = {
   today: string
@@ -276,6 +287,11 @@ export type CfInput = {
   includeOverdue: boolean
   includePlanned: boolean
   horizon?: number
+  /**
+   * Repair 63: hypothetical NEW revenue before VAT per month ('YYYY-MM' → agorot). It enters as cash in that month at
+   * amount × (1 + VAT) and drives VAT and מקדמות of M+1 exactly like real income; no bonus. Absent → Repair 62 output.
+   */
+  extraRevenue?: Record<string, number>
 }
 
 /** The latest bank-balance entry: by as_of, then by created_at. */
@@ -365,6 +381,16 @@ export function buildCashflow(input: CfInput): CfResult {
     const planned = input.includePlanned ? plannedAll.filter((l) => inMonth(l, ym)) : []
     return { invoiced, overdue, planned }
   }
+  // Repair 63: hypothetical new revenue (the required-revenue plan) — one line per month, dated the last day of the month
+  const extra = input.extraRevenue
+  const targetOf = (ym: string): CfLine[] => {
+    const net = extra ? Math.round(Number(extra[ym]) || 0) : 0
+    if (!extra || net <= 0) return []
+    return [{
+      id: `target:${ym}`, kind: 'target', date: dateIn(ym, 31), amount: grossOf(net, vat), net, label: 'הכנסה חדשה נדרשת',
+      desc: 'יעד הכנסות (היפותטי) · לא כולל בונוס על הכנסה חדשה', flag: 'יעד',
+    }]
+  }
 
   // ── actual collections (gross) ──
   const collected: CfLine[] = events
@@ -377,7 +403,8 @@ export function buildCashflow(input: CfInput): CfResult {
   const expLines: CfLine[] = []
   const occFrom = addMonths(firstWorkYm, 0)
   for (const e of exps) {
-    items.push({ category: e.category, itemKey: e.id, label: e.name, reviewNote: e.review_note, expenseId: e.id })
+    // Repair 63: a scenario split keeps the expense id on both parts → one item row (ids are unique in real data)
+    if (!items.some((i) => i.itemKey === e.id)) items.push({ category: e.category, itemKey: e.id, label: e.name, reviewNote: e.review_note, expenseId: e.id })
     for (const o of expandExpense(e, occFrom, lastYm)) {
       expLines.push({
         id: `exp:${e.id}:${o.date}`, kind: 'expense', date: o.date, amount: o.amount, label: e.name,
@@ -411,7 +438,7 @@ export function buildCashflow(input: CfInput): CfResult {
     if (ym <= ym0) for (const l of collected) if (inMonth(l, ym)) { gross += l.amount; n++ }
     if (ym >= ym0) {
       const f = monthInflows(ym)
-      for (const l of [...f.invoiced, ...f.overdue, ...f.planned]) { gross += l.amount; n++ }
+      for (const l of [...f.invoiced, ...f.overdue, ...f.planned, ...targetOf(ym)]) { gross += l.amount; n++ }
     }
     return { gross, lines: n }
   }
@@ -456,12 +483,13 @@ export function buildCashflow(input: CfInput): CfResult {
   for (const ym of keys) {
     const f = monthInflows(ym)
     const out = allOut.filter((l) => inMonth(l, ym) && (ym !== ym0 || l.date > today)).sort((a, b) => a.date.localeCompare(b.date))
-    const inflow = [...f.invoiced, ...f.overdue, ...f.planned].reduce((s, l) => s + l.amount, 0)
+    const target = targetOf(ym)
+    const inflow = [...f.invoiced, ...f.overdue, ...f.planned, ...target].reduce((s, l) => s + l.amount, 0)
     const outflow = out.reduce((s, l) => s + l.amount, 0)
     const closing = opening + inflow - outflow
     months.push({
       key: ym, label: cfMonthLabel(ym), opening, ...f, inflow, out, outflow, closing,
-      negative: closing < 0, lowBalance: false,
+      negative: closing < 0, lowBalance: false, ...(extra ? { target } : {}),
     })
     opening = closing
   }

@@ -1,9 +1,11 @@
 // Repair 62 — the 12-month cash-flow table. Months are columns (RTL: the current month first, on the right), rows are
 // grouped (יתרת פתיחה · כניסות · יציאות by category · יתרת סגירה). EVERY cell is a button that opens the drill-down of
 // the exact lines behind it (the host builds the DrillSpec). The first column is sticky; the table scrolls inside its card.
+// Repair 63: optional rows when the revenue target / the savings scenario are shown (without them: Repair 62 as is).
 import { Fragment, useState } from 'react'
 import { ChevronDown, ChevronLeft, AlertTriangle } from 'lucide-react'
 import { CATEGORIES, CATEGORY_LABEL, type CfCategory, type CfLine, type CfMonth, type CfResult } from '@/lib/cashflow'
+import type { PlanMonth } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -15,17 +17,19 @@ export type CellRef =
   | { row: 'invoiced' | 'overdue' | 'planned'; month: string }
   | { row: 'category'; category: CfCategory; month: string }
   | { row: 'item'; category: CfCategory; itemKey: string; month: string }
+  // Repair 63
+  | { row: 'required' | 'gap' | 'targetClosing' | 'saving'; month: string }
 
 const sum = (ls: CfLine[]) => ls.reduce((s, l) => s + l.amount, 0)
 
-function Cell({ ag, onClick, testid, className, strong }: { ag: number; onClick: () => void; testid: string; className?: string; strong?: boolean }) {
+function Cell({ ag, onClick, testid, className, strong, tone, showZero }: { ag: number; onClick: () => void; testid: string; className?: string; strong?: boolean; tone?: string | false; showZero?: boolean }) {
   return (
   <td className={cn('border-b border-border/60 p-0 text-left', className)}>
     <button type="button" onClick={onClick} data-testid={testid}
       className={cn('w-full px-2 py-1.5 text-left tabular-nums whitespace-nowrap hover:bg-purple-50 focus-visible:bg-purple-50 focus-visible:outline-none cursor-pointer',
-        ag === 0 && 'text-muted-foreground/60', ag < 0 && 'text-red-600', strong && 'font-semibold')}
+        ag === 0 && !showZero && 'text-muted-foreground/60', ag < 0 && 'text-red-600', strong && 'font-semibold', (ag !== 0 || showZero) && tone)}
       dir="ltr">
-      {ag === 0 ? '—' : cellMoney(ag)}
+      {ag === 0 && !showZero ? '—' : cellMoney(ag)}
     </button>
   </td>
   )
@@ -47,11 +51,15 @@ function Section({ label, span }: { label: string; span: number }) {
   )
 }
 
-export default function CashflowTable({ result, includePrivate, includeOverdue, onCell }: {
+export default function CashflowTable({ result, includePrivate, includeOverdue, onCell, plan, saving }: {
   result: CfResult
   includePrivate: boolean
   includeOverdue: boolean
   onCell: (c: CellRef) => void
+  /** Repair 63: the required-revenue plan by month ("הצג יעד") */
+  plan?: Map<string, PlanMonth> | null
+  /** Repair 63: monthly saving of the scenario by month ("הצג תרחיש חיסכון") */
+  saving?: Map<string, number> | null
 }) {
   const [open, setOpen] = useState<Set<CfCategory>>(new Set())
   const months = result.months
@@ -107,6 +115,18 @@ export default function CashflowTable({ result, includePrivate, includeOverdue, 
             <Head className="font-semibold">סה״כ כניסות</Head>
             {months.map((m) => <Cell key={m.key} ag={m.inflow} strong testid={`cf-inflow-${m.key}`} onClick={() => onCell({ row: 'inflow', month: m.key })} />)}
           </tr>
+          {plan && (
+            <>
+              <tr data-testid="cf-row-required">
+                <Head level={1} className="text-green-700">הכנסה נדרשת (לפני מע״מ)</Head>
+                {months.map((m) => <Cell key={m.key} ag={plan.get(m.key)?.requiredNet ?? 0} tone="text-green-700" testid={`cf-required-${m.key}`} onClick={() => onCell({ row: 'required', month: m.key })} />)}
+              </tr>
+              <tr data-testid="cf-row-gap">
+                <Head level={1}>פער מול הצפי</Head>
+                {months.map((m) => <Cell key={m.key} ag={plan.get(m.key)?.extraNet ?? 0} tone="text-amber-700" testid={`cf-gap-${m.key}`} onClick={() => onCell({ row: 'gap', month: m.key })} />)}
+              </tr>
+            </>
+          )}
 
           <Section label="יציאות" span={months.length} />
           {cats.map((c) => {
@@ -151,6 +171,12 @@ export default function CashflowTable({ result, includePrivate, includeOverdue, 
             <Head className="font-semibold">סה״כ יציאות</Head>
             {months.map((m) => <Cell key={m.key} ag={m.outflow} strong testid={`cf-outflow-${m.key}`} onClick={() => onCell({ row: 'outflow', month: m.key })} />)}
           </tr>
+          {saving && (
+            <tr data-testid="cf-row-saving">
+              <Head level={1}>חיסכון חודשי בתרחיש</Head>
+              {months.map((m) => <Cell key={m.key} ag={saving.get(m.key) ?? 0} testid={`cf-saving-${m.key}`} onClick={() => onCell({ row: 'saving', month: m.key })} />)}
+            </tr>
+          )}
 
           <tr className="bg-purple-50/50">
             <Head className="font-bold">יתרת סגירה</Head>
@@ -168,6 +194,15 @@ export default function CashflowTable({ result, includePrivate, includeOverdue, 
               </td>
             ))}
           </tr>
+          {plan && (
+            <tr data-testid="cf-row-target-closing">
+              <Head className="font-semibold text-green-700">יתרת סגירה עם היעד</Head>
+              {months.map((m) => {
+                const v = plan.get(m.key)?.closingWithTarget ?? 0
+                return <Cell key={m.key} ag={v} strong showZero tone={v >= 0 && 'text-green-700'} testid={`cf-target-closing-${m.key}`} onClick={() => onCell({ row: 'targetClosing', month: m.key })} />
+              })}
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

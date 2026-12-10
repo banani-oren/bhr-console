@@ -45,6 +45,7 @@ const ENTITY_OPTIONS = [
   { value: 'cashflow_expenses', label: 'הוצאות (תזרים)' },
   { value: 'cashflow_bank_balances', label: 'יתרות בנק (תזרים)' },
   { value: 'cashflow_settings', label: 'הגדרות תזרים' },
+  { value: 'cashflow_scenario_items', label: 'תרחיש חיסכון (תזרים)' },
 ]
 const ACTION_BADGE = {
   insert: { label: 'נוצר', cls: 'text-green-700 border-green-400' },
