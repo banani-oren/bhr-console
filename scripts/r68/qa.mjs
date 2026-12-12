@@ -1,0 +1,133 @@
+// Repair 68 — live UI QA on app.banani-hr.com with [TEST-R68] users + rows (seed-data.mjs). Guarded browser (cdp.mjs).
+import { launch, sleep } from './cdp.mjs'
+import { check, summary, sql } from './lib.mjs'
+const dlgText = (p) => p.ev(`document.querySelector('[data-testid="drilldown-dialog"]')?.innerText ?? ''`)
+const closeDlg = async (p) => { await p.escape(); await sleep(300) }
+const ag = (p, id) => p.ev(`Number(document.querySelector('[data-testid="${id}"]')?.dataset.agorot ?? 'NaN')`)
+
+// ── admin 1440 ──
+{
+  const p = await launch('admin', 1440)
+  await p.nav('/cashflow', 6000); await p.closePopups()
+  check('/cashflow loads (Block 1 + new block + Block 2)', await p.wait(`!!document.querySelector('[data-testid="cf-block-where"]') && !!document.querySelector('[data-testid="cf-block-plan"]')`, 15000))
+  const order = await p.ev(`(()=>{const ids=['cf-block-now','cf-block-where','cf-block-plan','cf-block-months','cf-advanced'];const els=ids.map(i=>document.querySelector('[data-testid="'+i+'"]'));if(els.some(e=>!e))return 'missing';for(let i=1;i<els.length;i++)if(!(els[i-1].compareDocumentPosition(els[i])&Node.DOCUMENT_POSITION_FOLLOWING))return 'bad '+ids[i];return 'ok'})()`)
+  check('order: איפה אני עומד היום → לאן הלך הכסף → התוכנית שלי → החודשים הקרובים → כלים מתקדמים', order === 'ok', order)
+  check('the new block is open by default', await p.ev(`!!document.querySelector('[data-testid="wm-body"]')`))
+  check('RTL', await p.ev(`getComputedStyle(document.querySelector('[data-testid="cf-block-where"]')).direction==='rtl'`))
+  // Block 1 texts kept + breakdown
+  const out = await p.tidText('cf-now-out')
+  check('Block 1 "ייצא עוד החודש" keeps its title + subtitle', /ייצא עוד החודש/.test(out) && /מהיום ועד סוף החודש/.test(out), out)
+  check('Block 1 keeps the other three numbers', (await p.count('[data-testid="cf-now-balance"],[data-testid="cf-now-in"],[data-testid="cf-now-end"]')) === 3)
+  const split = await p.ev(`(()=>{const e=document.querySelector('[data-testid="cf-now-out-split"]');return e?{b:+e.dataset.bank,c:+e.dataset.card,t:e.innerText}:null})()`)
+  const outAg = await ag(p, 'cf-now-out')
+  check('breakdown "מהבנק ישירות ₪X · חיובי אשראי ₪Y (…)" and X + Y = ייצא עוד החודש', !!split && split.b + split.c === outAg && /מהבנק ישירות/.test(split.t) && /חיובי אשראי/.test(split.t) && /מקס 8425 15\/12/.test(split.t) && !/[a-z]+:\d{4}/.test(split.t), JSON.stringify(split) + ' ' + outAg)
+  await p.clickTid('cf-now-out-value'); await sleep(800)
+  let t = await dlgText(p)
+  check('drill "ייצא עוד החודש" lists bank + card lines (MAX 15/12 settlement once)', /יוצא/.test(t) && (t.match(/חיוב מקס 8425 15\/12/g) ?? []).length === 1 && /\[TEST-R68\] בנק/.test(t), t.slice(0, 200))
+  check('drill: the [TEST-R68] card expenses are NOT in December (they leave the bank in January)', !/\[TEST-R68\] כרטיס/.test(t))
+  await closeDlg(p)
+  await p.clickTid('cf-now-out-card'); await sleep(800); t = await dlgText(p)
+  check('drill "חיובי אשראי" = the card part only', /חיובי אשראי/.test(t) && !/\[TEST-R68\] בנק/.test(t) && /חיוב מקס 8425/.test(t))
+  await closeDlg(p)
+  await p.clickTid('cf-now-out-bank'); await sleep(800); t = await dlgText(p)
+  check('drill "מהבנק ישירות" = bank part only ([TEST-R68] bank expense 20/12 stays in December)', /\[TEST-R68\] בנק/.test(t) && /20\/12\/2026/.test(t) && !/חיוב מקס 8425/.test(t))
+  await closeDlg(p)
+  // Block 3: January outflow carries the TEST card expenses on their settlement dates
+  await p.clickTid('cf-plan-outflow-1'); await sleep(800); t = await dlgText(p)
+  check('Block 3 January: [TEST-R68] MAX card expense of 20/12 leaves the bank 15/01/2027', /\[TEST-R68\] כרטיס מקס[\s\S]*?15\/01\/2027/.test(t) || /15\/01\/2027[\s\S]*?\[TEST-R68\] כרטיס מקס/.test(t), t.slice(0, 300))
+  check('Block 3 January: [TEST-R68] Cal card expense of 20/12 leaves the bank 10/01/2027', /\[TEST-R68\] כרטיס כאל/.test(t) && /10\/01\/2027/.test(t))
+  check('card lines say which card + the purchase day', /באשראי מקס 8425 · נרכש 20\/12\/2026 · יורד מהבנק 15\/01\/2027/.test(t))
+  await closeDlg(p)
+  // the new block: month picker, savable rows, drills, sorting
+  const opts = await p.ev(`[...document.querySelectorAll('[data-testid="wm-month"] option')].map(o=>o.value)`)
+  check('month picker: current month first, 01/2025 TEST month listed', opts[0] === '2026-12' && opts.includes('2026-11') && opts.includes('2025-01'), JSON.stringify(opts))
+  check('note "לפי מועד החיוב בבנק · כרטיסים: עד החיוב האחרון שנקלט" + pending MAX 15/12', /לפי מועד החיוב בבנק · כרטיסים: עד החיוב האחרון שנקלט/.test(await p.tidText('wm-note')) && /מקס 8425 — חיוב 15\/12 טרם ירד מהבנק/.test(await p.tidText('wm-note')), await p.tidText('wm-note'))
+  check('sentence "הוצאות שניתן לשפר החודש: ₪N (P% מכלל ההוצאות)"', /הוצאות שניתן לשפר החודש: .*₪.*\(\d+% מכלל ההוצאות/.test(await p.tidText('wm-savable-sentence') ?? ''))
+  await p.ev(`(()=>{const s=document.querySelector('[data-testid="wm-month"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'2026-11');s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(700)
+  const sav = await p.ev(`[...document.querySelectorAll('[data-testid="wm-savable"] [data-testid^="wm-row-"]')].map(b=>+b.dataset.agorot)`)
+  check('11/2026 savable rows sorted by amount (desc)', sav.length >= 4 && sav.every((v, i) => i === 0 || sav[i - 1] >= v), JSON.stringify(sav))
+  const first = await p.ev(`document.querySelector('[data-testid="wm-savable"] [data-testid^="wm-row-"]').innerText`)
+  check('a savable row: amount, 6-month average, Δ, top merchants, "חיסכון של 20% כאן ≈ … ≈ … פחות ביעד ההכנסות"', /ממוצע 6 חודשים/.test(first) && /חיסכון של 20% כאן ≈ .*בחודש ≈ .*פחות ביעד ההכנסות/.test(first), first)
+  const tip = await p.ev(`document.querySelector('[data-testid^="wm-save-"]')?.title ?? ''`)
+  check('the 20% line has the factor tooltip (from 18% / 11%)', /מע״מ \(18%\)/.test(tip) && /מקדמות \(11%\)/.test(tip) && /1\.33/.test(tip), tip)
+  const deltaDirs = await p.ev(`[...document.querySelectorAll('[data-testid^="wm-delta-"]')].map(e=>[e.dataset.dir,getComputedStyle(e).color])`)
+  check('Δ ↑ red / ↓ green', deltaDirs.length > 0 && deltaDirs.every(([d, c]) => { const h = Number((/oklch\([^ ]+ [^ ]+ ([0-9.]+)/.exec(c) ?? [])[1]); return d === 'up' ? h < 40 : h > 120 && h < 170 }), JSON.stringify(deltaDirs.slice(0, 4)))
+  check('section "הוצאות קבועות וחובה" listed', /הוצאות קבועות וחובה/.test(await p.tidText('wm-fixed') ?? ''))
+  check('reconciliation line per card: 11/2026 all "תואם"', await p.ev(`(()=>{const l=[...document.querySelectorAll('[data-testid="wm-recon-line"]')];return l.length>=3&&l.every(e=>e.dataset.status==='match')})()`))
+  check('chart rendered with bars (no money-state colours)', await p.ev(`(()=>{const f=[...document.querySelectorAll('[data-testid="wm-chart"] path.recharts-rectangle')].map(e=>e.getAttribute('fill'));return f.length>0&&f.every(c=>['#7c3aed','#64748b'].includes(c))})()`))
+  await p.ev(`document.querySelector('[data-testid="wm-savable"] [data-testid^="wm-row-"]').click()`); await sleep(800); t = await dlgText(p)
+  const rowsN = await p.count('[data-testid="drilldown-dialog"] [data-testid="drill-row"]')
+  check('category drill lists every movement (שולם מ · תאריך עסקה · יורד מהבנק)', rowsN > 0 && /שולם מ/.test(t) && /יורד מהבנק/.test(t), String(rowsN))
+  const before = await p.ev(`[...document.querySelectorAll('[data-testid="drilldown-dialog"] [data-testid="drill-row"]')].map(r=>r.innerText).join('|')`)
+  await p.ev(`[...document.querySelectorAll('[data-testid="drilldown-dialog"] th button, [data-testid="drilldown-dialog"] th')].find(b=>b.innerText.includes('תאריך עסקה'))?.click()`); await sleep(400)
+  const after = await p.ev(`[...document.querySelectorAll('[data-testid="drilldown-dialog"] [data-testid="drill-row"]')].map(r=>r.innerText).join('|')`)
+  check('category drill sortable (click "תאריך עסקה" reorders)', rowsN < 2 || before !== after)
+  await closeDlg(p)
+  // sync without file scope → the reconnect message
+  check('reconnect message shown (TEST admin has no Microsoft file permission)', /כדי לסנכרן דפי בנק ואשראי — חבר מחדש את חשבון מיקרוסופט \(הרשאת קריאת קבצים\)/.test(await p.tidText('wm-reconnect') ?? ''))
+  check('sync line "עודכן לאחרונה: dd/MM/yyyy HH:mm · סנכרן"', /^עודכן לאחרונה: \d{2}\/\d{2}\/\d{4} \d{2}:\d{2} ·\s*סנכרן$/.test((await p.tidText('wm-sync-line') ?? '').trim()), await p.tidText('wm-sync-line'))
+  await p.clickTid('wm-sync-btn'); await p.wait(`!!document.querySelector('[data-testid="wm-sync-msg"]')`, 20000)
+  check('"סנכרן" → the deployed function answers with the reconnect message', /חבר מחדש את חשבון מיקרוסופט/.test(await p.tidText('wm-sync-msg') ?? ''), await p.tidText('wm-sync-msg'))
+  // "לא משויך" assignment on the TEST month
+  await p.ev(`(()=>{const s=document.querySelector('[data-testid="wm-month"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'2025-01');s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(700)
+  const un = await p.tidText('wm-unassigned')
+  check('TEST month: "לא משויך" row with count 3', /לא משויך · 3 תנועות/.test(un ?? ''), un)
+  await p.clickTid('wm-unassigned'); await sleep(700)
+  check('assign dialog RTL with the TEST merchant', await p.ev(`(()=>{const d=document.querySelector('[data-testid="wm-assign-dialog"]');return !!d&&getComputedStyle(d).direction==='rtl'&&d.innerText.includes('[TEST-R68] שולחן')})()`))
+  const catName = 'ציוד ורכישות'
+  await p.ev(`(()=>{const s=document.querySelector('[data-testid="wm-assign-select"]');const o=[...s.options].find(o=>o.text.startsWith(${JSON.stringify(catName)}));Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,o.value);s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  check('assignment saved in the dialog', await p.wait(`!!document.querySelector('[data-testid="wm-assign-done"]')`, 10000))
+  const db = await sql(`select (select count(*) from finance_movements m join finance_categories c on c.id=m.category_id where m.dedupe_key like 'TEST-R68|%' and c.name='${catName}')::int moved, (select count(*) from finance_category_rules where pattern='[test-r68] שולחן' and match_field='merchant')::int rules, (select count(*) from audit_log where table_name='finance_category_rules' and row_label like '%test-r68%')::int audit`)
+  check('DB: rule created, the 3 TEST movements recategorised, audit row written', db.body?.[0]?.moved === 3 && db.body?.[0]?.rules === 1 && db.body?.[0]?.audit >= 1, JSON.stringify(db.body))
+  await p.escape(); await sleep(1500)
+  check('after assignment the TEST month has no "לא משויך" row and shows the category', !(await p.ev(`!!document.querySelector('[data-testid="wm-unassigned"]')`)) && /ציוד ורכישות/.test(await p.tidText('wm-body') ?? ''))
+  // collapse / expand
+  await p.clickTid('wm-toggle'); await sleep(300)
+  check('block collapses', !(await p.ev(`!!document.querySelector('[data-testid="wm-body"]')`)))
+  await p.clickTid('wm-toggle')
+  check('no horizontal page scroll at 1440', await p.hscroll())
+  const g = await p.guard()
+  check('guard: nothing blocked (no write outside cashflow_/finance_, no other edge function)', g.blocked.length === 0, JSON.stringify(g.blocked).slice(0, 200))
+  await p.shot('admin-1440')
+  // dashboard target still renders (same engine)
+  await p.nav('/', 7000); await p.closePopups()
+  check('dashboard "יעד החודש" renders with the new engine', await p.wait(`!!document.querySelector('[data-testid="month-target-bar-collected"]') || /יעד החודש/.test(document.body.innerText)`, 15000))
+  // Profile: the Outlook card keeps its texts
+  await p.nav('/profile', 5000)
+  const prof = await p.tidText('outlook-section')
+  check('Profile Outlook card keeps its title, text and button', /חיבור לאאוטלוק/.test(prof) && /מאפשר לשלוח את חשבון העסקה ודוח החיוב ללקוח/.test(prof) && (await p.count('[data-testid="outlook-connect-btn"]')) === 1, prof)
+  p.close()
+}
+// ── admin 1024 ──
+{
+  const p = await launch('admin', 1024)
+  await p.nav('/cashflow', 6000); await p.closePopups()
+  check('1024: the block renders', await p.wait(`!!document.querySelector('[data-testid="wm-savable-sentence"]')`, 15000))
+  check('1024: no horizontal page scroll', await p.hscroll())
+  check('1024: breakdown line visible', await p.ev(`!!document.querySelector('[data-testid="cf-now-out-split"]')`))
+  await p.shot('admin-1024')
+  p.close()
+}
+// ── states ──
+{
+  const p = await launch('admin', 1440)
+  await p.ev(`localStorage.setItem('r66_empty','finance_movements')`)
+  await p.nav('/cashflow', 7000); await p.closePopups()
+  check('empty: no movements → "אין תנועות שנקלטו", page still works, no breakdown line', await p.wait(`!!document.querySelector('[data-testid="wm-empty"]')`, 15000) && !(await p.ev(`!!document.querySelector('[data-testid="cf-now-out-split"]')`)) && await p.ev(`!!document.querySelector('[data-testid="cf-block-plan"]')`))
+  await p.ev(`localStorage.removeItem('r66_empty');localStorage.setItem('r66_fail','finance_categories')`)
+  await p.nav('/cashflow', 7000)
+  check('error: categories fail → block error + "נסה שוב", rest of the page intact', await p.wait(`!!document.querySelector('[data-testid="wm-error"]')`, 15000) && await p.ev(`!!document.querySelector('[data-testid="cf-block-plan"]')`))
+  await p.ev(`localStorage.removeItem('r66_fail');localStorage.setItem('r66_delay','4000')`)
+  await p.send('Page.navigate', { url: 'https://app.banani-hr.com/cashflow' }); await sleep(2500)
+  check('loading state shown while data loads', await p.ev(`!!document.querySelector('[data-testid="cf-loading"]') || !!document.querySelector('[data-testid="wm-loading"]')`))
+  await p.ev(`localStorage.removeItem('r66_delay')`)
+  p.close()
+}
+// ── roles ──
+for (const role of ['administration', 'recruiter']) {
+  const p = await launch(role, 1440)
+  await p.nav('/cashflow', 5000)
+  check(`${role}: /cashflow not reachable, no block`, !(await p.ev(`location.pathname==='/cashflow' && !!document.querySelector('[data-testid="cf-block-where"]')`)))
+  p.close()
+}
+summary()

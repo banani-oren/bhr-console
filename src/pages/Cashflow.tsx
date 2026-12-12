@@ -36,7 +36,7 @@ import {
   CF_KEYS, cfErrorText, saveRecoverMonths, saveScenarioItem, updateSettings, useBonusEvents, useBonusProfiles, useCfBalances, useCfExpenses, useCfScenario,
   useCfSettings, useCfSources, useFinanceMovements, usePlanBasis,
 } from '@/lib/cashflowData'
-import { cardSchedules, upcomingSettlements } from '@/lib/financeMoney'
+import { cardLabel, cardSchedules, upcomingSettlements } from '@/lib/financeMoney'
 import WhereMoneyWent from '@/components/cashflow/WhereMoneyWent'
 import {
   applyScenario, breakEvenRevenue, currentMonthTarget, historicalAverages, placementAverage, planColumns, planSummary, recoverByMonth,
@@ -341,7 +341,7 @@ export default function Cashflow() {
     if (!cardLines.length) return null
     const byCard = new Map<string, { label: string; date: string; amount: number }>()
     for (const l of cardLines) {
-      const label = (cardsIn?.schedules.find((x) => x.card === l.card)?.label ?? l.card ?? '')
+      const label = cardsIn?.schedules.find((x) => x.card === l.card)?.label ?? cardLabel(l.card ?? '')
       const k = `${l.card}|${l.date}`
       const g = byCard.get(k) ?? { label, date: l.date, amount: 0 }
       g.amount += l.amount

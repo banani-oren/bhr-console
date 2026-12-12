@@ -23,7 +23,11 @@ import { cn } from '@/lib/utils'
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
 const money = (ag: number) => ILS0.format(Math.round(ag / 100))
 const dm = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`
-const stamp = (ts: string) => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ts))
+/** dd/MM/yyyy HH:mm, Asia/Jerusalem */
+const stamp = (ts: string) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(ts)).map((x) => [x.type, x.value]))
+  return `${p.day}/${p.month}/${p.year} ${p.hour}:${p.minute}`
+}
 const ymLabel = (ym: string) => `${HE_MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`
 /** chart colours — deliberately NOT the Repair 67 money-state colours (green / orange / rose) */
 const SAVABLE_FILL = '#7c3aed' // violet-600
