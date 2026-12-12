@@ -7,7 +7,8 @@
 //  2 נותר לגבייה      R_upcoming (billed, invoiced, today ≤ due ≤ month end)
 //  3 באיחור           R_late (isOverduePayment: billed, invoiced, due < today)
 //  4 לחייב עכשיו      status to_bill, approved, no invoice number, deal not fallen   (+ deals with a remainder and no event)
-//  5 צפי 3 חודשים     per month: billed by due_date + planned-not-invoiced (isPlannedNotBilledBy, incremental by month)
+//  5 צפי 3 חודשים     per month: billed by due_date + planned-not-invoiced by its expected PAYMENT month (Repair 67: the
+//                    cash-flow engine's plannedPaymentDate — the same month the plan / /cashflow put it in) + unbilled hours
 //  6 מצב העסקאות      open גיוס · closed this month · fallen this year
 import {
   collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, paidEventsInRange, toAgorot,
@@ -15,6 +16,7 @@ import {
 } from '@/lib/finance'
 import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
 import { isPlannedNotBilledBy } from '@/lib/billingEvents'
+import { plannedPaymentDate } from '@/lib/cashflow'
 import type { DrillItem } from '@/components/DrillDownDialog'
 
 export type PicEvent = {
@@ -61,7 +63,7 @@ export type PicDeal = {
   period_start?: string | null
   period_end?: string | null
 }
-export type PicClient = { id: string; name: string; hourly_rate: number | string | null }
+export type PicClient = { id: string; name: string; hourly_rate: number | string | null; /** Repair 67: the planned charges' payment month */ payment_terms?: string | null }
 export type PicHours = { client_id: string | null; client_name: string | null; hours: number | string | null }
 
 /** A drill row plus the raw event behind it (the host attaches the shared "הפק" action to row-4 items). */
@@ -164,25 +166,35 @@ export function buildPicture(input: {
   // ── 5: next three Jerusalem months ──
   // Repair 66: unbilled hours of work month M → "צפוי לחיוב" of M+1 (the same rule as the cash-flow engine)
   const hoursAhead = input.pendingHoursRows ? pendingHours(input.pendingHoursRows, clients.map((c) => ({ id: c.id, name: c.name, hourly_rate: c.hourly_rate })), deals, (d) => (d.service_type_id ? serviceNameById.get(d.service_type_id) ?? null : null), today) : []
+  // Repair 67 (Oren 2026-12-12): each card = the cash-flow engine's inflow of that month, line by line — billed by due_date
+  // (status billed + an invoice number, as the engine) + every planned (not invoiced) charge in the month its money is
+  // expected (plannedPaymentDate: invoiced on max(planned date, today), paid per the client's terms) + unbilled hours.
+  // Before: a planned charge sat in the month it is BILLED, so a card could read "above target" in a month the money
+  // will not arrive.
+  const termsOf = (d: PicDeal | undefined) => (d?.client_id ? clients.find((c) => c.id === d.client_id)?.payment_terms ?? null : null)
+  const plannedPay = live
+    .filter((e) => (e.status === 'pending' || e.status === 'to_bill') && !(e.invoice_number ?? '').trim()
+      && isPlannedNotBilledBy(e, '9999-12-31')
+      && approved(dealById.get(e.transaction_id)) && !isFallenDeal(dealById.get(e.transaction_id)))
+    .map((e) => ({ e, pay: plannedPaymentDate(e.billing_date!, termsOf(dealById.get(e.transaction_id)), today) }))
   const months = [1, 2, 3].map((k) => {
     const key = addMonths(ym, k)
     const start = `${key}-01`, end = monthEndOf(key)
-    const prevEnd = k === 1 ? today : monthEndOf(addMonths(ym, k - 1))
     const billed = live
-      .filter((e) => e.status === 'billed' && !!e.invoice_date && !!e.due_date && e.due_date >= start && e.due_date <= end)
+      .filter((e) => e.status === 'billed' && !!(e.invoice_number ?? '').trim() && !!e.due_date && e.due_date.slice(0, 10) >= start && e.due_date.slice(0, 10) <= end)
       .map((e) => mk(e, { desc: (e.description ?? '') + ' · חויב — תאריך פירעון' }))
-    // planned = the דוח צפי גבייה rule (isPlannedNotBilledBy ≤ month end), made incremental so the three months add up:
-    // month 1 starts after today (everything planned up to today is row 4), month k after the previous month's end.
-    const planned = live
-      .filter((e) => isPlannedNotBilledBy(e, end) && e.billing_date! > prevEnd
-        && approved(dealById.get(e.transaction_id)) && !isFallenDeal(dealById.get(e.transaction_id)))
-      .map((e) => mk(e, { desc: (e.description ?? '') + ' · צפוי לחיוב' }))
-    const hoursItems: PicItem[] = hoursAhead.filter((h) => h.payYm === key).map((h) => ({
+    const planned = plannedPay
+      .filter(({ pay }) => pay.date >= start && pay.date <= end)
+      .map(({ e, pay }) => mk(e, {
+        due: pay.date,
+        desc: (e.description ?? '') + (pay.due ? ' · צפוי לחיוב' : ' · צפוי לחיוב · ללא תנאי תשלום — שובץ בחודש החיוב'),
+      }))
+    const hoursItems: PicItem[] = hoursAhead.filter((h) => h.date.slice(0, 7) === key).map((h) => ({ // the engine's month (inMonth on the line date)
       id: h.id, dealId: null, clientId: h.clientId, client: h.client, desc: `${h.desc} · ${h.hours} שעות × ₪${h.rate}`,
-      planned: h.date, amount: h.net,
+      planned: h.date, due: h.date, amount: h.net,
     }))
     const items = [...billed, ...planned, ...hoursItems]
-    return { key, label: monthLabel(key), billed: sum(billed), planned: sum(planned) + sum(hoursItems), hours: sum(hoursItems), total: sum(items), items }
+    return { key, label: monthLabel(key), billed: sum(billed), planned: sum(planned) + sum(hoursItems), hours: sum(hoursItems), total: sum(items), items, billedItems: billed, plannedItems: [...planned, ...hoursItems] }
   })
   const row5 = { months, noDue: sum(noDue), noDueItems: noDue }
 

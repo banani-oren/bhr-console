@@ -575,5 +575,43 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   check('R66 G sanity: the open position\'s remainder is exactly its "בתהליך גיוס" line (49,000 × 1.18)', cf.pipeline.map((l) => [l.dealId, l.amount]), [['open', 5782000]])
 }
 
+{
+  // Repair 67 — one basis (incl. VAT) and one month (the engine's payment month) on the dashboard
+  const today = '2026-12-12'
+  const ev = (id, tx, o) => ({ id, transaction_id: tx, event_index: 1, amount: 10000, supplier_amount: 0, description: id, status: 'pending', billing_date: null, invoice_date: null, invoice_number: null, due_date: null, payment_date: null, receipt_number: null, advance_applied: 0, cancelled_reason: null, ...o })
+  const deals = [deal('d1', { client_id: 'c30', client_name: 'שוטף 30' }), deal('d2', { client_id: 'cnone', client_name: 'ללא תנאים' }), deal('d3', { client_id: 'c30', client_name: 'שוטף 30' })]
+  const clients = [{ id: 'c30', name: 'שוטף 30', payment_terms: 'שוטף+30', hourly_rate: null }, { id: 'cnone', name: 'ללא תנאים', payment_terms: null, hourly_rate: null }]
+  const evs = [
+    // planned for 20/01/2027, paid שוטף+30 → March: billed in January, PAID in March (before: January's card)
+    ev('jan-bill', 'd1', { billing_date: '2027-01-20', amount: 10000 }),
+    // planned in February, no terms → stays in February (the engine's fallback)
+    ev('feb-noterms', 'd2', { billing_date: '2027-02-10', amount: 2000 }),
+    // to_bill today (row 4) → invoiced today, שוטף+30 → paid in January (before: in no card)
+    ev('to-bill', 'd3', { status: 'to_bill', billing_date: '2026-12-01', amount: 3000 }),
+    // billed, due in February
+    ev('billed', 'd1', { status: 'billed', billing_date: '2026-12-01', invoice_date: '2026-12-01', invoice_number: '9', due_date: '2027-02-28', amount: 5000 }),
+    // paid this month (twice, for "נגבה החודש")
+    ev('paid1', 'd1', { status: 'paid', invoice_date: '2026-11-01', invoice_number: '7', due_date: '2026-12-05', payment_date: '2026-12-06', receipt_number: '1', amount: 1234.56 }),
+    ev('paid2', 'd3', { status: 'paid', invoice_date: '2026-10-01', invoice_number: '8', due_date: '2026-10-31', payment_date: '2026-12-02', receipt_number: '2', amount: 999.99 }),
+  ]
+  check('R67 plannedPaymentDate: max(planned, today) + terms; no terms → the invoicing date', [
+    C.plannedPaymentDate('2027-01-20', 'שוטף+30', today).date.slice(0, 7), C.plannedPaymentDate('2027-02-10', null, today), C.plannedPaymentDate('2026-12-01', 'שוטף+30', today).date.slice(0, 7),
+  ], ['2027-03', { date: '2027-02-10', due: null }, '2027-01'])
+  const pic = C.buildPicture({ events: evs, deals, hours: [], clients, today, serviceNameById: new Map() })
+  const cards = C.monthCardsIncVat(pic, 1800)
+  const inp = base({ today, events: evs, deals, clients, includePlanned: true, includeOverdue: true })
+  const cf = C.buildCashflow({ ...inp, horizon: 6 })
+  const engineOf = (k) => [...cf.months[k].invoiced, ...cf.months[k].planned].reduce((s, l) => s + l.amount, 0)
+  check('R67 E month cards bucket by the PAYMENT month (Jan: to-bill · Feb: billed + no-terms · Mar: jan-bill)', cards.map((c) => c.items.map((i) => i.id).sort()), [['to-bill'], ['billed', 'feb-noterms'], ['jan-bill']])
+  check('R67 E each card = the engine\'s inflow of that month, incl. VAT, to the agora', cards.map((c) => c.total), [engineOf(1), engineOf(2), engineOf(3)])
+  check('R67 E card amounts incl. VAT per line; billed + planned = total', cards.map((c) => [c.total, c.billed, c.planned, c.billed + c.planned === c.total]), [[354000, 0, 354000, true], [826000, 590000, 236000, true], [1180000, 0, 1180000, true]])
+  const iv = C.inIncVat(pic, 1800)
+  const plan = C.requiredRevenuePlan({ ...inp, horizon: 12 }, { recoverByMonth: C.recoverByMonth(today, 6) })
+  const t = C.currentMonthTarget(inp, plan, 6)
+  check('R67 D "נגבה החודש" incl. VAT = "נכנס עד כה" of יעד החודש, to the agora', [iv.P, iv.P === t.collectedSoFar], [C.grossOf(123456, 1800) + C.grossOf(99999, 1800), true])
+  check('R67 D C / T / % incl. VAT (C = the T items paid this month, arrears included)', [iv.C, iv.T, iv.pct], [iv.P, iv.P, 100])
+  check('R67 D drills incl. VAT = the headline', [iv.paidMonth.reduce((s, i) => s + i.amount, 0), iv.ytdItems.reduce((s, i) => s + i.amount, 0)], [iv.P, iv.ytd])
+}
+
 console.log(`\n${passes} passed, ${fails} failed`)
 if (fails) process.exit(1)

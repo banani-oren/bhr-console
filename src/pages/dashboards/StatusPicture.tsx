@@ -33,7 +33,8 @@ import MonthTargetCard from '@/pages/dashboards/MonthTargetCard'
 import { dueIncVat, grossItems, type DueParts } from '@/lib/dashboardMoney'
 import { useCfSettings, usePlanBasis } from '@/lib/cashflowData'
 import { monthTargets } from '@/lib/cashflowPlan'
-import { monthVsTarget, type MonthVsTarget } from '@/lib/dashboardMoney'
+import { monthVsTarget, type MonthVsTarget, inIncVat, monthCardsIncVat } from '@/lib/dashboardMoney'
+import { BAR_TRACK, MONEY_STATE, stateAccent, stateFill, type MoneyState } from '@/lib/moneyStateColors'
 import type { HoursRow } from '@/lib/hoursForecast'
 import { DEFAULT_SETTINGS } from '@/lib/cashflow'
 import { cn } from '@/lib/utils'
@@ -58,7 +59,7 @@ async function load(month: number, year: number): Promise<Loaded> {
     supabase.from('billing_events').select('*'),
     supabase.from('transactions').select('*'),
     supabase.from('service_types').select('id, name'),
-    supabase.from('clients').select('id, name, hourly_rate, company_id, paperless_client_id, paperless_client_name'),
+    supabase.from('clients').select('id, name, hourly_rate, payment_terms, company_id, paperless_client_id, paperless_client_name'),
     supabase.from('hours_log').select('client_id, client_name, hours').eq('month', month).eq('year', year).is('billed_transaction_id', null),
     supabase.from('hours_log').select('client_id, client_name, hours, month, year').is('billed_transaction_id', null),
   ])
@@ -74,7 +75,7 @@ async function load(month: number, year: number): Promise<Loaded> {
 }
 
 function Metric({
-  label, value, sub, onClick, testid, tone = 'default', disabled = false, compact = false, children,
+  label, value, sub, onClick, testid, tone = 'default', disabled = false, compact = false, children, state,
 }: {
   label: string
   value: string
@@ -86,15 +87,20 @@ function Metric({
   compact?: boolean
   /** Repair 66: extra content under the sub line (the month cards' target / bar / gap) */
   children?: React.ReactNode
+  /** Repair 67: the money state this card shows → 3px start-side accent in the state's colour (moneyStateColors.ts) */
+  state?: MoneyState
 }) {
   const mobile = useContext(MobileCtx)
-  const color = tone === 'good' ? 'text-emerald-700' : tone === 'warn' ? 'text-amber-700' : tone === 'bad' ? 'text-red-600' : 'text-foreground'
+  const color = state && state !== 'pipeline' ? MONEY_STATE[state].text
+    : tone === 'good' ? 'text-emerald-700' : tone === 'warn' ? 'text-amber-700' : tone === 'bad' ? 'text-red-600' : 'text-foreground'
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled || !onClick}
       data-testid={testid}
+      data-state={state}
+      style={state ? stateAccent(state) : undefined}
       className={cn(
         'flex flex-col items-start gap-0.5 rounded-lg border border-border bg-background px-3 py-2 text-right transition-colors',
         mobile ? 'w-full min-w-0' : 'min-w-[9.5rem] max-w-[22rem] flex-1',
@@ -134,10 +140,14 @@ function MonthVsTargetLine({ v, loading, error, testid }: { v: MonthVsTarget | n
   return (
     <span className="mt-1 flex w-full flex-col gap-1" data-testid={testid + '-target'} data-target={v.target} data-expected={v.expected} data-gap={v.gap}>
       <span className="text-[11px] leading-tight text-muted-foreground">יעד <span dir="ltr" className="tabular-nums font-medium text-foreground">{money(v.target)}</span> <span className="text-[10px]">(כולל מע״מ)</span></span>
-      <span className="block h-1.5 w-full overflow-hidden rounded-full bg-muted" data-testid={testid + '-bar'} role="img" aria-label={`${v.pct ?? 0}% מהיעד`}>
-        <span className={cn('block h-full rounded-full', v.above ? 'bg-emerald-500' : 'bg-amber-400')} style={{ width: `${Math.round(v.fill * 100)}%` }} />
+      {/* Repair 67: expected = בפירעון (green), the gap to the target = חסר (rose) — the colours of the יעד החודש bar */}
+      <span className="flex h-1.5 w-full overflow-hidden rounded-full" style={{ background: BAR_TRACK }} data-testid={testid + '-bar'} role="img" aria-label={`${v.pct ?? 0}% מהיעד`}>
+        <span className="block h-full" style={{ width: `${Math.round(v.fill * 1000) / 10}%`, ...stateFill('upcoming') }} data-testid={testid + '-bar-expected'}
+          title={`צפוי: ${money(v.expected)} — ${MONEY_STATE.upcoming.meaning}`} />
+        {!v.above && <span className="block h-full" style={{ width: `${Math.round((1 - v.fill) * 1000) / 10}%`, ...stateFill('missing') }} data-testid={testid + '-bar-missing'}
+          title={`חסר: ${money(v.gap)} — ${MONEY_STATE.missing.meaning}`} />}
       </span>
-      <span className={cn('text-[11px] leading-tight', v.above ? 'font-medium text-emerald-700' : 'text-amber-700')} data-testid={testid + '-gap'}>
+      <span className={cn('text-[11px] leading-tight', v.above ? cn('font-medium', MONEY_STATE.upcoming.text) : MONEY_STATE.missing.text)} data-testid={testid + '-gap'}>
         {v.above ? <>מעל היעד ב-<span dir="ltr" className="tabular-nums">{money(-v.gap)}</span></> : <>{v.pct ?? 0}% מהיעד · חסר <span dir="ltr" className="tabular-nums">{money(v.gap)}</span></>}
       </span>
     </span>
@@ -174,6 +184,19 @@ const COLS = {
   dueVat: [
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
     { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'text', label: 'סטטוס' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'כולל מע״מ' },
+  ] as DrillColumn[],
+  // Repair 67: "מה נכנס" + the month cards — ONE amount column, incl. VAT
+  incVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'paid', label: 'תאריך תשלום' }, { key: 'amount', label: 'כולל מע״מ' },
+  ] as DrillColumn[],
+  tVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'paid', label: 'תאריך תשלום' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'כולל מע״מ' },
+  ] as DrillColumn[],
+  fcVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'planned', label: 'תאריך חיוב מתוכנן' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'amount', label: 'כולל מע״מ' },
   ] as DrillColumn[],
   tBill: [
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'planned', label: 'תאריך חיוב מתוכנן' },
@@ -230,6 +253,11 @@ function BonusLine() {
   )
 }
 
+/** Repair 67: a 10×10 swatch identical to the יעד החודש bar segment of the state. */
+function Swatch({ state, testid }: { state: MoneyState; testid?: string }) {
+  return <span className="inline-block size-2.5 shrink-0 rounded-[3px]" style={stateFill(state)} data-testid={testid} data-state={state} title={MONEY_STATE[state].meaning} />
+}
+
 // Repair 64 (Oren 2026-12-10): rows 2 + 3 merged — ONE card "צריך להיכנס החודש": the total (R_upcoming + R_late) as the
 // big number (→ the combined drill), and the two parts as separate clickable lines (→ their own, unchanged drills).
 function DueCard({ due, onTotal, onUpcoming, onLate }: {
@@ -254,13 +282,13 @@ function DueCard({ due, onTotal, onUpcoming, onLate }: {
       </button>
       <div className="mt-1 space-y-0.5 border-t border-border/60 pt-1">
         <button type="button" onClick={onUpcoming} data-testid="m-r2" className={line}>
-          <span className="text-amber-800">בפירעון עד סוף החודש</span>
-          <span className="whitespace-nowrap"><span className="font-semibold text-amber-700" data-testid="m-r2-value">{money(upcoming.total)}</span>
+          <span className="inline-flex items-center gap-1.5"><Swatch state="upcoming" testid="m-r2-swatch" /><span className={MONEY_STATE.upcoming.text}>בפירעון עד סוף החודש</span></span>
+          <span className="whitespace-nowrap"><span className={cn('font-semibold', MONEY_STATE.upcoming.text)} data-testid="m-r2-value">{money(upcoming.total)}</span>
             <span className="text-xs text-muted-foreground"> · {upcoming.count} חיובים</span></span>
         </button>
         <button type="button" onClick={onLate} data-testid="m-r3" className={line}>
-          <span className={late.total > 0 ? 'text-red-700' : 'text-foreground'}>באיחור</span>
-          <span className="whitespace-nowrap"><span className={cn('font-semibold', late.total > 0 ? 'text-red-600' : 'text-foreground')} data-testid="m-r3-value">{money(late.total)}</span>
+          <span className="inline-flex items-center gap-1.5"><Swatch state="late" testid="m-r3-swatch" /><span className={late.total > 0 ? MONEY_STATE.late.text : 'text-foreground'}>באיחור</span></span>
+          <span className="whitespace-nowrap"><span className={cn('font-semibold', late.total > 0 ? MONEY_STATE.late.text : 'text-foreground')} data-testid="m-r3-value">{money(late.total)}</span>
             <span className="text-xs text-muted-foreground"> · {late.count} חיובים</span></span>
         </button>
       </div>
@@ -304,11 +332,14 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
   const cfSettings = useCfSettings()
   const vatBp = cfSettings.data?.vat_rate_bp ?? DEFAULT_SETTINGS.vat_rate_bp
   const due: DueParts | null = useMemo(() => (pic ? dueIncVat(pic, vatBp) : null), [pic, vatBp])
+  // Repair 67: "מה נכנס" incl. VAT (נגבה החודש = נכנס עד כה of יעד החודש, to the agora) and the month cards incl. VAT
+  const inV = useMemo(() => (pic ? inIncVat(pic, vatBp) : null), [pic, vatBp])
+  const cards = useMemo(() => (pic ? monthCardsIncVat(pic, vatBp) : []), [pic, vatBp])
   // Repair 66: each forecast month against its target (incl. VAT, per line); null = beyond the plan / plan not loaded
-  const monthVs = useMemo(() => (pic?.row5.months ?? []).map((m) => {
+  const monthVs = useMemo(() => cards.map((m) => {
     const t = targets?.get(m.key)
-    return t == null ? null : monthVsTarget(grossItems(m.items, vatBp).reduce((s, i) => s + i.amount, 0), t)
-  }), [pic, targets, vatBp])
+    return t == null ? null : monthVsTarget(m.total, t)
+  }), [cards, targets])
 
   const clientById = useMemo(() => new Map((data?.clients ?? []).map((c) => [c.id, c])), [data])
   const serviceNameById = useMemo(() => new Map((data?.serviceTypes ?? []).map((s) => [s.id, s.name])), [data])
@@ -350,11 +381,12 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
     const r = pic
     const mDash = (n: number) => HE_MONTH[n - 1]
     switch (key) {
-      case 'p': return { id: key, title: `נגבה ב${mDash(month)} ${year}`, columns: COLS.inc, items: r.row1.paidMonth, groupByClient: false }
-      case 'ytd': return { id: key, title: `נגבה מתחילת ${year}`, columns: COLS.inc, items: r.row1.ytdItems }
+      // Repair 67: incl. VAT (the same per-line rule as יעד החודש)
+      case 'p': return { id: key, title: `נגבה ב${mDash(month)} ${year}`, subtitle: 'כולל מע״מ', columns: COLS.incVat, items: inV!.paidMonth, groupByClient: false }
+      case 'ytd': return { id: key, title: `נגבה מתחילת ${year}`, subtitle: 'כולל מע״מ', columns: COLS.incVat, items: inV!.ytdItems }
       case 't': return {
-        id: key, title: `היעד לגבייה ב${mDash(month)}`, subtitle: 'כולל פיגורים מחודשים קודמים',
-        columns: COLS.t, items: r.row1.tItems,
+        id: key, title: `היעד לגבייה ב${mDash(month)}`, subtitle: 'כולל פיגורים מחודשים קודמים · כולל מע״מ',
+        columns: COLS.tVat, items: inV!.tItems,
       }
       case 'r2': return { id: key, title: 'בפירעון עד סוף החודש', subtitle: 'חויב, טרם שולם, תאריך הפירעון עוד לא עבר · כולל מע״מ', columns: COLS.openVat, items: grossItems(r.row2.items, vatBp), groupByClient: true }
       case 'r3': return {
@@ -377,10 +409,11 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
       case 'r4': return { id: key, title: 'לחייב עכשיו', subtitle: 'מאושר, תאריך החיוב המתוכנן הגיע, טרם הופק חשבון עסקה', columns: COLS.tBill, items: r.row4.items.map((i) => ({ ...i, action: mobile ? null : actionFor(i) })) }
       case 'r4rem': return { id: key, title: 'יתרות שטרם נוצר להן חיוב', subtitle: 'סכום העסקה פחות חיובים קיימים — אין עדיין אירוע חיוב', columns: COLS.rem, items: r.row4.remainder }
       case 'm1': case 'm2': case 'm3': {
-        const m = r.row5.months[Number(key[1]) - 1]
+        // Repair 67: incl. VAT, bucketed by the expected PAYMENT month (the cash-flow engine's month)
+        const m = cards[Number(key[1]) - 1]
         const v = monthVs[Number(key[1]) - 1]
         return {
-          id: key, title: `צפי גבייה — ${m.label}`, subtitle: `חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`, columns: COLS.fc, items: m.items,
+          id: key, title: `צפי גבייה — ${m.label}`, subtitle: `לפי חודש התשלום הצפוי · חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)} · כולל מע״מ`, columns: COLS.fcVat, items: m.items,
           // Repair 66: the month's target and gap at the top (incl. VAT)
           topNote: v ? `יעד החודש לפי התוכנית ${money(v.target)} · צפוי ${money(v.expected)} (כולל מע״מ) · ${v.above ? `מעל היעד ב-${money(-v.gap)}` : `${v.pct ?? 0}% מהיעד · חסר ${money(v.gap)}`}` : undefined,
         }
@@ -460,14 +493,14 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
             </div>
           ) : (
             <div>
-              <Row title="מה נכנס" hint="נגבה בפועל" testid="row-in">
-                <Metric label="נגבה החודש" value={money(pic.row1.P)} sub={`${pic.row1.paidMonth.length} תקבולים`} tone="good" onClick={drill('p')} testid="m-p" />
-                <Metric label="נגבה מתחילת השנה" value={money(pic.row1.ytd)} sub={`${pic.row1.ytdItems.length} תקבולים`} onClick={drill('ytd')} testid="m-ytd" />
+              <Row title="מה נכנס" titleNote="(כולל מע״מ)" hint="נגבה בפועל" testid="row-in">
+                <Metric label="נגבה החודש" value={money(inV!.P)} sub={`${pic.row1.paidMonth.length} תקבולים`} tone="good" state="collected" onClick={drill('p')} testid="m-p" />
+                <Metric label="נגבה מתחילת השנה" value={money(inV!.ytd)} sub={`${pic.row1.ytdItems.length} תקבולים`} state="collected" onClick={drill('ytd')} testid="m-ytd" />
                 <Metric
                   label="מתוך מה שהיה אמור להיכנס החודש"
-                  value={pic.row1.T > 0 ? `${money(pic.row1.C)} מתוך ${money(pic.row1.T)}` : '—'}
-                  sub={pic.row1.pct != null ? `${pic.row1.pct}% נגבו · כולל פיגורים מחודשים קודמים` : 'אין יעד גבייה החודש'}
-                  onClick={drill('t')} testid="m-t" compact
+                  value={inV!.T > 0 ? `${money(inV!.C)} מתוך ${money(inV!.T)}` : '—'}
+                  sub={inV!.pct != null ? `${inV!.pct}% נגבו · כולל פיגורים מחודשים קודמים` : 'אין יעד גבייה החודש'}
+                  state="collected" onClick={drill('t')} testid="m-t" compact
                 />
               </Row>
 
@@ -488,8 +521,8 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
                 <Metric label="יתרות שטרם נוצר להן חיוב" value={money(pic.row4.remainderTotal)} sub={`${pic.row4.remainder.length} עסקאות · אין עדיין אירוע חיוב`} onClick={drill('r4rem')} testid="m-r4rem" />
               </Row>
 
-              <Row title="צפי לשלושה החודשים הבאים" hint="חויב לפי מועד פירעון + צפוי לחיוב" testid="row-forecast">
-                {pic.row5.months.map((m, idx) => (
+              <Row title="צפי לשלושה החודשים הבאים" titleNote="(כולל מע״מ)" hint="חויב לפי מועד פירעון + צפוי לחיוב לפי מועד התשלום הצפוי" testid="row-forecast">
+                {cards.map((m, idx) => (
                   <Metric key={m.key} label={m.label} value={money(m.total)} sub={`חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`} onClick={drill('m' + (idx + 1))} testid={`m-m${idx + 1}`}>
                     <MonthVsTargetLine v={monthVs[idx]} loading={basis.loading} error={!!basis.error} testid={`m-m${idx + 1}`} />
                   </Metric>

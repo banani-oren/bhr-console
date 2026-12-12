@@ -5,6 +5,9 @@
 // Repair 65 (Oren 2026-12-12): everything INCLUDING VAT, no before-VAT tooltip. The bar has four parts — נכנס עד כה ·
 // בפירעון עד סוף החודש · באיחור · חסר — and "בפירעון" / "באיחור" are the very numbers of the "צריך להיכנס החודש" card
 // (the host passes `due` = dueIncVat(pic), the same object that card shows). "צפוי עד סוף החודש" is gone.
+// Repair 67 (Oren 2026-12-12): no stripes — one solid colour per state from moneyStateColors.ts (the same colours mark the
+// cards below); חסר is rose (was grey), the empty track stays a light neutral; the legend = swatches identical to the
+// segments, in the bar's order; each segment has a tooltip "<state>: ₪X — <meaning>".
 import { Link } from 'react-router-dom'
 import { Target } from 'lucide-react'
 import { usePlanBasis } from '@/lib/cashflowData'
@@ -12,10 +15,9 @@ import { targetBar, type DueParts } from '@/lib/dashboardMoney'
 import { cn } from '@/lib/utils'
 // Repair 65: the SAME formatter as the due card and the drills (agorot shown when not round) — one number, one look
 import { money } from '@/components/DrillDownDialog'
+import { BAR_TRACK, MONEY_STATE, stateFill, type MoneyState } from '@/lib/moneyStateColors'
 
 const pct = (part: number, whole: number) => (whole > 0 ? Math.max(0, Math.min(100, Math.round((part * 1000) / whole) / 10)) : 0)
-export const STRIPES = 'repeating-linear-gradient(-45deg, #86efac 0 6px, #dcfce7 6px 12px)'
-export const AMBER_STRIPES = 'repeating-linear-gradient(-45deg, #fcd34d 0 6px, #fef3c7 6px 12px)'
 
 export default function MonthTargetCard({ mobile = false, due, dueLoading = false, dueError = false, basis }: {
   mobile?: boolean
@@ -37,6 +39,13 @@ export default function MonthTargetCard({ mobile = false, due, dueLoading = fals
     )
   }
   const b = targetBar(target, due)
+  // the bar's order (right to left in RTL) = the legend's order
+  const parts: { state: MoneyState; label: string; amount: number }[] = [
+    { state: 'collected', label: 'נכנס עד כה', amount: b.collected },
+    { state: 'upcoming', label: 'בפירעון עד סוף החודש', amount: b.upcoming },
+    { state: 'late', label: 'באיחור', amount: b.late },
+    { state: 'missing', label: 'חסר', amount: b.missing },
+  ]
   return (
     <div className={shell} data-testid="month-target" data-target={b.target} data-collected={b.collected}
       data-upcoming={b.upcoming} data-late={b.late} data-gap={b.gap} data-months={recoverMonths}>
@@ -46,30 +55,24 @@ export default function MonthTargetCard({ mobile = false, due, dueLoading = fals
           יעד החודש: <span dir="ltr" className="tabular-nums text-green-800" data-testid="month-target-value">{money(b.target)}</span>
           <span className="text-xs font-normal text-muted-foreground">(כולל מע״מ)</span>
         </p>
-        <p className={cn('text-sm font-semibold', b.covered ? 'text-green-700' : 'text-amber-700')} data-testid="month-target-status">
+        <p className={cn('text-sm font-semibold', b.covered ? MONEY_STATE.upcoming.text : MONEY_STATE.missing.text)} data-testid="month-target-status">
           {b.covered ? 'היעד מכוסה' : <>אם כל מה שבפירעון ובאיחור ייכנס, חסרים <span dir="ltr" className="tabular-nums">{money(b.gap)}</span></>}
         </p>
       </div>
-      <div className="mt-2 flex h-3 w-full overflow-hidden rounded-full bg-slate-200" dir="rtl" role="img" data-testid="month-target-bar"
+      <div className="mt-2 flex h-3 w-full overflow-hidden rounded-full" style={{ background: BAR_TRACK }} dir="rtl" role="img" data-testid="month-target-bar"
         aria-label={`נכנס עד כה ${money(b.collected)}, בפירעון עד סוף החודש ${money(b.upcoming)}, באיחור ${money(b.late)}, חסר ${money(b.missing)}, מתוך ${money(b.target)}`}>
-        <div className="h-full bg-green-600" style={{ width: `${pct(b.collected, b.scale)}%` }} data-testid="month-target-bar-collected" />
-        <div className="h-full" style={{ width: `${pct(b.upcoming, b.scale)}%`, background: STRIPES }} data-testid="month-target-bar-upcoming" />
-        <div className="h-full" style={{ width: `${pct(b.late, b.scale)}%`, background: AMBER_STRIPES }} data-testid="month-target-bar-late" />
-        <div className="h-full flex-1" data-testid="month-target-bar-missing" />
+        {parts.map((p) => (
+          <div key={p.state} className="h-full" style={{ width: `${pct(p.amount, b.scale)}%`, ...stateFill(p.state) }}
+            title={`${p.label}: ${money(p.amount)} — ${MONEY_STATE[p.state].meaning}`} data-testid={`month-target-bar-${p.state}`} data-state={p.state} />
+        ))}
       </div>
-      <div className={cn('mt-1.5 flex gap-x-5 gap-y-0.5 text-xs', mobile ? 'flex-col' : 'flex-wrap')}>
-        <span className="inline-flex items-center gap-1.5" data-testid="month-target-collected">
-          <span className="inline-block size-2.5 rounded-sm bg-green-600" /> נכנס עד כה <span dir="ltr" className="font-semibold tabular-nums">{money(b.collected)}</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5" data-testid="month-target-upcoming">
-          <span className="inline-block size-2.5 rounded-sm" style={{ background: STRIPES }} /> בפירעון עד סוף החודש <span dir="ltr" className="font-semibold tabular-nums">{money(b.upcoming)}</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5" data-testid="month-target-late">
-          <span className="inline-block size-2.5 rounded-sm" style={{ background: AMBER_STRIPES }} /> באיחור <span dir="ltr" className="font-semibold tabular-nums">{money(b.late)}</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5" data-testid="month-target-missing">
-          <span className="inline-block size-2.5 rounded-sm bg-slate-200 ring-1 ring-slate-300" /> חסר <span dir="ltr" className="font-semibold tabular-nums">{money(b.missing)}</span>
-        </span>
+      <div className={cn('mt-1.5 flex gap-x-5 gap-y-0.5 text-xs', mobile ? 'flex-col' : 'flex-wrap')} data-testid="month-target-legend">
+        {parts.map((p) => (
+          <span key={p.state} className="inline-flex items-center gap-1.5" data-testid={`month-target-${p.state}`} title={MONEY_STATE[p.state].meaning}>
+            <span className="inline-block size-2.5 shrink-0 rounded-[3px]" style={stateFill(p.state)} data-testid={`month-target-swatch-${p.state}`} />
+            {p.label} <span dir="ltr" className={cn('font-semibold tabular-nums', MONEY_STATE[p.state].text)}>{money(p.amount)}</span>
+          </span>
+        ))}
       </div>
       <p className="mt-1.5 text-[11px] text-muted-foreground" data-testid="month-target-plan">
         לפי התוכנית: סגירת המינוס תוך {recoverMonths} חודשים

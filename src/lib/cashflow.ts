@@ -339,6 +339,18 @@ export function latestBalance(balances: CfBalance[]): CfBalance | null {
   return best
 }
 
+/**
+ * Repair 67: THE expected PAYMENT date of a planned (not yet invoiced) charge — the engine's own rule, also used by the
+ * dashboard's "צפי לשלושה החודשים הבאים" so both put a charge in the SAME month. Invoiced on max(planned date, today),
+ * paid per the client's terms; no parsable terms → the invoicing date itself (`due` = null → the engine's flag).
+ */
+export function plannedPaymentDate(billingDate: string, paymentTerms: string | null, today: string): { date: string; due: string | null } {
+  const invoiceOn = billingDate.slice(0, 10) > today ? billingDate.slice(0, 10) : today
+  const spec = parsePaymentTermSpec(paymentTerms)
+  const due = spec ? calculateTaxInvoiceDate(invoiceOn, spec) : null
+  return { date: due ?? invoiceOn, due }
+}
+
 export function buildCashflow(input: CfInput): CfResult {
   const { today, settings, events, deals, clients, bonuses } = input
   const horizon = input.horizon ?? 12
@@ -389,11 +401,9 @@ export function buildCashflow(input: CfInput): CfResult {
         unplaced.push(evLine(e, 'planned', today, { flag: 'ללא תאריך חיוב מתוכנן' }))
         continue
       }
-      const invoiceOn = e.billing_date!.slice(0, 10) > today ? e.billing_date!.slice(0, 10) : today
       const terms = d?.client_id ? clientById.get(d.client_id)?.payment_terms ?? null : null
-      const spec = parsePaymentTermSpec(terms)
-      const due = spec ? calculateTaxInvoiceDate(invoiceOn, spec) : null
-      plannedAll.push(evLine(e, 'planned', due ?? invoiceOn, {
+      const { date: payOn, due } = plannedPaymentDate(e.billing_date!, terms, today)
+      plannedAll.push(evLine(e, 'planned', payOn, {
         flag: due ? null : 'ללא תנאי תשלום — שובץ בחודש החיוב המתוכנן',
         desc: [e.description, what(d), `חיוב מתוכנן ${dmy(e.billing_date!)}`].filter(Boolean).join(' · '),
       }))
