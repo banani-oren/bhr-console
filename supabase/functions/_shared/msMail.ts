@@ -1,0 +1,76 @@
+// Repair 70 — Microsoft Graph calls on Oren's mailbox for the missing-invoices flow (delegated). `f` is injected (real: fetch;
+// QA: a mock Graph). Never logs a token. The ONLY writes are: forward (to the Paperless inbox), create a draft (Drafts folder),
+// sendMail to Oren himself — each called only from an explicit handler action.
+import type { Fetch } from './msGraph.ts'
+
+export const GRAPH = 'https://graph.microsoft.com/v1.0'
+export class GraphError extends Error {
+  constructor(public code: string, public status: number) { super(code) }
+}
+const auth = (token: string) => ({ Authorization: `Bearer ${token}` })
+
+export type FoundMessage = {
+  id: string; subject: string; fromAddress: string; fromName: string; receivedAt: string; bodyPreview: string
+  hasAttachments: boolean; webLink: string | null; attachmentNames: string[]
+}
+type RawMsg = {
+  id: string; subject?: string; receivedDateTime?: string; bodyPreview?: string; hasAttachments?: boolean; webLink?: string
+  from?: { emailAddress?: { address?: string; name?: string } }
+}
+const toFound = (m: RawMsg): FoundMessage => ({
+  id: m.id, subject: m.subject ?? '', fromAddress: m.from?.emailAddress?.address ?? '', fromName: m.from?.emailAddress?.name ?? '',
+  receivedAt: m.receivedDateTime ?? '', bodyPreview: m.bodyPreview ?? '', hasAttachments: !!m.hasAttachments, webLink: m.webLink ?? null, attachmentNames: [],
+})
+
+/** GET /me/messages?$search="<kql>" — every folder of the mailbox. READ-ONLY. */
+export async function searchMessages(f: Fetch, token: string, kql: string, top = 25): Promise<FoundMessage[]> {
+  const q = `$search=${encodeURIComponent(`"${kql.replace(/"/g, '')}"`)}&$top=${top}&$select=id,subject,from,receivedDateTime,hasAttachments,bodyPreview,webLink`
+  const r = await f(`${GRAPH}/me/messages?${q}`, { method: 'GET', headers: auth(token) })
+  if (r.status === 401 || r.status === 403) throw new GraphError('graph_forbidden', r.status)
+  if (r.status === 429) throw new GraphError('throttled', r.status)
+  if (!r.ok) throw new GraphError('graph_error', r.status)
+  const j = (await r.json()) as { value?: RawMsg[] }
+  return (j.value ?? []).map(toFound)
+}
+
+/** GET /me/messages/{id}/attachments?$select=name — names only, never the bytes. READ-ONLY. */
+export async function attachmentNames(f: Fetch, token: string, messageId: string): Promise<string[]> {
+  const r = await f(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}/attachments?$select=name,contentType,size`, { method: 'GET', headers: auth(token) })
+  if (!r.ok) return []
+  const j = (await r.json()) as { value?: { name?: string }[] }
+  return (j.value ?? []).map((a) => a.name ?? '').filter(Boolean)
+}
+
+/** POST /me/messages/{id}/forward → 202. One recipient, no comment. */
+export async function forwardMessage(f: Fetch, token: string, messageId: string, to: string): Promise<{ ok: boolean; status: number }> {
+  const r = await f(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}/forward`, {
+    method: 'POST', headers: { ...auth(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ comment: '', toRecipients: [{ emailAddress: { address: to } }] }),
+  })
+  return { ok: r.status === 202 || r.status === 200, status: r.status }
+}
+
+/** POST /me/messages → a DRAFT in Oren's Drafts (never sent). 201 → { id, webLink }. */
+export async function createDraft(f: Fetch, token: string, m: { subject: string; html: string; to: string[]; attachments: { name: string; contentType: string; contentBytesB64: string }[] }):
+  Promise<{ ok: boolean; status: number; id: string | null; webLink: string | null }> {
+  const r = await f(`${GRAPH}/me/messages`, {
+    method: 'POST', headers: { ...auth(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      subject: m.subject,
+      body: { contentType: 'HTML', content: m.html },
+      toRecipients: m.to.map((address) => ({ emailAddress: { address } })),
+      attachments: m.attachments.map((a) => ({ '@odata.type': '#microsoft.graph.fileAttachment', name: a.name, contentType: a.contentType, contentBytes: a.contentBytesB64 })),
+    }),
+  })
+  const j = (await r.json().catch(() => ({}))) as { id?: string; webLink?: string }
+  return { ok: r.status === 201 || r.status === 200, status: r.status, id: j.id ?? null, webLink: j.webLink ?? null }
+}
+
+/** POST /me/sendMail with saveToSentItems:false (Oren's own reminder list — not kept in Sent Items). 202 = sent. */
+export async function sendToSelf(f: Fetch, token: string, m: { subject: string; html: string; to: string }): Promise<{ ok: boolean; status: number }> {
+  const r = await f(`${GRAPH}/me/sendMail`, {
+    method: 'POST', headers: { ...auth(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: { subject: m.subject, body: { contentType: 'HTML', content: m.html }, toRecipients: [{ emailAddress: { address: m.to } }] }, saveToSentItems: false }),
+  })
+  return { ok: r.status === 202 || r.status === 200, status: r.status }
+}

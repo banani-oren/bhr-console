@@ -29,6 +29,8 @@ const targets = {
   'finance-sync': ['financeImport'],
   // Repair 69
   'paperless-expenses': ['paperlessExpenses'],
+  // Repair 70: the SAME matcher as the tab + the mail rules (search, scoring, working hours, texts)
+  'invoice-mail-search': ['expenseMatch', 'invoiceMail'],
 }
 
 const rewrite = (src) =>
@@ -65,6 +67,8 @@ const sharedTargets = {
   'finance-sync': ['tokenCrypto', 'msGraph'],
   // Repair 69
   'paperless-expenses': ['paperless'],
+  // Repair 70
+  'invoice-mail-search': ['tokenCrypto', 'msGraph', 'msMail'],
 }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')

@@ -1,0 +1,487 @@
+// Repair 70 — invoice-mail-search: the missing-invoices flow on Oren's mailbox (Microsoft Graph, delegated).
+// Actions (admin, one click each — checked by the entry point):
+//   search        A: for every "חסרה חשבונית" charge of the month → mailbox search (READ-ONLY) → invoice_candidates
+//   forward       B: forward the chosen found messages to the Paperless expense inbox (stored address, *@mail.paperless.tax only)
+//   find_idit / set_idit   C: find עידית's address in the mailbox / store it after Oren confirms it
+//   draft_idit    C: a DRAFT in Oren's Outlook Drafts (never sent by the console) + the "סיכום לעידית" PDF
+//   send_missing  D: ONE message to oren@banani-hr.com with what was NOT found (Sun–Thu 09:00–17:00, else queued)
+//   status        the month's summary
+// Every log row is stamped with deps.now() (the guards compare against the same clock).
+// Cron (shared secret, no user): tick = dispatch the queue + advance the monthly run (E): sync → search → notify.
+// Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
+// code against a MOCK Microsoft. No environment flag swaps the mock in production. One attempt per send; no automatic retry.
+import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement } from './lib/expenseMatch.ts'
+import {
+  buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
+  MAX_FORWARDS_PER_CLICK, missingListHtml, missingSubject, monthlyRunDue, nextWorkingSlot, OREN_EMAIL, PAPERLESS_INBOX_RE, pickBest,
+  prevYm, scoreMessage, searchWindow, sendsByMail, termsFor, APP_URL, type MailItem, type MailMessage, type MissingLine,
+} from './lib/invoiceMail.ts'
+import { decryptText, encryptText } from './lib/tokenCrypto.ts'
+import { MsError, refreshMailRwTokens, type Fetch, type MsCfg } from './lib/msGraph.ts'
+import { attachmentNames, createDraft, forwardMessage, GraphError, searchMessages, sendToSelf } from './lib/msMail.ts'
+
+// deno-lint-ignore no-explicit-any
+type Sb = any
+export type Deps = {
+  admin: Sb; f: Fetch; cfg: MsCfg; encKey: string; now: () => Date
+  userId: string | null
+  trigger: 'manual' | 'cron'
+  /** cron only: call a sibling edge function (finance-sync / paperless-expenses) with the cron secret */
+  callFn?: (name: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>
+  /** wall-clock budget of one invocation (ms) */
+  budgetMs?: number
+  /** QA only: use this profile's connection row (the deployed entry never sets it → the newest connection = Oren's) */
+  connProfileId?: string | null
+}
+export type HandlerResult = { status: number; json: Record<string, unknown> }
+const ok = (json: Record<string, unknown>): HandlerResult => ({ status: 200, json: { ok: true, ...json } })
+const fail = (code: string, error: string, extra: Record<string, unknown> = {}): HandlerResult => ({ status: 200, json: { ok: false, code, error, ...extra } })
+const YM = /^\d{4}-\d{2}$/
+const UUID = /^[0-9a-f-]{36}$/i
+const MSG = {
+  notConnected: 'החשבון של מיקרוסופט לא מחובר — יש לחבר אותו בעמוד הפרופיל',
+  reconnect: 'החיבור למיקרוסופט פג — חבר מחדש בעמוד הפרופיל',
+  consent: 'חסרה הרשאת קריאת מייל — חבר מחדש את חשבון מיקרוסופט בעמוד הפרופיל',
+  busy: 'מיקרוסופט עמוסה כרגע — נסה שוב בעוד כמה דקות',
+}
+const must = <T>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data }
+const dec = (v: unknown) => { const s = String(v ?? '0'); const neg = s.startsWith('-'); const [i, f = ''] = s.replace('-', '').split('.'); const a = Number(i || '0') * 100 + Number((f + '00').slice(0, 2)); return neg ? -a : a }
+const isPdf = (b: Uint8Array) => b.length > 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d
+const MAX_PDF = 2 * 1024 * 1024
+
+// ── the month's reconciliation, computed on the server with the SAME pure matcher as the tab ──
+type Mov = ReconMovement & { original_amount: number | null }
+export type Recon = ReturnType<typeof reconcileExpenses> & { vatBp: number; aliasNames: Map<string, string[]> }
+async function page(admin: Sb, table: string, cols: string) {
+  const out: Record<string, unknown>[] = []
+  for (let from = 0; ; from += 1000) {
+    const rows = must(await admin.from(table).select(cols).order('id').range(from, from + 999)) as Record<string, unknown>[]
+    out.push(...rows)
+    if (rows.length < 1000) return out
+  }
+}
+export async function loadRecon(admin: Sb): Promise<Recon> {
+  const [movs, cats, exps, decs, aliases, syncs, settings] = await Promise.all([
+    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency'),
+    admin.from('finance_categories').select('id, name').then(must),
+    page(admin, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
+    admin.from('expense_recon_decisions').select('*').then(must),
+    admin.from('supplier_aliases').select('merchant_norm, supplier_key, supplier_name').then(must),
+    admin.from('paperless_expense_syncs').select('status, window_from, window_to').then(must),
+    admin.from('cashflow_settings').select('vat_rate_bp').limit(1).then(must),
+  ])
+  const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
+  const r = reconcileExpenses({
+    movements: movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[],
+    expenses: exps.map((e) => ({ ...e, amount_total: dec(e.amount_total), vat: dec(e.vat) })) as unknown as ReconExpense[],
+    decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
+    coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
+  })
+  const aliasNames = new Map<string, string[]>()
+  for (const a of aliases as { merchant_norm: string; supplier_name: string | null; supplier_key: string }[]) aliasNames.set(a.merchant_norm, [...(aliasNames.get(a.merchant_norm) ?? []), a.supplier_name ?? a.supplier_key])
+  const vatBp = Number((settings as { vat_rate_bp: number }[])[0]?.vat_rate_bp ?? 1800)
+  return { ...r, vatBp, aliasNames }
+}
+const toItem = (m: Mov): MailItem => ({
+  id: m.id, txn_date: m.txn_date, description: m.description, merchant_norm: m.merchant_norm, amount: m.amount, source: m.source,
+  account_ref: m.account_ref, category: m.category, original_amount: m.original_amount ?? null, original_currency: m.original_currency ?? null,
+})
+const vatIn = (x: number, bp: number) => Math.round((x * bp) / (10000 + bp))
+
+type Cand = { movement_id: string; status: 'found' | 'not_found'; score: number; message_id: string | null; sender: string | null; sender_name: string | null; subject: string | null; received_at: string | null; attachment_names: string[]; web_link: string | null; searched_at: string }
+type Fwd = { movement_id: string; message_id: string; graph_status: string; created_at: string }
+
+/** missing charges of the month + their candidate / forward state */
+export async function monthState(admin: Sb, month: string, recon?: Recon) {
+  const r = recon ?? await loadRecon(admin)
+  const mo = reconMonth(r, month, r.vatBp)
+  const missing = mo.rows.missing.map((x) => x.m as Mov)
+  const ids = missing.map((m) => m.id)
+  const cands: Cand[] = ids.length ? must(await admin.from('invoice_candidates').select('*').in('movement_id', ids)) : []
+  const fwds: Fwd[] = ids.length ? must(await admin.from('invoice_forwards').select('movement_id, message_id, graph_status, created_at').in('movement_id', ids)) : []
+  const candOf = new Map(cands.map((c) => [c.movement_id, c]))
+  const sentFwd = new Map<string, Fwd>()
+  for (const f of fwds) if (f.graph_status === 'sent') sentFwd.set(f.movement_id, f)
+  const found = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status === 'found')
+  const forwarded = missing.filter((m) => sentFwd.has(m.id))
+  const notFound = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status !== 'found')
+  const sum = (a: Mov[]) => a.reduce((s, m) => s + m.amount, 0)
+  return {
+    r, mo, missing, candOf, sentFwd, found, forwarded, notFound,
+    summary: {
+      month, missing: { count: missing.length, amount: sum(missing) }, found: { count: found.length, amount: sum(found) },
+      forwarded: { count: forwarded.length, amount: sum(forwarded) }, notFound: { count: notFound.length, amount: sum(notFound) },
+      searched: missing.filter((m) => candOf.has(m.id)).length,
+      vatAtRisk: mo.vatAtRisk, vatNotFound: vatIn(sum(notFound), r.vatBp), vatAfterForward: vatIn(sum(missing) - sum(forwarded), r.vatBp),
+    },
+  }
+}
+
+// ── the Microsoft token (the one connection: oren@banani-hr.com) ──
+async function access(deps: Deps): Promise<{ token: string } | { error: HandlerResult; expired: boolean }> {
+  let cq = deps.admin.from('ms_mail_connections').select('profile_id, refresh_token_enc, last_error, ms_upn')
+  if (deps.connProfileId) cq = cq.eq('profile_id', deps.connProfileId)
+  const { data: conn } = await cq.order('connected_at', { ascending: false }).limit(1).maybeSingle()
+  if (!conn?.refresh_token_enc) return { error: fail('not_connected', MSG.notConnected), expired: true }
+  if (conn.last_error) return { error: fail('reconnect', MSG.reconnect), expired: true }
+  try {
+    const t = await refreshMailRwTokens(deps.f, deps.cfg, await decryptText(deps.encKey, conn.refresh_token_enc))
+    const patch: Record<string, unknown> = { last_used_at: deps.now().toISOString(), last_error: null }
+    if (t.refresh_token) patch.refresh_token_enc = await encryptText(deps.encKey, t.refresh_token)
+    await deps.admin.from('ms_mail_connections').update(patch).eq('profile_id', conn.profile_id)
+    return { token: t.access_token }
+  } catch (e) {
+    if (e instanceof MsError && e.code === 'invalid_grant') {
+      await deps.admin.from('ms_mail_connections').update({ last_error: 'invalid_grant' }).eq('profile_id', conn.profile_id)
+      return { error: fail('reconnect', MSG.reconnect), expired: true }
+    }
+    if (e instanceof MsError && e.code === 'needs_consent') return { error: fail('needs_consent', MSG.consent), expired: true }
+    return { error: fail('ms_unavailable', 'לא ניתן להתחבר למיקרוסופט כרגע — נסה שוב בעוד רגע'), expired: false }
+  }
+}
+
+// ── A: search ──
+const RESEARCH_MS = 2 * 3600 * 1000
+export async function runSearch(deps: Deps, month: string, opts: { runId: string; fresh?: boolean; t0: number }) {
+  const st = await monthState(deps.admin, month)
+  const a = await access(deps)
+  if ('error' in a) return { st, error: a.error, expired: a.expired, partial: false, searchedGroups: 0 }
+  const budget = deps.budgetMs ?? 110_000
+  const now = deps.now()
+  const todo = st.missing.filter((m) => !st.sentFwd.has(m.id))
+  const groups = new Map<string, Mov[]>()
+  for (const m of todo) groups.set(m.merchant_norm, [...(groups.get(m.merchant_norm) ?? []), m])
+  let partial = false, searchedGroups = 0
+  for (const [merchant, ms] of [...groups].sort((x, y) => y[1].reduce((s, m) => s + m.amount, 0) - x[1].reduce((s, m) => s + m.amount, 0))) {
+    // resume: a group searched in the last 2 hours is skipped (unless fresh)
+    if (!opts.fresh && ms.every((m) => { const c = st.candOf.get(m.id); return c && now.getTime() - Date.parse(c.searched_at) < RESEARCH_MS })) continue
+    if (Date.now() - opts.t0 > budget) { partial = true; break }
+    const items = ms.map(toItem)
+    const terms = termsFor(items[0], st.r.aliasNames.get(merchant) ?? [])
+    const from = items.map((i) => searchWindow(i.txn_date).from).sort()[0]
+    const to = items.map((i) => searchWindow(i.txn_date).to).sort().reverse()[0]
+    const kql = buildKql(terms, from, to, items.map((i) => i.amount))
+    let msgs: MailMessage[] = []
+    if (kql) {
+      try {
+        msgs = await searchMessages(deps.f, a.token, kql)
+      } catch (e) {
+        if (e instanceof GraphError && (e.code === 'graph_forbidden')) return { st, error: fail('needs_consent', MSG.consent), expired: true, partial: false, searchedGroups }
+        if (e instanceof GraphError && e.code === 'throttled') { partial = true; break }
+        continue // one failed search never fails the month; the group stays unsearched
+      }
+      // attachment names (never the bytes) for the most promising messages
+      const pre = msgs.map((msg) => ({ msg, s: Math.max(0, ...items.map((i) => scoreMessage(i, terms, msg, st.r.vatBp).score)) }))
+        .filter((x) => x.s >= 40).sort((x, y) => y.s - x.s).slice(0, Math.max(4, items.length * 2))
+      for (const x of pre) x.msg.attachmentNames = await attachmentNames(deps.f, a.token, x.msg.id)
+    }
+    // one message ↔ one charge across months too: a message already held by another charge stays with it unless this
+    // charge's claim is stronger (higher score, or the same score and a nearer date) — then the other charge loses it.
+    const heldRows = msgs.length ? (must(await deps.admin.from('invoice_candidates').select('movement_id, message_id, score, finance_movements!inner(txn_date)').eq('status', 'found').in('message_id', msgs.map((m) => m.id))) as { movement_id: string; message_id: string; score: number; finance_movements: { txn_date: string } }[]) : []
+    const ownIds = new Set(items.map((i) => i.id))
+    const held = new Map(heldRows.filter((h) => !ownIds.has(h.movement_id)).map((h) => [h.message_id, h]))
+    const dist = (txn: string, msg: MailMessage) => Math.abs(daysBetween(txn, msg.receivedAt.slice(0, 10)))
+    const fwdMsgs = msgs.length ? new Set((must(await deps.admin.from('invoice_forwards').select('message_id').eq('graph_status', 'sent').in('message_id', msgs.map((m) => m.id))) as { message_id: string }[]).map((x) => x.message_id)) : new Set<string>()
+    const usable = msgs.filter((msg) => {
+      if (fwdMsgs.has(msg.id)) return false // already forwarded to Paperless for some charge
+      const h = held.get(msg.id)
+      if (!h) return true
+      const mine = items.map((i) => ({ s: scoreMessage(i, terms, msg, st.r.vatBp).score, d: dist(i.txn_date, msg) })).sort((x, y) => y.s - x.s || x.d - y.d)[0]
+      return !!mine && (mine.s > h.score || (mine.s === h.score && mine.d < dist(h.finance_movements.txn_date, msg)))
+    })
+    const picks = pickBest(items, terms, usable, st.r.vatBp)
+    for (const p of picks) {
+      const h = p.msg ? held.get(p.msg.id) : undefined
+      if (h && p.score >= FOUND_SCORE) must(await deps.admin.from('invoice_candidates').update({ status: 'not_found', message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: deps.now().toISOString() }).eq('movement_id', h.movement_id).eq('message_id', h.message_id))
+    }
+    const at = deps.now().toISOString()
+    const rows = picks.map((p) => p.msg && p.score >= FOUND_SCORE
+      ? { movement_id: p.itemId, month, run_id: opts.runId, status: 'found', score: p.score, message_id: p.msg.id, sender: p.msg.fromAddress, sender_name: p.msg.fromName, subject: p.msg.subject.slice(0, 500), received_at: p.msg.receivedAt || null, attachment_names: p.msg.attachmentNames.slice(0, 10), web_link: p.msg.webLink ?? null, searched_at: at }
+      : { movement_id: p.itemId, month, run_id: opts.runId, status: 'not_found', score: p.score, message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: at })
+    must(await deps.admin.from('invoice_candidates').upsert(rows, { onConflict: 'movement_id' }))
+    searchedGroups++
+  }
+  return { st: await monthState(deps.admin, month, st.r), error: null, expired: false, partial, searchedGroups }
+}
+
+// ── D: the message to Oren (sent now inside Sun–Thu 09:00–17:00, otherwise queued) ──
+export async function buildMissing(deps: Deps, month: string) {
+  const st = await monthState(deps.admin, month)
+  const { data: everFound } = await deps.admin.from('invoice_candidates').select('movement_id, finance_movements!inner(merchant_norm)').eq('status', 'found')
+  const foundBefore = new Set<string>(((everFound ?? []) as { finance_movements: { merchant_norm: string } }[]).map((x) => x.finance_movements.merchant_norm))
+  const lines: MissingLine[] = st.notFound.map((m) => {
+    const it = toItem(m)
+    return { ...it, request: sendsByMail(it, foundBefore) ? invoiceRequestText(m) : null }
+  })
+  const vat = vatIn(lines.reduce((s, x) => s + x.amount, 0), st.r.vatBp)
+  return {
+    st, lines,
+    subject: missingSubject(month, lines.length, vat),
+    html: missingListHtml({ month, lines, vatAtRisk: vat, foundWaiting: st.found.length, reconUrl: `${APP_URL}/cashflow?tab=recon&rm=${month}` }),
+  }
+}
+async function deliver(deps: Deps, row: { id: string; subject: string; html: string }): Promise<{ sent: boolean; graphStatus: string; expired?: boolean; error?: HandlerResult }> {
+  const a = await access(deps)
+  if ('error' in a) {
+    await deps.admin.from('invoice_mail_outbox').update({ status: 'failed', graph_status: `failed:${a.error.json.code}`, sent_at: deps.now().toISOString() }).eq('id', row.id)
+    return { sent: false, graphStatus: `failed:${a.error.json.code}`, expired: a.expired, error: a.error }
+  }
+  let graphStatus = 'sent'
+  try {
+    const r = await sendToSelf(deps.f, a.token, { subject: row.subject, html: row.html, to: OREN_EMAIL })
+    if (!r.ok) graphStatus = `failed:${r.status}`
+  } catch { graphStatus = 'failed:network' }
+  await deps.admin.from('invoice_mail_outbox').update({ status: graphStatus === 'sent' ? 'sent' : 'failed', graph_status: graphStatus, sent_at: deps.now().toISOString() }).eq('id', row.id)
+  return { sent: graphStatus === 'sent', graphStatus }
+}
+export async function sendMissing(deps: Deps, month: string): Promise<HandlerResult> {
+  const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'missing_list').gte('created_at', since).limit(1)
+  if (recent && recent.length) return fail('too_soon', 'רשימת חוסרים נשלחה זה עתה — המתן רגע לפני שליחה נוספת')
+  const b = await buildMissing(deps, month)
+  const now = deps.now()
+  const inHours = isWorkingTime(now)
+  const sendAfter = inHours ? now : nextWorkingSlot(now)
+  const row = must(await deps.admin.from('invoice_mail_outbox').insert({
+    kind: 'missing_list', month, trigger: deps.trigger, to_address: OREN_EMAIL, subject: b.subject, html: b.html,
+    status: inHours ? 'sending' : 'queued', send_after: sendAfter.toISOString(), created_by: deps.userId, created_at: now.toISOString(),
+  }).select('id, subject, html').single()) as { id: string; subject: string; html: string }
+  const counts = { lines: b.lines.length, found: b.st.found.length }
+  if (!inHours) return ok({ queued: true, send_after: sendAfter.toISOString(), id: row.id, ...counts })
+  const d = await deliver(deps, row)
+  if (!d.sent) return d.error ?? fail('send_failed', d.graphStatus === 'failed:network' ? 'לא התקבלה תשובה מאאוטלוק — ייתכן שהמייל לא נשלח' : 'השליחה נכשלה — הרשימה לא נשלחה', { id: row.id })
+  return ok({ sent: true, id: row.id, ...counts })
+}
+
+// ── B: forward ──
+async function forward(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const raw = Array.isArray(body.movement_ids) ? body.movement_ids.filter((x): x is string => typeof x === 'string') : []
+  const ids = [...new Set(raw)]
+  if (!ids.length) return fail('bad_request', 'יש לבחור לפחות חשבונית אחת')
+  if (ids.some((i) => !UUID.test(i))) return fail('bad_request', 'מזהה לא תקין')
+  if (ids.length > MAX_FORWARDS_PER_CLICK) return fail('bad_request', `ניתן להעביר עד ${MAX_FORWARDS_PER_CLICK} חשבוניות בלחיצה אחת`)
+  const { data: settings } = await deps.admin.from('invoice_mail_settings').select('paperless_inbox').limit(1).maybeSingle()
+  const to = String(settings?.paperless_inbox ?? '')
+  if (!PAPERLESS_INBOX_RE.test(to)) return fail('bad_inbox', 'כתובת תיבת ההוצאות של פייפרלס אינה תקינה')
+  const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+  const { data: recent } = await deps.admin.from('invoice_forwards').select('id').gte('created_at', since).limit(1)
+  if (recent && recent.length) return fail('too_soon', 'הועברו חשבוניות זה עתה — המתן רגע לפני העברה נוספת')
+  // re-check every item on the server: still missing, a found candidate, never forwarded successfully
+  const { data: cands } = await deps.admin.from('invoice_candidates').select('movement_id, month, status, message_id, subject').in('movement_id', ids)
+  const candOf = new Map((cands ?? []).map((c: { movement_id: string }) => [c.movement_id, c])) as Map<string, { movement_id: string; month: string; status: string; message_id: string | null; subject: string | null }>
+  const months = [...new Set([...candOf.values()].map((c) => c.month))]
+  const recon = await loadRecon(deps.admin)
+  const stillMissing = new Set<string>()
+  for (const m of months) for (const x of reconMonth(recon, m, recon.vatBp).rows.missing) stillMissing.add(x.m.id)
+  const { data: prior } = await deps.admin.from('invoice_forwards').select('movement_id').in('movement_id', ids).eq('graph_status', 'sent')
+  const done = new Set((prior ?? []).map((p: { movement_id: string }) => p.movement_id))
+  for (const id of ids) {
+    const c = candOf.get(id)
+    if (!c || c.status !== 'found' || !c.message_id) return fail('not_found', 'לאחת השורות אין חשבונית שנמצאה במייל')
+    if (done.has(id)) return fail('already_forwarded', 'אחת החשבוניות כבר הועברה לפייפרלס')
+    if (!stillMissing.has(id)) return fail('not_missing', 'אחד החיובים כבר אינו "חסרה חשבונית" — רענן את המסך')
+  }
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  const results: { movement_id: string; ok: boolean; status: string }[] = []
+  for (const id of ids) {
+    const c = candOf.get(id)!
+    let graphStatus = 'sent'
+    try {
+      const r = await forwardMessage(deps.f, a.token, c.message_id!, to)
+      if (!r.ok) graphStatus = `failed:${r.status}`
+    } catch { graphStatus = 'failed:network' }
+    await deps.admin.from('invoice_forwards').insert({ movement_id: id, message_id: c.message_id, to_address: to, subject: c.subject, graph_status: graphStatus, created_by: deps.userId, created_at: deps.now().toISOString() })
+    results.push({ movement_id: id, ok: graphStatus === 'sent', status: graphStatus })
+  }
+  const sent = results.filter((r) => r.ok).length
+  return ok({ sent, failed: results.length - sent, results })
+}
+
+// ── C: עידית ──
+async function findIdit(deps: Deps): Promise<HandlerResult> {
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  let msgs: MailMessage[]
+  try { msgs = await searchMessages(deps.f, a.token, 'כרטסת', 50) } catch { return fail('ms_unavailable', MSG.busy) }
+  const by = new Map<string, { email: string; name: string; count: number; last: string; score: number }>()
+  for (const m of msgs) {
+    const email = m.fromAddress.toLowerCase()
+    if (!email || email === OREN_EMAIL) continue
+    const x = by.get(email) ?? { email, name: m.fromName, count: 0, last: '', score: 0 }
+    x.count++
+    if (m.receivedAt > x.last) x.last = m.receivedAt
+    x.score = x.count + (/עידית|גולריז|idit|golriz/i.test(`${m.fromName} ${email}`) ? 100 : 0)
+    by.set(email, x)
+  }
+  const candidates = [...by.values()].sort((p, q) => q.score - p.score || q.last.localeCompare(p.last)).slice(0, 3).map(({ score: _s, ...x }) => x)
+  return ok({ candidates })
+}
+async function setIdit(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : null
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 200) return fail('bad_email', 'כתובת מייל לא תקינה')
+  must(await deps.admin.from('invoice_mail_settings').update({ idit_email: email, idit_name: name, idit_confirmed_at: deps.now().toISOString(), updated_at: deps.now().toISOString() }).eq('singleton', true))
+  return ok({ idit_email: email })
+}
+async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const month = String(body.month ?? '')
+  if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
+  const { data: settings } = await deps.admin.from('invoice_mail_settings').select('idit_email, idit_confirmed_at').limit(1).maybeSingle()
+  if (!settings?.idit_email || !settings?.idit_confirmed_at) return fail('no_idit', 'יש לאשר קודם את כתובת המייל של עידית')
+  const b64 = typeof body.pdf_b64 === 'string' ? body.pdf_b64 : ''
+  let pdf: Uint8Array
+  try { pdf = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)) } catch { return fail('bad_pdf', 'קובץ הסיכום אינו תקין') }
+  if (!isPdf(pdf) || pdf.length > MAX_PDF) return fail('bad_pdf', 'קובץ הסיכום אינו PDF תקין או גדול מדי')
+  const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'idit_draft').gte('created_at', since).limit(1)
+  if (recent && recent.length) return fail('too_soon', 'טיוטה נוצרה זה עתה — המתן רגע לפני יצירה נוספת')
+
+  const st = await monthState(deps.admin, month)
+  const today = jerusalemDate(deps.now())
+  const { data: fwds } = st.missing.length ? await deps.admin.from('invoice_forwards').select('movement_id, created_at').eq('graph_status', 'sent').in('movement_id', st.missing.map((m) => m.id)) : { data: [] }
+  const todayIds = new Set((fwds ?? []).filter((f: { created_at: string }) => jerusalemDate(new Date(f.created_at)) === today).map((f: { movement_id: string }) => f.movement_id))
+  const line = (m: ReconMovement) => ({ date: m.txn_date, name: m.description.trim(), amount: m.amount })
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  // the כרטסת of the month and the month before: asked for when no mail from עידית carries it
+  const missingKartesset: string[] = []
+  try {
+    const msgs = await searchMessages(deps.f, a.token, `from:${settings.idit_email} AND כרטסת AND received>=${prevYm(month)}-01`, 50)
+    for (const m of msgs) if (m.hasAttachments) m.attachmentNames = await attachmentNames(deps.f, a.token, m.id)
+    for (const ym of [prevYm(month), month]) if (!msgs.some((m) => isKartessetFor(m, ym))) missingKartesset.push(ym)
+  } catch { /* the check is best-effort: no line is added */ }
+  const html = iditDraftHtml({
+    month, business: st.mo.business, documented: st.mo.documented, pct: st.mo.pct,
+    vatBefore: st.summary.vatAtRisk, vatAfter: st.summary.vatAfterForward,
+    forwardedToday: st.forwarded.filter((m) => todayIds.has(m.id)).map(line).sort((x, y) => x.date.localeCompare(y.date)),
+    privates: st.mo.rows.private.map((x) => line(x.m)).sort((x, y) => x.date.localeCompare(y.date)),
+    noPayment: st.mo.noPayment.map((x) => ({ date: x.e.doc_date, name: x.e.supplier, amount: x.e.amount_total })),
+    stillMissing: st.missing.length - st.forwarded.length,
+    missingKartesset,
+  })
+  const subject = iditSubject(month)
+  let r: { ok: boolean; status: number; id: string | null; webLink: string | null }
+  try {
+    r = await createDraft(deps.f, a.token, { subject, html, to: [settings.idit_email], attachments: [{ name: iditPdfName(month), contentType: 'application/pdf', contentBytesB64: b64 }] })
+  } catch { r = { ok: false, status: 0, id: null, webLink: null } }
+  const graphStatus = r.ok ? 'drafted' : `failed:${r.status || 'network'}`
+  await deps.admin.from('invoice_mail_outbox').insert({
+    kind: 'idit_draft', month, trigger: 'manual', to_address: settings.idit_email, subject, html, status: r.ok ? 'drafted' : 'failed',
+    graph_status: graphStatus, web_link: r.webLink, created_by: deps.userId, sent_at: deps.now().toISOString(), created_at: deps.now().toISOString(),
+  })
+  if (!r.ok) return fail('draft_failed', 'יצירת הטיוטה נכשלה — לא נוצרה טיוטה. נסה שוב בעוד רגע')
+  return ok({ drafted: true, web_link: r.webLink, missing_kartesset: missingKartesset })
+}
+
+// ── E: the cron tick ──
+async function dispatchQueue(deps: Deps) {
+  if (!isWorkingTime(deps.now())) return { sent: 0, failed: 0 }
+  const due = must(await deps.admin.from('invoice_mail_outbox').select('id, subject, html').eq('status', 'queued').lte('send_after', deps.now().toISOString()).order('send_after').limit(5)) as { id: string; subject: string; html: string }[]
+  let sent = 0, failed = 0
+  for (const row of due) {
+    // claim (a second tick never sends the same row): queued → sending
+    const claimed = must(await deps.admin.from('invoice_mail_outbox').update({ status: 'sending' }).eq('id', row.id).eq('status', 'queued').select('id')) as unknown[]
+    if (!claimed.length) continue
+    const d = await deliver(deps, row)
+    if (d.sent) sent++; else failed++
+  }
+  return { sent, failed }
+}
+const EXPIRED_CODES = new Set(['reconnect', 'needs_consent', 'not_connected'])
+async function advanceMonthly(deps: Deps, t0: number) {
+  const budget = deps.budgetMs ?? 110_000
+  let run = (must(await deps.admin.from('invoice_mail_runs').select('*').eq('kind', 'monthly').eq('status', 'running').order('started_at', { ascending: false }).limit(1)) as Record<string, unknown>[])[0] ?? null
+  if (!run) {
+    const { data: settings } = await deps.admin.from('invoice_mail_settings').select('last_monthly_run_month').limit(1).maybeSingle()
+    const due = monthlyRunDue(deps.now(), settings?.last_monthly_run_month ?? null)
+    if (!due) return { started: false }
+    // claim the month (a parallel tick cannot start the same run twice)
+    const q = deps.admin.from('invoice_mail_settings').update({ last_monthly_run_month: due.runMonth, updated_at: deps.now().toISOString() }).eq('singleton', true)
+    const claimed = must(await (settings?.last_monthly_run_month ? q.eq('last_monthly_run_month', settings.last_monthly_run_month) : q.is('last_monthly_run_month', null)).select('id')) as unknown[]
+    if (!claimed.length) return { started: false }
+    run = must(await deps.admin.from('invoice_mail_runs').insert({ kind: 'monthly', month: due.covers, trigger: 'cron', step: 'sync', summary: {}, started_at: deps.now().toISOString() }).select('*').single()) as Record<string, unknown>
+  }
+  const id = run.id as string, month = run.month as string
+  let step = run.step as string
+  const summary = { ...((run.summary as Record<string, unknown>) ?? {}) }
+  const save = async (patch: Record<string, unknown>) => { must(await deps.admin.from('invoice_mail_runs').update({ summary, ...patch }).eq('id', id)) }
+  while (Date.now() - t0 < budget) {
+    if (step === 'sync') {
+      const fin = deps.callFn ? await deps.callFn('finance-sync', { action: 'sync' }).catch(() => ({ ok: false, code: 'call_failed' })) : { ok: false, code: 'no_call' }
+      const pap = deps.callFn ? await deps.callFn('paperless-expenses', { action: 'sync' }).catch(() => ({ ok: false, code: 'call_failed' })) : { ok: false, code: 'no_call' }
+      summary.sync = { finance: { ok: !!fin.ok, code: fin.code ?? null }, paperless: { ok: !!pap.ok, code: pap.code ?? null } }
+      if (EXPIRED_CODES.has(String(fin.code ?? ''))) summary.ms_expired = true
+      step = summary.ms_expired ? 'notify' : 'search'
+      await save({ step })
+      continue
+    }
+    if (step === 'search') {
+      const s = await runSearch(deps, month, { runId: id, t0 })
+      if (s.error) { if (s.expired) summary.ms_expired = true; summary.search_error = s.error.json.code; step = 'notify'; await save({ step }); continue }
+      summary.search = s.st.summary
+      if (s.partial) { await save({}); return { started: true, step, partial: true } }
+      step = 'notify'
+      await save({ step })
+      continue
+    }
+    if (step === 'notify') {
+      const st = await monthState(deps.admin, month)
+      summary.result = st.summary
+      if (summary.ms_expired) {
+        await save({ step: 'done', status: 'ms_expired', finished_at: deps.now().toISOString() })
+        return { started: true, step: 'done', status: 'ms_expired' }
+      }
+      const r = await sendMissing(deps, month)
+      summary.notify = r.json
+      const expired = r.json.ok === false && EXPIRED_CODES.has(String(r.json.code))
+      await save({ step: 'done', status: expired ? 'ms_expired' : r.json.ok ? 'ok' : 'error', error: r.json.ok ? null : String(r.json.code), finished_at: deps.now().toISOString() })
+      return { started: true, step: 'done', status: expired ? 'ms_expired' : r.json.ok ? 'ok' : 'error' }
+    }
+    break
+  }
+  return { started: true, step, partial: true }
+}
+
+// ── entry ──
+export async function handle(body: Record<string, unknown>, deps: Deps): Promise<HandlerResult> {
+  const t0 = Date.now()
+  const action = String(body.action ?? '')
+  if (deps.trigger === 'cron') {
+    if (action !== 'tick') return { status: 403, json: { ok: false, error: 'forbidden' } }
+    const queue = await dispatchQueue(deps)
+    const monthly = await advanceMonthly(deps, t0)
+    return ok({ queue, monthly })
+  }
+  if (action === 'tick') return { status: 403, json: { ok: false, error: 'forbidden' } }
+  const month = String(body.month ?? '')
+  switch (action) {
+    case 'status': {
+      if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
+      return ok({ summary: (await monthState(deps.admin, month)).summary })
+    }
+    case 'search': {
+      if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
+      const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+      const { data: recent } = await deps.admin.from('invoice_mail_runs').select('id').eq('kind', 'search').eq('status', 'running').gte('started_at', since).limit(1)
+      if (recent && recent.length) return fail('too_soon', 'חיפוש כבר רץ — המתן רגע')
+      const run = must(await deps.admin.from('invoice_mail_runs').insert({ kind: 'search', month, trigger: 'manual', created_by: deps.userId, started_at: deps.now().toISOString() }).select('id').single()) as { id: string }
+      const s = await runSearch(deps, month, { runId: run.id, fresh: body.fresh === true, t0 })
+      if (s.error) {
+        await deps.admin.from('invoice_mail_runs').update({ status: s.expired ? 'ms_expired' : 'error', error: String(s.error.json.code), finished_at: deps.now().toISOString() }).eq('id', run.id)
+        return s.error
+      }
+      await deps.admin.from('invoice_mail_runs').update({ status: s.partial ? 'partial' : 'ok', summary: s.st.summary, finished_at: deps.now().toISOString() }).eq('id', run.id)
+      return ok({ partial: s.partial, summary: s.st.summary })
+    }
+    case 'forward': return await forward(deps, body)
+    case 'find_idit': return await findIdit(deps)
+    case 'set_idit': return await setIdit(deps, body)
+    case 'draft_idit': return await draftIdit(deps, body)
+    case 'send_missing': {
+      if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
+      return await sendMissing(deps, month)
+    }
+    default: return fail('bad_request', 'פעולה לא מוכרת')
+  }
+}

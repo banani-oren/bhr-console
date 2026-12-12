@@ -57,21 +57,7 @@ export function useReconData() {
 }
 export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements]
 
-/** Months a successful sync covers (window_from … window_to), from every ok run. */
-export function coveredMonths(syncs: ReconSync[]): Set<string> {
-  const out = new Set<string>()
-  for (const s of syncs) {
-    if (s.status !== 'ok' || !s.window_from || !s.window_to) continue
-    let ym = s.window_from.slice(0, 7)
-    const last = s.window_to.slice(0, 7)
-    for (let k = 0; k < 60 && ym <= last; k++) {
-      out.add(ym)
-      const [y, m] = ym.split('-').map(Number)
-      ym = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`
-    }
-  }
-  return out
-}
+export { coveredMonths } from '@/lib/expenseMatch'
 
 // ── writes ──
 export async function addDecision(row: { movement_id?: string | null; paperless_expense_id?: string | null; decision: ReconDecision['decision']; reason?: string | null; group_id?: string | null }) {

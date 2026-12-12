@@ -133,3 +133,9 @@ export async function downloadReconPdf(data: ReconPdfData, fileName: string): Pr
   document.body.appendChild(a); a.click(); a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
+
+/** Repair 70: the same PDF as bytes (attached to the draft to עידית by the invoice-mail-search function). */
+export async function reconPdfBytes(data: ReconPdfData): Promise<Uint8Array> {
+  const doc = buildReconPdf(data, await loadPdfFonts())
+  return new Uint8Array(doc.output('arraybuffer'))
+}

@@ -15,6 +15,25 @@ Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   try {
     const url = Deno.env.get('SUPABASE_URL')!
+    // Repair 70: the monthly run (invoice-mail-search tick) calls this function with the cron secret — acting for the
+    // one Microsoft connection's profile (Oren). Anything else still needs an admin JWT.
+    const cronHeader = req.headers.get('x-bhr-cron') ?? ''
+    if (cronHeader) {
+      const secret = Deno.env.get('R70_CRON_SECRET') ?? ''
+      let d = cronHeader.length === secret.length ? 0 : 1
+      for (let i = 0; i < Math.min(cronHeader.length, secret.length); i++) d |= cronHeader.charCodeAt(i) ^ secret.charCodeAt(i)
+      if (secret.length < 32 || d !== 0) return json({ ok: false, error: 'forbidden' }, 403)
+      const adminC = createClient(url, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
+      const { data: conn } = await adminC.from('ms_mail_connections').select('profile_id').order('connected_at', { ascending: false }).limit(1).maybeSingle()
+      if (!conn?.profile_id) return json({ ok: false, code: 'not_connected', error: 'not connected' })
+      const cbody = await req.json().catch(() => ({}))
+      if (cbody?.action !== 'sync') return json({ ok: false, error: 'forbidden' }, 403)
+      const r = await handle(cbody, {
+      store: supabaseStore(adminC), f: fetch, userId: conn.profile_id, now: () => new Date(), encKey: Deno.env.get('TOKEN_ENC_KEY')!, sheetsOf,
+      cfg: { tenant: Deno.env.get('MS_TENANT_ID')!, clientId: Deno.env.get('MS_CLIENT_ID')!, clientSecret: Deno.env.get('MS_CLIENT_SECRET')!, redirectUri: `${url}/functions/v1/ms-oauth-callback` },
+    })
+      return json(r.json, r.status)
+    }
     const authHeader = req.headers.get('Authorization') ?? ''
     if (!authHeader.startsWith('Bearer ')) return json({ ok: false, error: 'Missing authorization' }, 401)
     const userClient = createClient(url, Deno.env.get('SUPABASE_ANON_KEY')!, { global: { headers: { Authorization: authHeader } } })

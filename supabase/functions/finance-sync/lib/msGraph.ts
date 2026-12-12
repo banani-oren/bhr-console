@@ -69,6 +69,11 @@ export const exchangeCode = (f: Fetch, cfg: MsCfg, code: string, verifier: strin
 export const refreshTokens = (f: Fetch, cfg: MsCfg, refreshToken: string) =>
   tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken }, MAIL_SCOPE)
 
+/** Repair 70: mailbox read + draft + forward (invoice-mail-search only). Mail.ReadWrite was granted by the Repair 68 consent. */
+export const MAIL_RW_SCOPE = 'offline_access Mail.ReadWrite Mail.Send'
+export const refreshMailRwTokens = (f: Fetch, cfg: MsCfg, refreshToken: string) =>
+  tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken }, MAIL_RW_SCOPE)
+
 /** Repair 68: file-reading refresh (finance-sync only). */
 export const refreshFilesTokens = (f: Fetch, cfg: MsCfg, refreshToken: string) =>
   tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken }, FILES_SCOPE)

@@ -3,10 +3,12 @@
 // and every Paperless expense should have a real payment. Statuses are computed by expenseMatch.ts; Oren's decisions are
 // rows in expense_recon_decisions (audited, reversible). Paperless is only READ (paperless-expenses edge fn, one call
 // per click). "סיכום לעידית" = a Hebrew PDF downloaded in the browser — nothing is e-mailed.
-import { useMemo, useState } from 'react'
+// Repair 70 (additive): the "חשבוניות במייל" panel under the header (InvoiceMailPanel), a mail line on the missing rows,
+// and the deep link ?row=<movement id> (scroll + highlight) used by the missing-invoices e-mail.
+import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Copy, FileDown, Loader2, Lock, RefreshCw, Undo2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Copy, ExternalLink, FileDown, Loader2, Lock, RefreshCw, Undo2, X } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -20,7 +22,8 @@ import {
   RECON_INVALIDATE, addAlias, addDecision, closeMonth, coveredMonths, reconErrorText, revokeDecision, syncPaperlessExpenses, useReconData,
   type PaperlessExpenseView,
 } from '@/lib/expenseReconData'
-import { downloadReconPdf, type ReconPdfRow } from '@/lib/expenseReconPdf'
+import { downloadReconPdf, type ReconPdfData, type ReconPdfRow } from '@/lib/expenseReconPdf'
+import InvoiceMailPanel, { useMailRowStates } from '@/components/cashflow/InvoiceMailPanel'
 import { cn } from '@/lib/utils'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -84,6 +87,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const mo = useMemo(() => (result ? reconMonth(result, ym, vatBp) : null), [result, ym, vatBp])
   const closed = (data.monthsQ.data ?? []).find((x) => x.month === ym) ?? null
   const lastOk = (data.syncsQ.data ?? []).find((s) => s.status === 'ok') ?? null
+  const mailRows = useMailRowStates(ym)
+  const focusRow = params.get('row')
+  useEffect(() => {
+    if (!focusRow || !mo) return
+    const el = document.querySelector(`[data-testid="recon-row"][data-id="${CSS.escape(focusRow)}"]`)
+    if (el) el.scrollIntoView({ block: 'center' })
+  }, [focusRow, mo])
   const cardsInMonth = useMemo(() => {
     const s = new Set<string>()
     if (mo) for (const k of Object.values(mo.rows)) for (const x of k) s.add(x.m.source === 'bank' ? 'bank' : ckey(x.m))
@@ -120,17 +130,21 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   }
   const pdfRows = (rows: MovementResult[]): ReconPdfRow[] => rows.map((x) => ({ date: dmy(x.m.txn_date), name: x.m.description.trim(), source: payer(x.m), amount: x.m.amount,
     note: x.flags.filter((f) => FLAG_LABEL[f.decision]).map((f) => FLAG_LABEL[f.decision]).join(' · ') || null }))
-  const downloadPdf = () => act('pdf', async () => {
-    if (!mo) return
+  const pdfData = (): ReconPdfData => {
+    if (!mo) throw new Error('no month')
     const byDate = (a: MovementResult, b: MovementResult) => a.m.txn_date.localeCompare(b.m.txn_date)
-    await downloadReconPdf({
+    return {
       monthLabel: ymLabel(ym), generatedAt: stamp(new Date().toISOString()),
       totals: { business: mo.business, documented: mo.documented, pct: mo.pct, missing: mo.missing, vatAtRisk: mo.vatAtRisk, suggested: mo.suggested, pending: mo.pending },
       closedLine: closed ? `החודש נסגר ב-${stamp(closed.closed_at)}` : null,
       missing: pdfRows([...mo.rows.missing, ...mo.rows.pending_source].sort(byDate)),
       privates: pdfRows([...mo.rows.private].sort(byDate)),
       noPayment: mo.noPayment.map((x) => ({ date: dmy(x.e.doc_date), name: x.e.supplier, source: `פייפרלס ${x.e.doc_number ?? ''}`.trim(), amount: x.e.amount_total, note: x.e.account_name })),
-    }, `התאמת הוצאות ${ym.slice(5, 7)}-${ym.slice(0, 4)} - סיכום לעידית.pdf`)
+    }
+  }
+  const downloadPdf = () => act('pdf', async () => {
+    if (!mo) return
+    await downloadReconPdf(pdfData(), `התאמת הוצאות ${ym.slice(5, 7)}-${ym.slice(0, 4)} - סיכום לעידית.pdf`)
   })
   const doClose = () => act('close', async () => {
     if (!mo) return
@@ -177,7 +191,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
           {filt(rows).map((x) => {
             const fx = x.m.original_currency && x.m.original_currency !== 'ILS'
             return (
-              <tr key={x.m.id} className="border-t align-top hover:bg-muted/30" data-testid="recon-row" data-status={x.status} data-id={x.m.id}>
+              <tr key={x.m.id} className={cn('border-t align-top hover:bg-muted/30', focusRow === x.m.id && 'bg-amber-50 ring-2 ring-inset ring-amber-300')} data-testid="recon-row" data-status={x.status} data-id={x.m.id}>
                 <td className="px-2 py-1.5 tabular-nums">{dmy(x.m.txn_date)}</td>
                 <td className="px-2 py-1.5">
                   <span className="block" title={x.m.description}>{x.m.description.trim()}</span>
@@ -188,6 +202,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                       <button type="button" aria-label="בטל" title="בטל" className="cursor-pointer" disabled={busy != null} onClick={() => void revoke(f.id)}><X className="size-3" /></button>
                     </span>
                   ))}
+                  {x.status === 'missing' && (() => {
+                    const ms = mailRows.get(x.m.id)
+                    if (!ms) return null
+                    if (ms.kind === 'forwarded') return <span className="me-1 mt-0.5 inline-block rounded bg-sky-100 px-1.5 text-[11px] text-sky-900" data-testid="recon-mail-forwarded">הועבר לפייפרלס — ממתין לקליטה</span>
+                    if (ms.kind === 'found') return <span className="mt-0.5 block text-[11px] text-sky-800" data-testid="recon-mail-found">נמצאה במייל · {ms.c.subject}{ms.c.web_link && <> · <a href={ms.c.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח באאוטלוק <ExternalLink className="size-3" /></a></>}</span>
+                    return <span className="mt-0.5 block text-[11px] text-muted-foreground" data-testid="recon-mail-not-found">לא נמצאה במייל</span>
+                  })()}
                 </td>
                 <td className="px-2 py-1.5 text-xs">{payer(x.m)}</td>
                 <td className="px-2 py-1.5 tabular-nums" dir="ltr" style={{ textAlign: 'right' }}>{money(x.m.amount)}{fx && <span className="block text-[11px] text-muted-foreground">מט״ח</span>}</td>
@@ -288,6 +309,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
           {err && <p className="text-sm text-red-700" role="alert" data-testid="recon-error-msg">{err}</p>}
         </CardContent>
       </Card>
+
+      <InvoiceMailPanel month={ym} monthLabel={ymLabel(ym)} missing={mo.rows.missing} buildPdfData={pdfData} onChanged={refresh} />
 
       {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: rowsEl({ rows: missingRows, kind: 'missing' }) })}
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}

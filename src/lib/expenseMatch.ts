@@ -318,3 +318,20 @@ export const EXPENSE_STATUS_LABEL: Record<ExpenseStatus, string> = {
   matched: 'יש תשלום', suggested: 'התאמה מוצעת', no_payment: 'לא נמצא תשלום', paid_private: 'שולם מהחשבון הפרטי', cash: 'מזומן',
   duplicate: 'כפילות — לבדוק בפייפרלס', removed: 'נמחק בפייפרלס',
 }
+
+// Repair 70: moved here from expenseReconData.ts (pure — shared with the invoice-mail-search edge fn)
+/** Months a successful sync covers (window_from … window_to), from every ok run. */
+export function coveredMonths(syncs: { status: string; window_from: string | null; window_to: string | null }[]): Set<string> {
+  const out = new Set<string>()
+  for (const s of syncs) {
+    if (s.status !== 'ok' || !s.window_from || !s.window_to) continue
+    let ym = s.window_from.slice(0, 7)
+    const last = s.window_to.slice(0, 7)
+    for (let k = 0; k < 60 && ym <= last; k++) {
+      out.add(ym)
+      const [y, m] = ym.split('-').map(Number)
+      ym = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`
+    }
+  }
+  return out
+}
