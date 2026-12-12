@@ -23,7 +23,7 @@ const r62bundle = `${tmp}/r62-engine-orig.bundle.mjs`
 // one entry = the engine + the Repair 63 plan module; the Repair 62 engine itself is rebuilt from git for parity
 const entry = resolve(root, 'src/lib/__r63_test_entry.ts')
 const r62src = resolve(root, 'src/lib/__r62_engine.ts')
-writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\n")
+writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { isOpenRecruitment } from './finance'\n")
 writeFileSync(r62src, execSync('git show ea8fc39:src/lib/cashflow.ts', { cwd: root, encoding: 'utf8' }))
 // billingEvents.ts imports the browser Supabase client — the engine never touches it; stub it out
 const stubPlugin = { name: 'stub-supabase', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }
@@ -236,7 +236,9 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   fixtures.noPlanned = { ...fixtures.carried, includePlanned: false }
   fixtures.noBalance = { ...fixtures.carried, balances: [] }
   for (const [k, x] of Object.entries(fixtures)) {
-    check(`parity with Repair 62: ${k}`, JSON.stringify(C.buildCashflow(x)) === JSON.stringify(R62.buildCashflow(x)), true)
+    // Repair 65 adds the output key `pipeline` (empty here: no open גיוס deal); everything else must be byte-identical
+    const { pipeline, ...rest } = C.buildCashflow(x)
+    check(`parity with Repair 62: ${k}`, [JSON.stringify(rest) === JSON.stringify(R62.buildCashflow(x)), pipeline], [true, []])
   }
   const h13 = C.buildCashflow({ ...fixtures.carried, horizon: 13 }), h12 = C.buildCashflow(fixtures.carried)
   // (only the last month's low-balance flag may differ: it looks at the NEXT month's outflows, unknown at horizon 12)
@@ -379,6 +381,82 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   const sm = C.planSummary(plan, t, hist, { count: 1, total: 1000000, avg: 1000000, from: '', to: '' }, 1800)
   check('summary: average per month = Σ (target this month + plan inflows) ÷ N', sm.perMonthGross, Math.round((t.targetCashIn + plan.result.months.slice(1, 6).reduce((s, m) => s + m.inflow, 0)) / 6))
   check('summary: recent = 6 complete months incl. VAT ÷ 6; gap = X − recent', [sm.recentGross, sm.gapGross], [Math.round(C.grossOf(777700, 1800) / 6), sm.perMonthGross - Math.round(C.grossOf(777700, 1800) / 6)])
+}
+
+// ── Repair 65 (Oren 2026-12-12): one money basis on the dashboard (incl. VAT) + "על העץ" out of the forecast ──
+{
+  // isOpenRecruitment: גיוס, not fallen, and (no close_date OR no candidate + no work start)
+  const g = (o) => ({ service_type: 'גיוס', placement_status: 'active', close_date: '2026-11-28', candidate_name: 'דנה', work_start_date: '2027-01-01', ...o })
+  check('isOpenRecruitment: filled placement (candidate + start) → false', C.isOpenRecruitment(g({})), false)
+  check('isOpenRecruitment: no close_date (the Repair 49 row-6 rule) → true', C.isOpenRecruitment(g({ close_date: null })), true)
+  check('isOpenRecruitment: close_date set at entry, no candidate, no start (contguard) → true', C.isOpenRecruitment(g({ candidate_name: null, work_start_date: null })), true)
+  check('isOpenRecruitment: blank candidate counts as none', C.isOpenRecruitment(g({ candidate_name: '  ', work_start_date: null })), true)
+  check('isOpenRecruitment: a start date alone = filled', C.isOpenRecruitment(g({ candidate_name: null })), false)
+  check('isOpenRecruitment: fallen → false', C.isOpenRecruitment(g({ close_date: null, placement_status: 'not_completed' })), false)
+  check('isOpenRecruitment: not גיוס → false; resolved service name wins over the text', [C.isOpenRecruitment(g({ close_date: null, service_type: 'הדרכה' })), C.isOpenRecruitment(g({ close_date: null, service_type: 'הדרכה' }), 'גיוס')], [false, true])
+
+  // engine: open-recruitment remainder → pipeline (never summed); other remainders stay "ללא מועד"; events unchanged
+  const deals = [
+    deal('open', { client_name: 'contguard', service_type: 'גיוס', net_invoice_amount: 54000, close_date: '2026-11-28', position_name: 'VP' }),
+    deal('filled', { service_type: 'גיוס', net_invoice_amount: 20000, close_date: '2026-10-01', candidate_name: 'דנה', work_start_date: '2026-11-01' }),
+    deal('hadr', { service_type: 'הדרכה', net_invoice_amount: 4000 }),
+  ]
+  const events = [
+    { ...ev('adv', { tx: 'open', amount: 5000, status: 'billed', inv: '10181', due: '2026-12-05' }), description: 'גיוס · מקדמה' },
+    ev('plan', { tx: 'open', amount: 1000, status: 'pending', billing: '2027-01-10' }),
+    ev('f1', { tx: 'filled', amount: 6000, status: 'paid', inv: '1', paid: '2026-11-20' }),
+  ]
+  const input = base({ deals, events, clients, balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -1000000, note: null }] })
+  const r = C.buildCashflow(input)
+  const r62 = R62.buildCashflow(input)
+  check('pipeline = the open deal\'s remainder incl. VAT (54,000 − 5,000 − 1,000 = 48,000 → ₪56,640)', r.pipeline.map((l) => [l.dealId, l.net, l.amount, l.kind]), [['open', 4800000, 5664000, 'pipeline']])
+  check('pipeline line: advance status from the deal\'s own events', r.pipeline[0].flag, 'מקדמה חויבה — טרם שולמה')
+  check('"ללא מועד" keeps only the other remainders (filled גיוס + הדרכה)', r.unplaced.map((l) => l.dealId).sort(), ['filled', 'hadr'])
+  check('before (Repair 62 engine) "ללא מועד" = after "ללא מועד" + pipeline', r62.unplaced.map((l) => l.dealId).sort(), [...r.unplaced, ...r.pipeline].map((l) => l.dealId).sort())
+  check('engine parity: months / overdue / carried identical to the Repair 62 engine', JSON.stringify([r.months, r.overdueAll, r.carried, r.items]), JSON.stringify([r62.months, r62.overdueAll, r62.carried, r62.items]))
+  check('the planned advance-style event of an open deal keeps its place (planned inflow)', r.months.some((m) => m.planned.some((l) => l.id === 'planned:plan')), true)
+  check('the billed advance stays באיחור (its own state)', r.overdueAll.map((l) => l.id), ['overdue:adv'])
+  const allIn = r.months.flatMap((m) => [...m.invoiced, ...m.overdue, ...m.planned, ...(m.target ?? [])]).map((l) => l.id)
+  check('pipeline never summed: no pipeline id in any month inflow / carried / ללא מועד', [allIn.some((id) => id.startsWith('pipe:')), r.carried.some((l) => l.kind === 'pipeline'), r.unplaced.some((l) => l.kind === 'pipeline')], [false, false, false])
+  const N = 6
+  const plan = C.requiredRevenuePlan({ ...input, horizon: C.planHorizon(N) }, { recoverByMonth: C.recoverByMonth(input.today, N) })
+  const plan62 = C.requiredRevenuePlan({ ...input, horizon: C.planHorizon(N), deals: deals.filter((d) => d.id !== 'open').concat([{ ...deals[0], net_invoice_amount: 6000 }]) }, { recoverByMonth: C.recoverByMonth(input.today, N) })
+  check('target unaffected by the pipeline (same plan as if the open deal had no remainder)', [C.currentMonthTarget(input, plan, N).targetCashIn, plan.months.map((m) => m.extraNet)], [C.currentMonthTarget(input, plan62, N).targetCashIn, plan62.months.map((m) => m.extraNet)])
+  const ins = C.savingsInsights({ expenses: [], result: r, events, settings: S, includePrivate: true, today: input.today, hist: C.historicalAverages(events, input.today) })
+  const col = ins.find((x) => x.key === 'collections')?.lines.find((l) => l.id === 'col:unplaced')
+  check('"כסף שכבר מגיע לך" → "ללא מועד" counts only real money owed (no pipeline)', col?.monthly, r.unplaced.reduce((s, l) => s + l.amount, 0))
+  check('advanceStatus: none / paid / planned', [C.advanceStatus([]), C.advanceStatus([{ status: 'paid', description: 'מקדמה', billing_date: null, payment_date: '2026-11-03' }]), C.advanceStatus([{ status: 'pending', description: 'x · מקדמה', billing_date: '2027-01-02', payment_date: null }])], ['ללא מקדמה', 'מקדמה שולמה 03/11/2026', 'מקדמה מתוכננת 02/01/2027'])
+
+  // תמונת מצב row 6 "פתוחות" uses the same predicate
+  const pic = C.buildPicture({
+    events: [], hours: [], clients: [], today: '2026-12-12', serviceNameById: new Map(),
+    deals: deals.map((d) => ({ ...d, service_type_id: null, entry_date: null, candidate_name: d.candidate_name ?? null, position_name: d.position_name ?? null })),
+  })
+  check('row 6 "פתוחות" = isOpenRecruitment (contguard-shaped deal counted)', pic.row6.open.map((i) => i.dealId), ['open'])
+  check('row 6: an open deal is never also "closed this month"', pic.row6.closedMonth.length, 0)
+}
+{
+  // the VAT basis + the two dashboard cards read the same numbers
+  check('VAT basis: ₪10,080 → ₪11,894.40; ₪5,000 → ₪5,900 (agorot, per line)', [C.grossOf(1008000, 1800), C.grossOf(500000, 1800)], [1189440, 590000])
+  const evs = [
+    { id: 'u1', transaction_id: 'd1', event_index: 1, amount: 4321.07, supplier_amount: 0, description: null, status: 'billed', billing_date: '2026-11-01', invoice_date: '2026-11-01', invoice_number: '1', due_date: '2026-12-20', payment_date: null, receipt_number: null, advance_applied: 0, cancelled_reason: null },
+    { id: 'u2', transaction_id: 'd1', event_index: 2, amount: 5758.93, supplier_amount: 0, description: null, status: 'billed', billing_date: '2026-11-01', invoice_date: '2026-11-01', invoice_number: '2', due_date: '2026-12-31', payment_date: null, receipt_number: null, advance_applied: 0, cancelled_reason: null },
+    { id: 'l1', transaction_id: 'd1', event_index: 3, amount: 5000, supplier_amount: 0, description: null, status: 'billed', billing_date: '2026-11-01', invoice_date: '2026-11-01', invoice_number: '3', due_date: '2026-11-30', payment_date: null, receipt_number: null, advance_applied: 0, cancelled_reason: null },
+    { id: 'p1', transaction_id: 'd1', event_index: 4, amount: 50000, supplier_amount: 0, description: null, status: 'paid', billing_date: '2026-11-01', invoice_date: '2026-11-01', invoice_number: '4', due_date: '2026-11-30', payment_date: '2026-12-03', receipt_number: '9', advance_applied: 0, cancelled_reason: null },
+  ]
+  const d1 = { id: 'd1', client_id: 'c1', client_name: 'לקוח א', service_type: 'הדרכה', service_type_id: null, position_name: null, candidate_name: null, net_invoice_amount: 64080, close_date: null, entry_date: null, placement_status: 'active', needs_approval: false, approved_at: null }
+  const pic = C.buildPicture({ events: evs, deals: [d1], hours: [], clients: [], today: '2026-12-12', serviceNameById: new Map() })
+  const due = C.dueIncVat(pic, 1800)
+  check('due card: בפירעון / באיחור incl. VAT, per line', [due.upcoming, due.late, due.total, due.upcomingCount, due.lateCount], [C.grossOf(432107, 1800) + C.grossOf(575893, 1800), 590000, C.grossOf(432107, 1800) + C.grossOf(575893, 1800) + 590000, 2, 1])
+  const tb = C.targetBar({ targetCashIn: 20000000, collectedSoFar: 5900000 }, due)
+  check('PARITY: the target bar\'s בפירעון / באיחור are the due card\'s numbers', [tb.upcoming, tb.late], [due.upcoming, due.late])
+  check('target bar: gap = target − collected − בפירעון − באיחור; missing = max(0, gap)', [tb.gap, tb.missing, tb.covered], [20000000 - 5900000 - due.upcoming - due.late, 20000000 - 5900000 - due.upcoming - due.late, false])
+  const tc = C.targetBar({ targetCashIn: 100, collectedSoFar: 5900000 }, due)
+  check('target bar: covered → missing 0, scale = collected + parts', [tc.covered, tc.missing, tc.scale], [true, 0, 5900000 + due.upcoming + due.late])
+  // the engine's lines of the same data are the same money (same events, same per-line rounding)
+  const cf = C.buildCashflow(base({ today: '2026-12-12', events: evs, deals: [{ ...d1 }], clients }))
+  check('cross-source: engine "חשבונות שהופקו" of the month = the card\'s בפירעון; engine overdue = the card\'s באיחור', [cf.months[0].invoiced.reduce((s, l) => s + l.amount, 0), cf.overdueAll.reduce((s, l) => s + l.amount, 0)], [due.upcoming, due.late])
+  check('drill rows incl. VAT sum to the headline (grossItems)', C.grossItems(pic.row2.items, 1800).reduce((s, i) => s + i.amount, 0), due.upcoming)
 }
 
 console.log(`\n${passes} passed, ${fails} failed`)

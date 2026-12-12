@@ -51,7 +51,7 @@ export const useCfSources = () => useQuery({
     // Repair 63: + invoice_sent / invoice_send_date (insights), service type + close date (average per placement)
     const [ev, tx, cl, st] = await Promise.all([
       supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
-      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date'),
+      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date'),
       supabase.from('clients').select('id, name, payment_terms'),
       supabase.from('service_types').select('id, name'),
     ])
@@ -146,6 +146,8 @@ export function usePlanBasis() {
       today, settings: s, expenses: expensesQ.data, balances: balancesQ.data,
       events: sourcesQ.data.events, deals: sourcesQ.data.deals, clients: sourcesQ.data.clients, bonuses,
       includePrivate: true, includeOverdue: s.include_overdue_in_current_month, includePlanned: s.include_planned_not_invoiced,
+      // Repair 65: resolved service names → isOpenRecruitment ("בתהליך גיוס" remainders leave the forecast)
+      serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])),
     }
   }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data])
   const base = useMemo(() => (input ? buildCashflow({ ...input, horizon }) : null), [input, horizon])

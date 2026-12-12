@@ -5,7 +5,7 @@
 // Every number is computed by the page from usePlanBasis() (the same plan the dashboard shows); this file only displays.
 // Plain Hebrew; "לפני מע״מ" appears only in tooltips.
 import { useEffect, useState } from 'react'
-import { AlertTriangle, CalendarClock, Check, Landmark, Loader2, Target } from 'lucide-react'
+import { AlertTriangle, CalendarClock, Check, Hourglass, Landmark, Loader2, Target } from 'lucide-react'
 import { CartesianGrid, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -42,7 +42,7 @@ function Num({ label, value, sub, tone, onClick, testid, children }: {
   )
 }
 
-export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced }: {
+export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced, inRestIncludesOverdue = true, pipeline, onPipeline }: {
   /** null = no bank balance was ever entered */
   balanceToday: number | null
   balanceAsOf: string | null
@@ -54,6 +54,11 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
   onBalance: () => void
   onCell: (k: PlanCellKind) => void
   onUnplaced: () => void
+  /** Repair 65: the persisted "כולל באיחור" setting — "ייכנס עוד החודש" says explicitly whether באיחור is in it */
+  inRestIncludesOverdue?: boolean
+  /** Repair 65: "בתהליך גיוס — ייכנס רק באיוש" (open-recruitment remainders, incl. VAT) — information only, never summed */
+  pipeline?: { count: number; total: number }
+  onPipeline?: () => void
 }) {
   return (
     <Card data-testid="cf-block-now">
@@ -64,7 +69,8 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
             sub={balanceAsOf ? <>לפי היתרה שהוזנה ב-{dmy(balanceAsOf)}{carried ? ' ועוד התנועות מאז' : ''}</> : 'התחזית מתחילה מ-₪0'}>
             <Button size="sm" variant={balanceToday == null ? 'default' : 'outline'} className="mt-1 h-7 self-start px-2 text-xs" onClick={onBalance} data-testid="cf-balance-btn">עדכן</Button>
           </Num>
-          <Num label="ייכנס עוד החודש" value={inRest} testid="cf-now-in" onClick={() => onCell('inflowRest')} sub="חשבונות שהופקו, באיחור וצפוי" />
+          <Num label={inRestIncludesOverdue ? "ייכנס עוד החודש (כולל באיחור)" : "ייכנס עוד החודש (לא כולל באיחור)"} value={inRest} testid="cf-now-in" onClick={() => onCell('inflowRest')}
+            sub={inRestIncludesOverdue ? "בפירעון עד סוף החודש, באיחור וצפוי · כולל מע״מ" : "בפירעון עד סוף החודש וצפוי · כולל מע״מ"} />
           <Num label="ייצא עוד החודש" value={outRest} testid="cf-now-out" onClick={() => onCell('outflow')} sub="מהיום ועד סוף החודש" />
           <Num label="צפי לסוף החודש" value={endOfMonth} tone="bad" testid="cf-now-end" onClick={() => onCell('closing')} sub="לפי הצפי, בלי כסף חדש" />
         </div>
@@ -73,6 +79,13 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
             className="flex w-full items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-right text-sm text-amber-800 hover:bg-amber-100 cursor-pointer">
             <AlertTriangle className="size-4 shrink-0" />
             <span>{unplaced.count} חיובים (<span dir="ltr" className="tabular-nums">{money(unplaced.total)}</span>) בלי מועד — לא נכללים בצפי · <span className="underline">לקבוע מועד</span></span>
+          </button>
+        )}
+        {pipeline && pipeline.count > 0 && (
+          <button type="button" onClick={onPipeline} data-testid="cf-now-pipeline" data-agorot={pipeline.total}
+            className="flex w-full items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-right text-sm text-slate-700 hover:bg-slate-100 cursor-pointer">
+            <Hourglass className="size-4 shrink-0 text-slate-500" />
+            <span>בתהליך גיוס — ייכנס רק באיוש: <span dir="ltr" className="tabular-nums font-medium">{money(pipeline.total)}</span> · {pipeline.count} משרות <span className="text-xs text-muted-foreground">(לא נכלל בצפי ובסכומים)</span></span>
           </button>
         )}
       </CardContent>

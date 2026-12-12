@@ -1,0 +1,60 @@
+// Bundles the cash-flow engine + the Repair 63 plan module (+ fetchBonusEvents) and the Repair 62 engine (git ea8fc39)
+// for the QA scripts, and loads the REAL inputs read-only with the service role (exactly the page's queries).
+import { writeFileSync, unlinkSync } from 'node:fs'
+import { execSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { resolve } from 'node:path'
+import { build } from 'rolldown'
+import { svc } from './lib.mjs'
+const root = resolve('.')
+const tmp = (process.env.TEMP ?? '.').split(String.fromCharCode(92)).join('/')
+const stub = `${tmp}/r65-supabase-stub.ts`
+writeFileSync(stub, 'export const supabase = null as unknown as never\n')
+// BASE = the engine + plan module of commit d159f68 (Repair 63, before Repair 64) — the parity reference
+const BASE_REV = 'd159f68'
+const entry = resolve(root, 'src/lib/__r65_qa_entry.ts'), r62src = resolve(root, 'src/lib/__r65_qa_base.ts')
+const baseCf = resolve(root, 'src/lib/__r65_base_cashflow.ts'), basePlan = resolve(root, 'src/lib/__r65_base_plan.ts')
+writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { fetchBonusEvents } from './bonus'\n")
+writeFileSync(baseCf, execSync(`git show ${BASE_REV}:src/lib/cashflow.ts`, { encoding: 'utf8' }))
+writeFileSync(basePlan, execSync(`git show ${BASE_REV}:src/lib/cashflowPlan.ts`, { encoding: 'utf8' }).split("'@/lib/cashflow'").join("'./__r65_base_cashflow'"))
+writeFileSync(r62src, "export * from './__r65_base_cashflow'\nexport * from './__r65_base_plan'\n")
+const plug = { name: 'stub', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }
+try {
+  for (const [input, file] of [[entry, `${tmp}/r65-qa.bundle.mjs`], [r62src, `${tmp}/r65-qa-r62.bundle.mjs`]]) {
+    await build({ input, resolve: { alias: { '@': resolve(root, 'src') } }, plugins: [plug], platform: 'node', output: { file, format: 'esm' }, logLevel: 'silent' })
+  }
+} finally { for (const f of [entry, r62src, baseCf, basePlan]) unlinkSync(f) }
+export const C = await import(pathToFileURL(`${tmp}/r65-qa.bundle.mjs`).href + '?t=' + Date.now())
+export const BASE = await import(pathToFileURL(`${tmp}/r65-qa-r62.bundle.mjs`).href + '?t=' + Date.now())
+
+const must = (r) => { if (r.error) throw new Error(r.error.message); return r.data }
+/** The page's inputs, read-only. today = Jerusalem date. */
+export async function loadReal() {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date())
+  const [settings, expenses, balances, ev, tx, cl, st, profiles, scenario] = await Promise.all([
+    svc.from('cashflow_settings').select('*').maybeSingle(),
+    svc.from('cashflow_expenses').select('*').order('category').order('created_at').order('name'),
+    svc.from('cashflow_bank_balances').select('id, as_of, amount_agorot, note, created_at').order('as_of', { ascending: false }).order('created_at', { ascending: false }),
+    svc.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
+    svc.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date'),
+    svc.from('clients').select('id, name, payment_terms'),
+    svc.from('service_types').select('id, name'),
+    svc.from('profiles').select('*').not('bonus_model', 'is', null),
+    svc.from('cashflow_scenario_items').select('*'),
+  ])
+  const bonusEvents = await C.fetchBonusEvents(svc)
+  const ym0 = today.slice(0, 7)
+  const prof = must(profiles).filter((p) => p.status !== 'inactive')
+  const bonuses = C.bonusInputs(prof, bonusEvents, ym0, C.addMonths(ym0, -24), C.addMonths(ym0, 30))
+  const stName = new Map(must(st).map((s) => [s.id, s.name]))
+  return {
+    today, settings: must(settings), expenses: must(expenses).map((e) => ({ ...e, amount_agorot: Number(e.amount_agorot) })),
+    balances: must(balances).map((b) => ({ ...b, amount_agorot: Number(b.amount_agorot) })),
+    events: must(ev), deals: must(tx), clients: must(cl), bonuses, serviceName: (d) => (d.service_type_id ? stName.get(d.service_type_id) : null) ?? d.service_type,
+    scenario: must(scenario), serviceNames: Object.fromEntries(must(st).map((s) => [s.id, s.name])),
+  }
+}
+export const inputOf = (d, o = {}) => ({
+  today: d.today, settings: d.settings, expenses: d.expenses, balances: d.balances, events: d.events, deals: d.deals, clients: d.clients,
+  bonuses: d.bonuses, serviceNames: d.serviceNames, includePrivate: true, includeOverdue: d.settings.include_overdue_in_current_month, includePlanned: d.settings.include_planned_not_invoiced, ...o,
+})

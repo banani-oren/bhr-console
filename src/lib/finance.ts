@@ -496,3 +496,25 @@ export const ungeneratedRemainder = (
   transaction: Pick<FinanceTransaction, 'net_invoice_amount'> & { placement_status?: string | null },
   events: { amount: Numish; status?: string | null }[],
 ) => fromAgorot(ungeneratedRemainderAgorot(transaction, events))
+
+/**
+ * Repair 65 (Oren 2026-12-12) — "על העץ": a גיוס deal whose placement is not filled yet. THE one predicate, shared by
+ * תמונת מצב row 6 ("open גיוס": not fallen, no close_date) and the cash-flow engine. Oren: *"זה כסף שצריך להסגר
+ * באיוש, לא בגבייה… מקדמה היא תשלום על ביצוע תהליך הגיוס לא על השלמת התהליך ולכן הכסף הזה עדיין 'על העץ'."*
+ * The remainder of such a deal is pipeline money — never forecast, never in the target, never "כסף שכבר מגיע לך".
+ * `resolvedName` = the name of the deal's service_type_id (like isGiyus).
+ *
+ * "Not filled yet" = no close_date (the Repair 49 row-6 rule) OR no candidate AND no work start date. Why the second
+ * arm (verified on real data 2026-12-12): every real גיוס deal carries a close_date — a new deal gets one at entry
+ * (contguard: entry = close = 2026-11-28, no candidate, no start, advance billed) — so "no close_date" alone found 0
+ * open placements. A placement is filled once a candidate or a start date exists.
+ */
+export const isOpenRecruitment = (
+  t: {
+    service_type?: string | null; close_date?: string | null; placement_status?: string | null
+    candidate_name?: string | null; work_start_date?: string | null
+  },
+  resolvedName?: string | null,
+): boolean =>
+  isGiyus(t, resolvedName) && !isFallenDeal(t)
+  && (!t.close_date || (!(t.candidate_name ?? '').trim() && !t.work_start_date))

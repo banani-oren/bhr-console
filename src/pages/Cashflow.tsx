@@ -51,6 +51,13 @@ const COLS: DrillColumn[] = [
   { key: 'text', label: 'הערה' },
   { key: 'amount', label: 'סכום' },
 ]
+// Repair 65: the 'בתהליך גיוס' drill — client, position, remaining value (incl. VAT), advance status
+const PIPE_COLS: DrillColumn[] = [
+  { key: 'client', label: 'לקוח' },
+  { key: 'desc', label: 'משרה' },
+  { key: 'amount', label: 'יתרה (כולל מע״מ)' },
+  { key: 'text', label: 'מצב המקדמה' },
+]
 const toItem = (l: CfLine, sign = 1): DrillItem => ({
   id: l.id, dealId: l.dealId ?? null, clientId: l.clientId ?? null, client: l.label, desc: l.desc ?? null,
   invoice: l.kind === 'expense' || l.kind === 'vat' || l.kind === 'advance' || l.kind === 'bonus' || l.kind === 'target' ? null : l.invoice ?? null,
@@ -72,7 +79,7 @@ function closingItems(ms: CfMonth[]): DrillItem[] {
   for (const m of ms) { for (const l of inLines(m)) items.push(toItem(l)); for (const l of m.out) items.push(toItem(l, -1)) }
   return items
 }
-type DrillRef = CellRef | PlanCellRef | 'unplaced'
+type DrillRef = CellRef | PlanCellRef | 'unplaced' | 'pipeline'
 
 export default function Cashflow() {
   const qc = useQueryClient()
@@ -127,6 +134,7 @@ export default function Cashflow() {
       today, settings: settings ?? DEFAULT_SETTINGS, expenses: expensesQ.data, balances: balancesQ.data,
       events: sourcesQ.data.events, deals: sourcesQ.data.deals, clients: sourcesQ.data.clients, bonuses,
       includePrivate, includeOverdue, includePlanned,
+      serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])), // Repair 65
     }
   }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned])
   // Repair 62: the 12-month forecast (the monthly view)
@@ -210,7 +218,7 @@ export default function Cashflow() {
     // ── Repair 63: target / scenario cells and the quarter table ──
     const itemLabel = (k: string) => [...(resultH?.items ?? []), ...(resultScn?.items ?? [])].find((i) => i.itemKey === k)?.label ?? k
     // ── Repair 64: Blocks 1 + 3 (the plan basis) ──
-    if (drill !== 'unplaced' && drill.row === 'plan') {
+    if (typeof drill !== 'string' && drill.row === 'plan') {
       const B = basis.base, P = basis.plan, T0 = basis.target
       const c = columns[drill.col]
       if (!B || !P || !T0 || !c) return null
@@ -235,7 +243,7 @@ export default function Cashflow() {
         case 'closingPlan': return { id, title: `יתרת סגירה אם עומדים ביעד — ${when}`, subtitle: 'כולל ההכנסה החדשה, המע״מ והמקדמות שלה', columns: COLS, items: closingItems(pm), totalLabel: 'יתרת סגירה אם עומדים ביעד' }
       }
     }
-    if (drill !== 'unplaced' && (drill.row === 'required' || drill.row === 'gap' || drill.row === 'targetClosing' || drill.row === 'saving')) {
+    if (typeof drill !== 'string' && (drill.row === 'required' || drill.row === 'gap' || drill.row === 'targetClosing' || drill.row === 'saving')) {
       const when = cfMonthLabel(drill.month)
       const id = JSON.stringify(drill)
       const pm = plan?.result.months.find((m) => m.key === drill.month)
@@ -247,6 +255,14 @@ export default function Cashflow() {
       if (drill.row === 'required') return { id, title: `הכנסה נדרשת (לפני מע״מ) — ${when}`, subtitle: 'הצפי הקיים + הכנסה חדשה נדרשת · לא כולל בונוס על הכנסה חדשה', columns: COLS, items: inLines(pm).map(toNetItem) }
       if (drill.row === 'gap') return { id, title: `פער מול הצפי — ${when}`, subtitle: 'הכנסה חדשה נדרשת מעבר לצפי, לפני מע״מ', columns: COLS, items: (pm.target ?? []).map(toNetItem) }
       return { id, title: `יתרת סגירה עם היעד — ${when}`, subtitle: 'פתיחה + כניסות (כולל ההכנסה הנדרשת ומע״מ) − יציאות (כולל המע״מ והמקדמות שלה)', columns: COLS, items: closingItems([pm]), totalLabel: 'יתרת סגירה עם היעד' }
+    }
+    // Repair 65: 'בתהליך גיוס' — open-recruitment remainders (plan basis), never summed into anything else
+    if (drill === 'pipeline') {
+      return {
+        id: 'pipeline', title: 'בתהליך גיוס — ייכנס רק באיוש', subtitle: 'יתרת עסקאות גיוס שהמשרה בהן טרם אוישה · כולל מע״מ · לא נכלל בצפי, ביעד ובסכומים',
+        columns: PIPE_COLS, totalLabel: 'סה״כ על העץ',
+        items: (basis.base?.pipeline ?? []).map((l) => ({ ...toItem(l), date: null, invoice: null })),
+      }
     }
     if (drill === 'unplaced') {
       return { id: 'unplaced', title: 'כסף ללא מועד — לא נכלל בתזרים', subtitle: 'חשבונות ללא תאריך תשלום צפוי, חיובים ללא תאריך חיוב מתוכנן ויתרות עסקה שטרם נוצר להן חיוב', columns: COLS, items: result.unplaced.map((l) => toItem(l)) }
@@ -301,6 +317,7 @@ export default function Cashflow() {
   const overdueOff = !includeOverdue && (result?.overdueAll.length ?? 0) > 0
   const B0 = basis.base?.months[0] ?? null
   const basisUnplaced = basis.base?.unplaced ?? []
+  const basisPipeline = basis.base?.pipeline ?? [] // Repair 65
   const openCell = (k: PlanCellKind) => setDrill({ row: 'plan', kind: k, col: 0 })
 
   // the Repair 62 notices that are not the "ללא מועד" line (that one moved into Block 1) — inside "כלים מתקדמים"
@@ -354,6 +371,8 @@ export default function Cashflow() {
                   inRest={B0.inflow} outRest={B0.outflow} endOfMonth={B0.closing}
                   unplaced={{ count: basisUnplaced.length, total: basisUnplaced.reduce((s, l) => s + l.amount, 0) }}
                   onBalance={() => setBalanceOpen(true)} onCell={openCell} onUnplaced={() => setDrill('unplaced')}
+                  inRestIncludesOverdue={settings?.include_overdue_in_current_month ?? true}
+                  pipeline={{ count: basisPipeline.length, total: basisPipeline.reduce((s, l) => s + l.amount, 0) }} onPipeline={() => setDrill('pipeline')}
                 />
               )}
               {/* ── Block 2: התוכנית שלי ── */}
@@ -419,6 +438,12 @@ export default function Cashflow() {
                         <button type="button" onClick={() => setDrill('unplaced')} data-testid="cf-advanced-unplaced"
                           className="block w-full rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-right text-sm text-amber-800 hover:bg-amber-100 cursor-pointer">
                           ללא מועד: {fmtAg(unplacedTotal)} (כולל מע״מ) — לא נכלל בתזרים · {result.unplaced.length} פריטים · לפירוט
+                        </button>
+                      )}
+                      {basisPipeline.length > 0 && (
+                        <button type="button" onClick={() => setDrill('pipeline')} data-testid="cf-advanced-pipeline"
+                          className="block w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-right text-sm text-slate-700 hover:bg-slate-100 cursor-pointer">
+                          בתהליך גיוס — ייכנס רק באיוש: {fmtAg(basisPipeline.reduce((s, l) => s + l.amount, 0))} (כולל מע״מ) · {basisPipeline.length} משרות — לא נכלל בתזרים · לפירוט
                         </button>
                       )}
                       {showScn && <ScenarioBar items={scnItems} expenses={expensesQ.data ?? []} onChanged={() => { void qc.invalidateQueries({ queryKey: CF_KEYS.scenario }); void qc.invalidateQueries({ queryKey: CF_KEYS.expenses }) }} />}

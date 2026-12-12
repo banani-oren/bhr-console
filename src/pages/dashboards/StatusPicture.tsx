@@ -30,6 +30,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { nameWithStatus } from '@/lib/userStatus'
 import MonthTargetCard from '@/pages/dashboards/MonthTargetCard'
+import { dueIncVat, grossItems, type DueParts } from '@/lib/dashboardMoney'
+import { useCfSettings } from '@/lib/cashflowData'
+import { DEFAULT_SETTINGS } from '@/lib/cashflow'
 import { cn } from '@/lib/utils'
 
 type ClientLink = PicClient & { company_id: string | null; paperless_client_id: string | null; paperless_client_name: string | null }
@@ -97,12 +100,12 @@ function Metric({
   )
 }
 
-function Row({ title, hint, children, testid }: { title: string; hint?: string; children: React.ReactNode; testid: string }) {
+function Row({ title, hint, children, testid, titleNote }: { title: string; hint?: string; children: React.ReactNode; testid: string; titleNote?: string }) {
   const mobile = useContext(MobileCtx)
   return (
     <div className="grid grid-cols-1 gap-2 border-t border-border/60 py-3 first:border-t-0 lg:grid-cols-[11rem_1fr]" data-testid={testid}>
       <div>
-        <p className="text-sm font-semibold text-foreground">{title}</p>
+        <p className="text-sm font-semibold text-foreground">{title}{titleNote && <span className="mr-1 text-xs font-normal text-muted-foreground" data-testid={testid + '-note'}>{titleNote}</span>}</p>
         {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
       </div>
       <div className={mobile ? 'flex flex-col gap-2' : 'flex flex-wrap gap-2'}>{children}</div>
@@ -127,6 +130,19 @@ const COLS = {
   due: [
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
     { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'text', label: 'סטטוס' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'סכום' },
+  ] as DrillColumn[],
+  // Repair 65: the "צריך להיכנס החודש" drills — ONE amount column, incl. VAT (the dashboard shows only money incl. VAT)
+  openVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'amount', label: 'כולל מע״מ' },
+  ] as DrillColumn[],
+  lateVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'כולל מע״מ' },
+  ] as DrillColumn[],
+  dueVat: [
+    { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'invoice', label: 'חשבון עסקה' },
+    { key: 'due', label: 'תאריך תשלום צפוי' }, { key: 'text', label: 'סטטוס' }, { key: 'late', label: 'ימי איחור' }, { key: 'amount', label: 'כולל מע״מ' },
   ] as DrillColumn[],
   tBill: [
     { key: 'client', label: 'לקוח' }, { key: 'desc', label: 'תיאור' }, { key: 'planned', label: 'תאריך חיוב מתוכנן' },
@@ -185,21 +201,23 @@ function BonusLine() {
 
 // Repair 64 (Oren 2026-12-10): rows 2 + 3 merged — ONE card "צריך להיכנס החודש": the total (R_upcoming + R_late) as the
 // big number (→ the combined drill), and the two parts as separate clickable lines (→ their own, unchanged drills).
-function DueCard({ upcoming, late, onTotal, onUpcoming, onLate }: {
-  upcoming: { total: number; count: number }
-  late: { total: number; count: number }
+function DueCard({ due, onTotal, onUpcoming, onLate }: {
+  /** Repair 65: incl. VAT — the SAME object the "יעד החודש" bar reads */
+  due: DueParts
   onTotal: () => void
   onUpcoming: () => void
   onLate: () => void
 }) {
   const mobile = useContext(MobileCtx)
-  const total = upcoming.total + late.total
+  const total = due.total
+  const upcoming = { total: due.upcoming, count: due.upcomingCount }, late = { total: due.late, count: due.lateCount }
   const line = 'flex w-full items-baseline justify-between gap-3 rounded-md px-2 py-1 text-right text-sm transition-colors cursor-pointer hover:bg-purple-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400'
   return (
-    <div className={cn('rounded-lg border border-border bg-background p-1.5', mobile ? 'w-full min-w-0' : 'min-w-[18rem] max-w-[26rem] flex-1')} data-testid="due-card">
+    <div className={cn('rounded-lg border border-border bg-background p-1.5', mobile ? 'w-full min-w-0' : 'min-w-[18rem] max-w-[26rem] flex-1')} data-testid="due-card"
+      data-upcoming={due.upcoming} data-late={due.late} data-total={due.total}>
       <button type="button" onClick={onTotal} data-testid="m-due"
         className="flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1 text-right transition-colors cursor-pointer hover:bg-purple-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400">
-        <span className="text-xs text-muted-foreground">סה״כ החודש</span>
+        <span className="text-xs text-muted-foreground">סה״כ החודש (כולל מע״מ)</span>
         <span className="text-xl font-bold leading-tight text-foreground" data-testid="m-due-value">{money(total)}</span>
         <span className="text-[11px] leading-tight text-muted-foreground">{upcoming.count + late.count} חיובים</span>
       </button>
@@ -248,6 +266,11 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
     })
   }, [data, today])
 
+  // Repair 65: the VAT rate of the cash-flow settings (same query as the plan basis); both dashboard cards use it
+  const cfSettings = useCfSettings()
+  const vatBp = cfSettings.data?.vat_rate_bp ?? DEFAULT_SETTINGS.vat_rate_bp
+  const due: DueParts | null = useMemo(() => (pic ? dueIncVat(pic, vatBp) : null), [pic, vatBp])
+
   const clientById = useMemo(() => new Map((data?.clients ?? []).map((c) => [c.id, c])), [data])
   const serviceNameById = useMemo(() => new Map((data?.serviceTypes ?? []).map((s) => [s.id, s.name])), [data])
   const eventsByDeal = useMemo(() => {
@@ -294,21 +317,21 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
         id: key, title: `היעד לגבייה ב${mDash(month)}`, subtitle: 'כולל פיגורים מחודשים קודמים',
         columns: COLS.t, items: r.row1.tItems,
       }
-      case 'r2': return { id: key, title: 'נותר לגבות החודש', subtitle: 'חויב, טרם שולם, תאריך הפירעון עוד לא עבר', columns: COLS.open, items: r.row2.items, groupByClient: true }
+      case 'r2': return { id: key, title: 'בפירעון עד סוף החודש', subtitle: 'חויב, טרם שולם, תאריך הפירעון עוד לא עבר · כולל מע״מ', columns: COLS.openVat, items: grossItems(r.row2.items, vatBp), groupByClient: true }
       case 'r3': return {
-        id: key, title: 'באיחור', subtitle: 'חויב, תאריך הפירעון עבר, טרם שולם', columns: COLS.late, groupByClient: true,
+        id: key, title: 'באיחור', subtitle: 'חויב, תאריך הפירעון עבר, טרם שולם · כולל מע״מ', columns: COLS.lateVat, groupByClient: true,
         // Repair 50: "תזכורת אחרונה: dd/MM/yyyy (n)" under the description once a reminder was sent (desktop only)
-        items: mobile ? r.row3.items : r.row3.items.map((i) => {
+        items: mobile ? grossItems(r.row3.items, vatBp) : grossItems(r.row3.items, vatBp).map((i) => {
           const st = reminderStats?.get(i.id)
           return st && st.count > 0 ? { ...i, desc: [i.desc, lastReminderText(st)].filter(Boolean).join(' · ') } : i
         }),
         link: { label: 'פתח בדוחות חיוב', to: '/billing-reports?bill=overdue' },
       }
       case 'r23': return {
-        id: key, title: 'צריך להיכנס החודש', subtitle: 'חיובים שהופקו — בפירעון החודש ובאיחור', columns: COLS.due, groupByClient: true,
+        id: key, title: 'צריך להיכנס החודש', subtitle: 'חיובים שהופקו — בפירעון החודש ובאיחור · כולל מע״מ', columns: COLS.dueVat, groupByClient: true,
         items: [
-          ...r.row2.items.map((i) => ({ ...i, id: 'u:' + i.id, text: 'בפירעון' })),
-          ...r.row3.items.map((i) => ({ ...i, id: 'l:' + i.id, text: 'באיחור' })),
+          ...grossItems(r.row2.items, vatBp).map((i) => ({ ...i, id: 'u:' + i.id, text: 'בפירעון' })),
+          ...grossItems(r.row3.items, vatBp).map((i) => ({ ...i, id: 'l:' + i.id, text: 'באיחור' })),
         ],
         link: { label: 'פתח בדוחות חיוב', to: '/billing-reports?bill=overdue' },
       }
@@ -319,7 +342,7 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
         return { id: key, title: `צפי גבייה — ${m.label}`, subtitle: `חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`, columns: COLS.fc, items: m.items }
       }
       case 'nodue': return { id: key, title: 'ללא תאריך פירעון', subtitle: 'חויב, אך תנאי התשלום של הלקוח לא מוגדרים', columns: COLS.open, items: r.row5.noDueItems }
-      case 'open': return { id: key, title: 'השמות גיוס פתוחות', columns: COLS.deals, items: r.row6.open }
+      case 'open': return { id: key, title: 'השמות גיוס פתוחות', subtitle: 'גיוס שטרם אויש: ללא תאריך סגירה, או ללא מועמד וללא תאריך תחילת עבודה', columns: COLS.deals, items: r.row6.open }
       case 'closed': return { id: key, title: `השמות שנסגרו ב${mDash(month)}`, columns: COLS.deals, items: r.row6.closedMonth }
       case 'fallen': return { id: key, title: `השמות שלא הושלמו בשנת ${year}`, columns: COLS.fallen, items: r.row6.fallen }
       case 'hours': return { id: key, title: `שעות שלא חויבו — ${mDash(month)} ${year}`, subtitle: 'שירות משאבי אנוש', columns: COLS.hours, items: r.row7.items }
@@ -383,7 +406,7 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
           {isFetching && !isLoading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
         </CardHeader>
         <CardContent>
-          <MonthTargetCard mobile={mobile} />
+          <MonthTargetCard mobile={mobile} due={due} dueLoading={isLoading} dueError={isError} />
           {isLoading ? (
             <p className="py-6 text-center text-sm text-muted-foreground" data-testid="picture-loading">טוען תמונת מצב…</p>
           ) : isError || !pic ? (
@@ -404,10 +427,9 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
                 />
               </Row>
 
-              <Row title="צריך להיכנס החודש" hint="חיובים שהופקו — בפירעון החודש ובאיחור" testid="row-due">
+              <Row title="צריך להיכנס החודש" titleNote="(כולל מע״מ)" hint="חיובים שהופקו — בפירעון החודש ובאיחור" testid="row-due">
                 <DueCard
-                  upcoming={{ total: pic.row2.total, count: pic.row2.items.length }}
-                  late={{ total: pic.row3.total, count: pic.row3.items.length }}
+                  due={due ?? dueIncVat(pic, vatBp)}
                   onTotal={drill('r23')} onUpcoming={drill('r2')} onLate={drill('r3')}
                 />
                 {!mobile && (
@@ -432,7 +454,7 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
               </Row>
 
               <Row title="מצב העסקאות" hint="השמות גיוס" testid="row-deals">
-                <Metric label="פתוחות" value={String(pic.row6.open.length)} sub="ללא תאריך סגירה" onClick={drill('open')} testid="m-open" />
+                <Metric label="פתוחות" value={String(pic.row6.open.length)} sub="טרם אוישו" onClick={drill('open')} testid="m-open" />
                 <Metric label={`נסגרו ב${HE_MONTH[month - 1]}`} value={String(pic.row6.closedMonth.length)} sub="תאריך סגירה החודש" tone="good" onClick={drill('closed')} testid="m-closed" />
                 <Metric label="לא הושלמו השנה" value={String(pic.row6.fallen.length)} sub="חויב מול בוטל — לחיצה לפירוט" tone={pic.row6.fallen.length > 0 ? 'bad' : 'default'} onClick={drill('fallen')} testid="m-fallen" />
               </Row>

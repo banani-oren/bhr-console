@@ -10,7 +10,7 @@
 //  5 צפי 3 חודשים     per month: billed by due_date + planned-not-invoiced (isPlannedNotBilledBy, incremental by month)
 //  6 מצב העסקאות      open גיוס · closed this month · fallen this year
 import {
-  collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, paidEventsInRange, toAgorot,
+  collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, paidEventsInRange, toAgorot,
   ungeneratedRemainderAgorot, eventInvoiceAgorot,
 } from '@/lib/finance'
 import { isPlannedNotBilledBy } from '@/lib/billingEvents'
@@ -47,6 +47,8 @@ export type PicDeal = {
   candidate_name: string | null
   net_invoice_amount: number | string | null
   close_date: string | null
+  /** Repair 65: isOpenRecruitment */
+  work_start_date?: string | null
   entry_date: string | null
   placement_status?: 'active' | 'not_completed' | null
   placement_status_date?: string | null
@@ -173,8 +175,10 @@ export function buildPicture(input: {
     id: d.id, dealId: d.id, clientId: d.client_id, client: d.client_name, desc: dealWhat(d) || null,
     amount: toAgorot(d.net_invoice_amount), deal: d, ...extra,
   })
-  const open = giyus.filter((d) => !isFallenDeal(d) && !d.close_date).map((d) => dealItem(d, { date: d.entry_date }))
-  const closedMonth = giyus.filter((d) => !isFallenDeal(d) && !!d.close_date && d.close_date.slice(0, 7) === ym)
+  // Repair 65: the one predicate (finance.ts) — the cash-flow engine's 'בתהליך גיוס' uses the very same one
+  const open = deals.filter((d) => isOpenRecruitment(d, nameOf(d))).map((d) => dealItem(d, { date: d.entry_date }))
+  // Repair 65: a deal still open (isOpenRecruitment) is never also "closed this month"
+  const closedMonth = giyus.filter((d) => !isFallenDeal(d) && !!d.close_date && d.close_date.slice(0, 7) === ym && !isOpenRecruitment(d, nameOf(d)))
     .map((d) => dealItem(d, { date: d.close_date }))
   const fallen = deals
     .filter((d) => isFallenDeal(d) && (d.placement_status_date ?? '').slice(0, 4) === String(year))

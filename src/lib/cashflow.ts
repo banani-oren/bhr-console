@@ -15,6 +15,8 @@
 //                      expected payment = client terms applied to max(planned date, today); missing terms → the planned
 //                      date itself, flagged. Remainders without an event (ungeneratedRemainderAgorot) have no date → listed
 //                      apart ("ללא מועד"), never placed by a guess. Invoices without a due_date likewise.
+//                      Repair 65: the remainder of an OPEN גיוס deal (isOpenRecruitment) is pipeline money ("על העץ") →
+//                      `pipeline`, never summed anywhere. Existing billing events (e.g. a planned advance) are unchanged.
 //  • Outflows: expense occurrences; bonus of work month W paid with the salary of W+1; VAT of month M on the tax day of
 //    M+1 = VAT inside the money collected in M − input VAT of M's VAT-invoiced expenses (may be negative → refund);
 //    מקדמות of month M on the tax day of M+1 = advance rate × collected-in-M before VAT.
@@ -22,7 +24,7 @@
 //    so far + the inflows still expected this month; future months = the forecast inflows.
 //  • Closing = opening + inflows − outflows; red when negative; low-balance warning when closing < next month's outflows.
 import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
-import { isFallenDeal, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
+import { isFallenDeal, isOpenRecruitment, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
 import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
 import type { BonusTier } from '@/lib/types'
 
@@ -112,13 +114,15 @@ export type CfDeal = {
   service_type?: string | null
   service_type_id?: string | null
   close_date?: string | null
+  /** Repair 65: isOpenRecruitment (a placement is filled once a candidate or a start date exists) */
+  work_start_date?: string | null
 }
 export type CfClient = { id: string; name: string; payment_terms: string | null }
 /** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
 export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
 
 // ── output types ────────────────────────────────────────────────────────────
-export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance' | 'target'
+export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance' | 'target' | 'pipeline'
 export type CfLine = {
   id: string
   kind: CfLineKind
@@ -173,6 +177,11 @@ export type CfResult = {
   overdueAll: CfLine[]
   /** money with no date: invoices without due_date, planned events without a planned date, deal remainders */
   unplaced: CfLine[]
+  /**
+   * Repair 65: "בתהליך גיוס — ייכנס רק באיוש": the remainder of every open גיוס deal (isOpenRecruitment), incl. VAT.
+   * Information only — NEVER summed into an inflow, a month, the target, the taxes, "ללא מועד" or the insights.
+   */
+  pipeline: CfLine[]
   /** item rows of each category: itemKey → label (ordered as first seen; expenses in table order) */
   items: { category: CfCategory; itemKey: string; label: string; reviewNote?: string | null; expenseId?: string }[]
 }
@@ -292,6 +301,21 @@ export type CfInput = {
    * amount × (1 + VAT) and drives VAT and מקדמות of M+1 exactly like real income; no bonus. Absent → Repair 62 output.
    */
   extraRevenue?: Record<string, number>
+  /**
+   * Repair 65: service_type_id → name (the deal's resolved service type, like isGiyus everywhere). Without it the deal's
+   * own service_type text decides whether it is a גיוס deal.
+   */
+  serviceNames?: Record<string, string>
+}
+
+/** Repair 65: the advance (מקדמה) state of a deal, from its own events (description contains "מקדמה"). */
+export function advanceStatus(events: Pick<CfEvent, 'status' | 'description' | 'billing_date' | 'payment_date'>[]): string {
+  const adv = events.filter((e) => e.status !== 'cancelled' && (e.description ?? '').includes('מקדמה'))
+  if (adv.length === 0) return 'ללא מקדמה'
+  const e = adv[0]
+  if (e.status === 'paid') return `מקדמה שולמה${e.payment_date ? ' ' + dmy(e.payment_date) : ''}`
+  if (e.status === 'billed') return 'מקדמה חויבה — טרם שולמה'
+  return e.billing_date ? `מקדמה מתוכננת ${dmy(e.billing_date)}` : 'מקדמה טרם חויבה'
 }
 
 /** The latest bank-balance entry: by as_of, then by created_at. */
@@ -322,7 +346,8 @@ export function buildCashflow(input: CfInput): CfResult {
   const what = (d: CfDeal | undefined) => (d ? [d.position_name, d.candidate_name].filter(Boolean).join(' · ') : '')
 
   // ── inflows ──
-  const invoicedAll: CfLine[] = [], overdueAll: CfLine[] = [], plannedAll: CfLine[] = [], unplaced: CfLine[] = []
+  const invoicedAll: CfLine[] = [], overdueAll: CfLine[] = [], plannedAll: CfLine[] = [], unplaced: CfLine[] = [], pipeline: CfLine[] = []
+  const serviceName = (d: CfDeal) => (d.service_type_id ? input.serviceNames?.[d.service_type_id] ?? null : null)
   const evLine = (e: CfEvent, kind: CfLineKind, date: string, extra: Partial<CfLine> = {}): CfLine => {
     const d = dealById.get(e.transaction_id)
     const net = toAgorot(e.amount)
@@ -366,6 +391,14 @@ export function buildCashflow(input: CfInput): CfResult {
     if (!approved(d)) continue
     const rem = ungeneratedRemainderAgorot(d, eventsByDeal.get(d.id) ?? [])
     if (rem <= 0) continue
+    if (isOpenRecruitment(d, serviceName(d))) {
+      // Repair 65 (Oren 2026-12-12): "על העץ" — comes in only when the placement is filled; listed apart, never summed
+      pipeline.push({
+        id: `pipe:${d.id}`, kind: 'pipeline', date: today, amount: grossOf(rem, vat), net: rem, label: d.client_name,
+        desc: what(d) || null, dealId: d.id, clientId: d.client_id, flag: advanceStatus(eventsByDeal.get(d.id) ?? []),
+      })
+      continue
+    }
     unplaced.push({
       id: `rem:${d.id}`, kind: 'planned', date: today, amount: grossOf(rem, vat), net: rem, label: d.client_name,
       desc: ['יתרה שטרם נוצר לה חיוב', what(d)].filter(Boolean).join(' · '), dealId: d.id, clientId: d.client_id,
@@ -497,7 +530,7 @@ export function buildCashflow(input: CfInput): CfResult {
 
   return {
     today, months, balance, noBalance: !balance, carried, carriedNet,
-    overdueAll: overdueAll.map((l) => ({ ...l })), unplaced, items,
+    overdueAll: overdueAll.map((l) => ({ ...l })), unplaced, pipeline, items,
   }
 }
 
