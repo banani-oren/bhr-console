@@ -66,8 +66,10 @@ const ag = (p, id) => p.ev(`Number(document.querySelector('[data-testid="${id}"]
   // sync without file scope → the reconnect message
   check('reconnect message shown (TEST admin has no Microsoft file permission)', /כדי לסנכרן דפי בנק ואשראי — חבר מחדש את חשבון מיקרוסופט \(הרשאת קריאת קבצים\)/.test(await p.tidText('wm-reconnect') ?? ''))
   check('sync line "עודכן לאחרונה: dd/MM/yyyy HH:mm · סנכרן"', /^עודכן לאחרונה: \d{2}\/\d{2}\/\d{4} \d{2}:\d{2} ·\s*סנכרן$/.test((await p.tidText('wm-sync-line') ?? '').trim()), await p.tidText('wm-sync-line'))
-  await p.clickTid('wm-sync-btn'); await p.wait(`!!document.querySelector('[data-testid="wm-sync-msg"]')`, 20000)
-  check('"סנכרן" → the deployed function answers with the reconnect message', /חבר מחדש את חשבון מיקרוסופט/.test(await p.tidText('wm-sync-msg') ?? ''), await p.tidText('wm-sync-msg'))
+  await p.clickTid('wm-sync-btn'); await sleep(500)
+  await p.wait(`!document.querySelector('[data-testid="wm-sync-btn"]')?.disabled`, 30000); await sleep(300)
+  check('"סנכרן" → needs_consent: the reconnect box stays, no duplicate red line', !!(await p.tidText('wm-reconnect')) && !(await p.ev(`!!document.querySelector('[data-testid="wm-sync-msg"]')`)))
+  check('"סנכרן" really called the deployed function (answered, not blocked)', (await p.guard()).blocked.length === 0)
   // "לא משויך" assignment on the TEST month
   await p.ev(`(()=>{const s=document.querySelector('[data-testid="wm-month"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'2025-01');s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(700)
   const un = await p.tidText('wm-unassigned')

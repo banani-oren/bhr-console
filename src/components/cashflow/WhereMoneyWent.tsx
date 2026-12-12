@@ -86,7 +86,8 @@ export default function WhereMoneyWent({ today, schedules, vatBp, advanceBp }: {
     const r = await syncFinance()
     setSyncing(false)
     if (!r.ok) {
-      if (r.code === 'needs_consent') setNeedsConsent(true)
+      // needs_consent: the amber reconnect box (with its button) already says it — no second, red copy
+      if (r.code === 'needs_consent') { setNeedsConsent(true); return }
       setSyncMsg({ ok: false, text: r.error }); return
     }
     setNeedsConsent(false)
@@ -187,7 +188,7 @@ export default function WhereMoneyWent({ today, schedules, vatBp, advanceBp }: {
                     <div className="h-64" dir="ltr">
                       <ResponsiveContainer width="100%" height="100%">
                         <BarChart data={chartRows} layout="vertical" margin={{ top: 4, right: 8, bottom: 4, left: 8 }}>
-                          <XAxis type="number" tickFormatter={(v: number) => `₪${Math.round(v / 1000)}K`} fontSize={11} reversed />
+                          <XAxis type="number" tickFormatter={(v: number) => (Math.abs(v) >= 1000 ? `₪${Math.round(v / 1000)}K` : `₪${v}`)} fontSize={11} reversed />
                           <YAxis type="category" dataKey="name" width={150} fontSize={11} orientation="right" tickLine={false} />
                           <Tooltip formatter={(v) => ILS0.format(Number(v))} />
                           <Bar dataKey="value" name="סכום" radius={[3, 3, 3, 3]} onClick={(d) => { const row = (d as unknown as { row?: CatRow }).row; if (row) openCat(row) }} cursor="pointer">
