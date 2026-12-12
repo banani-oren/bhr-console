@@ -4,7 +4,7 @@
 //   • "הכן מייל לעידית" → (first time: confirm her address) → a DRAFT in Oren's Outlook Drafts with the PDF; nothing is sent
 //   • "שלח לי רשימת חוסרים" → ONE message to oren@banani-hr.com (Sun–Thu 09:00–17:00, else queued)
 //   • banner when the Microsoft connection expired (monthly run / connection error)
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ExternalLink, FileText, Forward, Loader2, Mail, Search, Send } from 'lucide-react'
@@ -221,6 +221,10 @@ function IditDialog({ open, monthLabel, onClose, onConfirmed }: { open: boolean;
     setCands(r.data.candidates)
     if (r.data.candidates[0]) setEmail(r.data.candidates[0].email)
   }
+  // search the mailbox once each time the dialog opens (Radix onOpenChange does not fire for a programmatic open)
+  useEffect(() => {
+    if (open && cands == null && !loading) void find()
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   const save = async () => {
     setLoading(true); setErr(null)
     const r = await callInvoiceMail({ action: 'set_idit', email: email.trim(), name: cands?.find((c) => c.email === email.trim().toLowerCase())?.name ?? null }, 30000)
@@ -229,7 +233,7 @@ function IditDialog({ open, monthLabel, onClose, onConfirmed }: { open: boolean;
     onConfirmed()
   }
   return (
-    <Dialog open={open} onOpenChange={(o) => { if (!o) { onClose(); setCands(null); setErr(null) } else if (cands == null) void find() }}>
+    <Dialog open={open} onOpenChange={(o) => { if (!o) { onClose(); setCands(null); setErr(null) } }}>
       <DialogContent dir="rtl" className="sm:max-w-md" data-testid="im-idit-dialog">
         <DialogHeader>
           <DialogTitle>כתובת המייל של עידית</DialogTitle>
