@@ -59,6 +59,14 @@ function mockMs(opt = {}) {
     }
     if (u.includes('/me/messages?')) {
       const q = decodeURIComponent(u)
+      // amount search (the supplier search narrowed to one amount): the real index also reads the PDF — here 'a-mar25' carries 207.00 in its PDF only
+      const amtQ = /\(([\d.,]+(?: OR [\d.,]+)*)\) AND hasattachment/.exec(q)
+      if (amtQ) {
+        const inPdf = { '207.00': ['a-mar25'] }
+        const ids = amtQ[1].split(' OR ').flatMap((x) => inPdf[x] ?? [])
+        if (!ids.length) return json({ value: [] })
+        return json({ value: ids.map((id) => msg(id, 'Your receipt from Anthropic, PBC #2046', 'invoice+statements@mail.anthropic.com', 'Anthropic, PBC', '2025-03-25T10:00:00Z', 'Amount paid $55.00 Paid March 25, 2025')) })
+      }
       if (q.includes('from:notifications@paperless.tax')) return json({ value: notes.map((n) => msg(n.id, NOTES[n.kind](n.files).subject, 'notifications@paperless.tax', 'Paperless', n.at, '', { hasAttachments: false })) })
       if (q.includes('anthropic') || q.includes('claude')) return json({ value: [
         msg('a-mar10', 'Your receipt from Anthropic, PBC #2045', 'invoice+statements@mail.anthropic.com', 'Anthropic, PBC', '2025-03-10T10:00:00Z', 'Amount paid $90.00 Paid March 10, 2025'),
@@ -99,6 +107,8 @@ check('search ok', r.json.ok === true, JSON.stringify(r.json).slice(0, 200))
 check('mailbox READ-ONLY during the search (GET only)', ms.writes().length === 0, JSON.stringify(ms.writes()))
 check('attachment METADATA listed (name, type, size, inline) — never the bytes', ms.calls.some((c) => /attachments\?\$select=name,contentType,size,isInline/.test(c.url)) && !ms.calls.some((c) => /\/\$value|contentBytes/.test(c.url)))
 const c1 = await cand('t1'), c2 = await cand('t2'), c3 = await cand('t3')
+check('amount found by the mailbox index (PDF text) counts: 45 domain + 35 amount + 10 + 5 + 10 → 100 (65 without)', c2?.score === 100, String(c2?.score))
+check('the amount searches are read-only GETs that keep the supplier term (never an amount alone)', ms.calls.filter((c) => /\) AND hasattachment/.test(decodeURIComponent(c.url)) && /\(\d[\d.,]*( OR [\d.,]+)*\) AND hasattachment/.test(decodeURIComponent(c.url))).every((c) => c.method === 'GET' && !/^\(\d/.test(new URL(c.url).searchParams.get('$search').replace(/^"/, ''))))
 check('Claude 25/03: PDF → doc_kind document, forwardable', c2?.status === 'found' && c2.doc_kind === 'document' && !c2.prior_forward_at, JSON.stringify(c2))
 check('attachments stored classified (PDF = document, inline image001 = inline)', JSON.stringify(c2.attachments.map((a) => a.kind)) === '["document","inline"]', JSON.stringify(c2.attachments))
 check('HOT: only a logo + ~WRD → no_document', c3?.status === 'found' && c3.doc_kind === 'no_document', JSON.stringify(c3))

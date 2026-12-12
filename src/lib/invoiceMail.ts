@@ -54,7 +54,7 @@ export const KNOWN_SENDERS: { match: RegExp; domains: string[]; name: string }[]
   { match: /שקנאי|דרושים|drushim/, domains: ['drushim.co.il', 'shkenai.co.il', 'shkenai.net'], name: 'דרושים (שקנאי)' },
   { match: /alljobs|אולג'ובס|אולגובס/, domains: ['alljobs.co.il'], name: 'AllJobs' },
   { match: /linkedin/, domains: ['linkedin.com'], name: 'LinkedIn' },
-  { match: /\bhot\b|הוט/, domains: ['hot.net.il', 'hotmobile.co.il'], name: 'HOT' },
+  { match: /\bhot\b|הוט/, domains: ['hot.net.il', 'hotmobile.co.il', 'hot-info.net.il'], name: 'HOT' },
   { match: /microsoft|msbill/, domains: ['microsoft.com', 'microsoftonline.com', 'email.microsoft.com'], name: 'Microsoft' },
   { match: /apple|itunes|icloud/, domains: ['apple.com', 'email.apple.com', 'itunes.com'], name: 'Apple' },
   { match: /perplexity/, domains: ['perplexity.ai'], name: 'Perplexity' },
@@ -130,6 +130,20 @@ export function buildKql(t: SearchTerms, from: string, to: string, amounts: numb
   return `${what} AND hasattachment:true AND received>=${from} AND received<=${to}`
 }
 
+/**
+ * Repair 73 follow-up: the same supplier search narrowed to ONE amount — the mailbox index also reads the text inside PDF
+ * attachments, so a message it returns carries that amount even when subject / preview / file names don't (HOT's monthly bill:
+ * an empty body + 63538990_YYYYMM.pdf). Only for a merchant with supplier terms; null otherwise.
+ */
+export function buildAmountKql(t: SearchTerms, from: string, to: string, amount: number): string | null {
+  const sup = [...t.names, ...t.domains.map((d) => `from:${d}`)]
+  if (!sup.length || amount < 2000) return null
+  const a = amountStrings(amount).filter((x) => x.includes('.'))
+  return `(${sup.join(' OR ')}) AND (${a.join(' OR ')}) AND hasattachment:true AND received>=${from} AND received<=${to}`
+}
+/** the distinct amounts of a group worth an amount search (at most 3 per merchant — one Graph call each) */
+export const amountSearchAmounts = (items: Pick<MailItem, 'amount'>[]): number[] => [...new Set(items.map((i) => i.amount))].filter((x) => x >= 2000).slice(0, 3)
+
 // ── amounts in text ──────────────────────────────────────────────────────────
 /** dates (13/10/2026, 2026-10-13, 13.10.26) and times (09:30) are not amounts */
 const stripDates = (t: string) => (t ?? '').replace(/\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4}/g, ' ').replace(/\d{1,2}:\d{2}(:\d{2})?/g, ' ')
@@ -174,6 +188,8 @@ export type MailMessage = {
   /** Repair 73: recipients + conversation (a message Oren already sent to the Paperless inbox) */
   toAddresses?: string[]
   conversationId?: string | null
+  /** Repair 73 follow-up: amounts (agorot) the mailbox index found in this message, attachments included (buildAmountKql) */
+  indexAmounts?: number[]
 }
 export type Scored = { score: number; reasons: string[] }
 const domainOf = (addr: string) => (addr ?? '').toLowerCase().split('@')[1] ?? ''
@@ -186,7 +202,7 @@ export function hasWord(hay: string, n: string): boolean {
 }
 /**
  * 0…100. supplier: the sender's domain is the supplier's 45, or its name as a word in sender name / subject / file names 40 ·
- * amount in subject / preview / file names 35 ·
+ * amount in subject / preview / file names, or found by the mailbox index in the message incl. its PDF (indexAmounts) 35 ·
  * an invoice word 10 · a PDF / image attached 5 · date: ≤3 days 10, ≤10 days 6, ≤30 days 3. No attachment → 0.
  * Outside the −30/+45 window → 0.
  */
@@ -199,7 +215,7 @@ export function scoreMessage(item: MailItem, t: SearchTerms, msg: MailMessage, v
   const hay = `${msg.fromName} ${isEmail(msg.fromAddress) ? msg.fromAddress.split('@')[0] : ''} ${msg.subject} ${msg.attachmentNames.join(' ')}`
   if (dom && t.domains.some((d) => dom === d || dom.endsWith('.' + d))) { s += 45; reasons.push('domain') }
   else if (t.names.some((n) => hasWord(hay, n) || (dom && hasWord(dom.replace(/\./g, ' '), n)))) { s += 40; reasons.push('supplier') }
-  if (amountInText(item, `${msg.subject} ${msg.bodyPreview} ${msg.attachmentNames.join(' ')}`, vatBp)) { s += 35; reasons.push('amount') }
+  if (amountInText(item, `${msg.subject} ${msg.bodyPreview} ${msg.attachmentNames.join(' ')}`, vatBp) || (msg.indexAmounts ?? []).includes(item.amount)) { s += 35; reasons.push('amount') }
   const text = `${msg.subject} ${msg.attachmentNames.join(' ')}`.toLowerCase()
   if (INVOICE_KEYWORDS.some((k) => text.includes(k)) || /חשבונית|קבלה|invoice|receipt/.test(msg.bodyPreview.toLowerCase())) { s += 10; reasons.push('keyword') }
   if (msg.attachmentNames.some(isDocName)) { s += 5; reasons.push('document') }

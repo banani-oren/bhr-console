@@ -105,5 +105,23 @@ check('kartesset of another month → no', M.isKartessetFor({ subject: 'כרטס
 check('not a kartesset → no', M.isKartessetFor({ subject: 'חשבונית 11/2026', attachmentNames: [] }, '2026-11'), false)
 check('paperless inbox regex', [M.PAPERLESS_INBOX_RE.test(M.DEFAULT_PAPERLESS_INBOX), M.PAPERLESS_INBOX_RE.test('x@evil.com'), M.PAPERLESS_INBOX_RE.test('a@mail.paperless.tax.evil.com')], [true, false, false])
 
+// ── Repair 73 follow-up: HOT internet (MAX "HOT" ₪160.49) — the bill's amount lives only in its PDF ──
+{
+  const hot = { id: 'h', txn_date: '2026-11-26', description: 'HOT', merchant_norm: 'hot', amount: 16049, source: 'max', account_ref: '0000', category: null }
+  const ht = M.termsFor(hot)
+  check('HOT terms: hot + hot-info.net.il', [ht.names, ht.domains.includes('hot-info.net.il')], [['hot'], true])
+  check('amount search KQL (decimals only, supplier kept)', M.buildAmountKql(ht, '2026-10-27', '2027-01-10', 16049), '(hot OR from:hot.net.il OR from:hotmobile.co.il OR from:hot-info.net.il) AND (160.49) AND hasattachment:true AND received>=2026-10-27 AND received<=2027-01-10')
+  check('no amount search without supplier terms / under ₪20', [M.buildAmountKql({ names: [], domains: [] }, 'a', 'b', 16049), M.buildAmountKql(ht, 'a', 'b', 1990)], [null, null])
+  check('amount searches: distinct, ≥ ₪20, at most 3', M.amountSearchAmounts([{ amount: 16049 }, { amount: 16049 }, { amount: 1500 }, { amount: 2000 }, { amount: 3000 }, { amount: 4000 }]), [16049, 2000, 3000])
+  const internet = { id: 'int', subject: 'פירוט החשבון החודשי שלך', fromAddress: 'service@hot-info.net.il', fromName: 'HOT', receivedAt: '2026-12-03T23:58:00Z', bodyPreview: 'This message (including any attachments) is intended only', attachmentNames: ['10022026.jpg', 'hB69114307_2.3new.jpg', '63538990_202611.pdf'], hasAttachments: true }
+  const mobileFw = { id: 'mob', subject: 'FW: חשבונית חודשית HOT mobile לתקופת 13/10/2026 עד 12/11/2026', fromAddress: '/O=EXCHANGELABS/OU=EXCHANGE ADMINISTRATIVE GROUP/CN=RECIPIENTS/CN=X-OREN', fromName: 'Oren Banani', receivedAt: '2026-11-18T16:39:00Z', bodyPreview: 'From: HOT mobile', attachmentNames: ['64109601.pdf', '~WRD0000.jpg', 'image001.jpg'], hasAttachments: true }
+  check('internet bill: HOT domain now', M.scoreMessage(hot, ht, internet).reasons.includes('domain'), true)
+  check('without the index amount the mobile forward still wins (the old miss)', M.pickBest([hot], ht, [mobileFw, { ...internet, fromAddress: 'service@x.test' }])[0].msg?.id, 'mob')
+  const withIdx = { ...internet, indexAmounts: [16049] }
+  check('index amount → "amount" (+35)', M.scoreMessage(hot, ht, withIdx).score - M.scoreMessage(hot, ht, internet).score, 35)
+  check('index amount of ANOTHER charge gives nothing', M.scoreMessage({ ...hot, amount: 20887 }, ht, withIdx).reasons.includes('amount'), false)
+  check('the HOT internet bill wins over the HOT mobile forward', M.pickBest([hot], ht, [mobileFw, withIdx])[0].msg?.id, 'int')
+}
+
 console.log(`\n${pass} passed, ${fail} failed`)
 if (fail) process.exitCode = 1

@@ -14,7 +14,7 @@
 import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement, type ReconLink, type ReconSeriesRule } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import {
-  buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
+  amountSearchAmounts, buildAmountKql, buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
   MAX_FORWARDS_PER_CLICK, missingListHtml, missingSubject, monthlyRunDue, nextWorkingSlot, OREN_EMAIL, PAPERLESS_INBOX_RE, pickBest,
   prevYm, scoreMessage, searchWindow, sendsByMail, termsFor, APP_URL, type MailItem, type MailMessage, type MissingLine,
 } from './lib/invoiceMail.ts'
@@ -193,6 +193,7 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
         if (e instanceof GraphError && e.code === 'throttled') { partial = true; break }
         continue // one failed search never fails the month; the group stays unsearched
       }
+      msgs = await withIndexAmounts(deps, a.token, terms, from, to, items, msgs)
       // attachment names (never the bytes) for the most promising messages
       const pre = msgs.map((msg) => ({ msg, s: Math.max(0, ...items.map((i) => scoreMessage(i, terms, msg, st.r.vatBp).score)) }))
         .filter((x) => x.s >= 40).sort((x, y) => y.s - x.s).slice(0, Math.max(4, items.length * 2))
@@ -229,6 +230,28 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
   return { st: await monthState(deps.admin, month, st.r), error: null, expired: false, partial, searchedGroups }
 }
 
+/**
+ * Repair 73 follow-up: one extra search per distinct amount of the group not already seen in a message (≤ 3) — the supplier search narrowed to the amount. The
+ * mailbox index reads PDF text, so the messages it returns carry that amount (indexAmounts); messages the main search missed are
+ * added. Best effort and READ-ONLY: a failed call only means no index amounts.
+ */
+async function withIndexAmounts(deps: Deps, token: string, terms: ReturnType<typeof termsFor>, from: string, to: string, items: MailItem[], msgs: MailMessage[]): Promise<MailMessage[]> {
+  const byId = new Map(msgs.map((m) => [m.id, m]))
+  // only charges whose amount no message already shows in its subject / preview / file names (saves a call per charge)
+  const unseen = items.filter((i) => !msgs.some((m) => scoreMessage(i, terms, m).reasons.includes('amount')))
+  for (const amt of amountSearchAmounts(unseen)) {
+    const kql = buildAmountKql(terms, from, to, amt)
+    if (!kql) continue
+    let hits: MailMessage[] = []
+    try { hits = await searchMessages(deps.f, token, kql, 10) } catch { continue }
+    for (const h of hits) {
+      const m = byId.get(h.id) ?? (byId.set(h.id, h), h)
+      m.indexAmounts = [...new Set([...(m.indexAmounts ?? []), amt])]
+    }
+  }
+  return [...byId.values()]
+}
+
 // ── Repair 72: ONE charge, a fresh mailbox search (READ-ONLY) for the note check ("החשבונית במייל") ──
 export async function searchOne(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
   const id = String(body.movement_id ?? '')
@@ -251,6 +274,7 @@ export async function searchOne(deps: Deps, body: Record<string, unknown>): Prom
     if (e instanceof GraphError && e.code === 'throttled') return fail('busy', MSG.busy)
     return fail('ms_unavailable', 'החיפוש במייל נכשל — נסה שוב בעוד רגע')
   }
+  msgs = await withIndexAmounts(deps, a.token, terms, w.from, w.to, [item], msgs)
   const pre = msgs.map((msg) => ({ msg, s: scoreMessage(item, terms, msg, 1800).score })).filter((x) => x.s >= 40).sort((x, y) => y.s - x.s).slice(0, 4)
   for (const x of pre) x.msg.attachmentNames = await attachmentNames(deps.f, a.token, x.msg.id)
   const fwd = msgs.length ? new Set((must(await deps.admin.from('invoice_forwards').select('message_id').eq('graph_status', 'sent').in('message_id', msgs.map((x) => x.id))) as { message_id: string }[]).map((x) => x.message_id)) : new Set<string>()

@@ -52,14 +52,17 @@ function mockMs(opt = {}) {
     if (u.includes('/me/messages?')) {
       if (opt.searchForbidden) return json({}, 403)
       const q = decodeURIComponent(u)
-      if (q.includes('כרטסת') && q.includes('from:')) return json({ value: opt.kartesset ?? [msg('k1', 'כרטסת הוצאות 02/2025', 'idit@example.test', 'עידית', '2025-03-05T08:00:00Z', '', true)] })
-      if (q.includes('"כרטסת"')) return json({ value: [msg('k1', 'כרטסת 02/2025', 'idit@example.test', 'עידית גולריז', '2025-03-05T08:00:00Z', ''), msg('k2', 'RE: כרטסת', 'oren@banani-hr.com', 'Oren', '2025-03-06T08:00:00Z', ''), msg('k3', 'כרטסת', 'other@example.test', 'Other', '2025-02-01T08:00:00Z', '')] })
-      if (q.includes('anthropic') || q.includes('claude')) return json({ value: [
+      // Repair 73 follow-up: the supplier search narrowed to an amount → only messages whose text carries it (the real index also reads PDFs)
+      const amtQ = /\(([\d.,]+(?: OR [\d.,]+)*)\) AND hasattachment/.exec(q)
+      const out = (arr) => json({ value: amtQ ? arr.filter((m) => amtQ[1].split(' OR ').some((x) => `${m.subject} ${m.bodyPreview}`.includes(x))) : arr })
+      if (q.includes('כרטסת') && q.includes('from:')) return out(opt.kartesset ?? [msg('k1', 'כרטסת הוצאות 02/2025', 'idit@example.test', 'עידית', '2025-03-05T08:00:00Z', '', true)])
+      if (q.includes('"כרטסת"')) return out([msg('k1', 'כרטסת 02/2025', 'idit@example.test', 'עידית גולריז', '2025-03-05T08:00:00Z', ''), msg('k2', 'RE: כרטסת', 'oren@banani-hr.com', 'Oren', '2025-03-06T08:00:00Z', ''), msg('k3', 'כרטסת', 'other@example.test', 'Other', '2025-02-01T08:00:00Z', '')])
+      if (q.includes('anthropic') || q.includes('claude')) return out([
         msg('a-mar10', 'Your receipt from Anthropic, PBC #2045', 'invoice+statements@mail.anthropic.com', 'Anthropic, PBC', '2025-03-10T10:00:00Z', 'Amount paid $90.00 Paid March 10, 2025'),
         msg('a-mar25', 'Your receipt from Anthropic, PBC #2046', 'invoice+statements@mail.anthropic.com', 'Anthropic, PBC', '2025-03-25T10:00:00Z', 'Amount paid $55.00 Paid March 25, 2025'),
         msg('a-news', 'Anthropic newsletter', 'news@anthropic.com', 'Anthropic', '2025-03-11T10:00:00Z', 'News', false),
-      ] })
-      if (q.includes('זיקסטל')) return json({ value: [msg('hot-1', 'חשבונית מס חודשית - זיקסטל', 'billing@hot.net.il', 'HOT זיקסטל', '2025-03-13T07:00:00Z', 'מצורפת החשבונית החודשית שלך')] })
+      ])
+      if (q.includes('זיקסטל')) return out([msg('hot-1', 'חשבונית מס חודשית - זיקסטל', 'billing@hot.net.il', 'HOT זיקסטל', '2025-03-13T07:00:00Z', 'מצורפת החשבונית החודשית שלך')])
       return json({ value: [] })
     }
     const am = /\/me\/messages\/([^/]+)\/attachments/.exec(u)
@@ -76,7 +79,8 @@ function mockMs(opt = {}) {
   return {
     f, calls,
     writes: () => calls.filter((c) => c.method !== 'GET' && !c.url.includes('/oauth2/')),
-    searches: () => calls.filter((c) => c.url.includes('/me/messages?')),
+    searches: () => calls.filter((c) => c.url.includes('/me/messages?') && !/\(([\d.,]+(?: OR [\d.,]+)*)\) AND hasattachment/.test(decodeURIComponent(c.url))),
+    amountSearches: () => calls.filter((c) => c.url.includes('/me/messages?') && /\(([\d.,]+(?: OR [\d.,]+)*)\) AND hasattachment/.test(decodeURIComponent(c.url))),
     forwards: () => calls.filter((c) => c.url.endsWith('/forward')),
   }
 }
@@ -106,6 +110,7 @@ let r = await H.handle({ action: 'search', month: MONTH }, deps(ms))
 check('search ok, not partial', r.json.ok === true && r.json.partial === false, JSON.stringify(r.json))
 check('mailbox is READ-ONLY during the search (GET only, no forward/draft/send)', ms.writes().length === 0, JSON.stringify(ms.writes().map((c) => c.url)))
 check('one search per merchant (5 merchants; the generic bank transfer → by amount)', ms.searches().length === 5, String(ms.searches().length))
+check('Repair 73 follow-up: + one amount search only for charges no message shows the amount of (2: HOT, the restaurant — both Claude receipts show $ in the preview)', ms.amountSearches().length === 2, String(ms.amountSearches().length))
 const kqls = ms.searches().map((c) => decodeURIComponent(c.url))
 check('KQL: attachments only + date window', kqls.every((q) => q.includes('hasattachment:true') && q.includes('received>=') && q.includes('received<=')), kqls[0])
 check('KQL: known sender domain for Claude (from:anthropic.com)', kqls.some((q) => q.includes('from:anthropic.com')))
