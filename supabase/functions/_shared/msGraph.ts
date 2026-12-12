@@ -3,7 +3,14 @@
 import { toB64Url } from './tokenCrypto.ts'
 
 export const OREN_UPN = 'oren@banani-hr.com'
-export const SCOPE = 'offline_access Mail.Send User.Read'
+// Repair 68: the CONSENT asks for the mail scopes + read access to files (the FINANCE folder) + Mail.ReadWrite.
+// Each REFRESH asks only for what its caller needs: mail sending keeps refreshing with exactly the Repair 46 scopes, so it
+// keeps working before (and after) Oren reconnects; finance-sync refreshes with Files.Read.All (fails → "חבר מחדש").
+export const SCOPE = 'offline_access Mail.Send Mail.ReadWrite Files.Read.All User.Read'
+export const MAIL_SCOPE = 'offline_access Mail.Send User.Read'
+export const FILES_SCOPE = 'offline_access Files.Read.All'
+/** Repair 68: does a granted scope list (token response `scope`) include file reading? */
+export const hasFilesScope = (granted: string | null | undefined) => /(^|\s|\/)Files\.Read(\.All)?(\s|$)/i.test(granted ?? '')
 export type MsCfg = { tenant: string; clientId: string; clientSecret: string; redirectUri: string }
 export type Fetch = typeof fetch
 
@@ -35,25 +42,35 @@ export function authorizeUrl(cfg: MsCfg, state: string, challenge: string): stri
   return `https://login.microsoftonline.com/${cfg.tenant}/oauth2/v2.0/authorize?${q.toString()}`
 }
 
-export type Tokens = { access_token: string; refresh_token: string }
+/** Repair 68: + `scope` = the scopes Microsoft granted (space-separated; '' when absent) */
+export type Tokens = { access_token: string; refresh_token: string; scope?: string }
 
-async function tokenCall(f: Fetch, cfg: MsCfg, params: Record<string, string>): Promise<Tokens> {
-  const body = new URLSearchParams({ client_id: cfg.clientId, client_secret: cfg.clientSecret, scope: SCOPE, ...params })
+async function tokenCall(f: Fetch, cfg: MsCfg, params: Record<string, string>, scope = SCOPE): Promise<Tokens> {
+  const body = new URLSearchParams({ client_id: cfg.clientId, client_secret: cfg.clientSecret, scope, ...params })
   const res = await f(`https://login.microsoftonline.com/${cfg.tenant}/oauth2/v2.0/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
   })
-  const j = (await res.json().catch(() => ({}))) as { access_token?: string; refresh_token?: string; error?: string }
-  if (!res.ok || !j.access_token) throw new MsError(j.error === 'invalid_grant' ? 'invalid_grant' : 'token_error', res.status)
-  return { access_token: j.access_token, refresh_token: j.refresh_token ?? '' }
+  const j = (await res.json().catch(() => ({}))) as { access_token?: string; refresh_token?: string; error?: string; error_description?: string; scope?: string }
+  if (!res.ok || !j.access_token) {
+    // Repair 68: a scope the user never consented to (AADSTS65001 / consent_required) is NOT an expired connection
+    if (/AADSTS65001|consent_required|AADSTS70000/.test(`${j.error ?? ''} ${j.error_description ?? ''}`)) throw new MsError('needs_consent', res.status)
+    throw new MsError(j.error === 'invalid_grant' ? 'invalid_grant' : 'token_error', res.status)
+  }
+  return { access_token: j.access_token, refresh_token: j.refresh_token ?? '', scope: j.scope ?? '' }
 }
 
 export const exchangeCode = (f: Fetch, cfg: MsCfg, code: string, verifier: string) =>
   tokenCall(f, cfg, { grant_type: 'authorization_code', code, redirect_uri: cfg.redirectUri, code_verifier: verifier })
 
+/** Mail refresh (send-billing-email, send-payment-reminder): exactly the Repair 46 scopes. */
 export const refreshTokens = (f: Fetch, cfg: MsCfg, refreshToken: string) =>
-  tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken })
+  tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken }, MAIL_SCOPE)
+
+/** Repair 68: file-reading refresh (finance-sync only). */
+export const refreshFilesTokens = (f: Fetch, cfg: MsCfg, refreshToken: string) =>
+  tokenCall(f, cfg, { grant_type: 'refresh_token', refresh_token: refreshToken }, FILES_SCOPE)
 
 export async function getMe(f: Fetch, accessToken: string): Promise<{ upn: string | null; mail: string | null }> {
   const res = await f('https://graph.microsoft.com/v1.0/me?$select=userPrincipalName,mail', { headers: { Authorization: `Bearer ${accessToken}` } })

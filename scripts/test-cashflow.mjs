@@ -23,7 +23,7 @@ const r62bundle = `${tmp}/r62-engine-orig.bundle.mjs`
 // one entry = the engine + the Repair 63 plan module; the Repair 62 engine itself is rebuilt from git for parity
 const entry = resolve(root, 'src/lib/__r63_test_entry.ts')
 const r62src = resolve(root, 'src/lib/__r62_engine.ts')
-writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { isOpenRecruitment, billableRemainderAgorot } from './finance'\nexport { pendingHours } from './hoursForecast'\n")
+writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { isOpenRecruitment, billableRemainderAgorot } from './finance'\nexport { pendingHours } from './hoursForecast'\nexport * from './financeMoney'\n")
 writeFileSync(r62src, execSync('git show ea8fc39:src/lib/cashflow.ts', { cwd: root, encoding: 'utf8' }))
 // billingEvents.ts imports the browser Supabase client — the engine never touches it; stub it out
 const stubPlugin = { name: 'stub-supabase', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }
@@ -611,6 +611,64 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   check('R67 D "נגבה החודש" incl. VAT = "נכנס עד כה" of יעד החודש, to the agora', [iv.P, iv.P === t.collectedSoFar], [C.grossOf(123456, 1800) + C.grossOf(99999, 1800), true])
   check('R67 D C / T / % incl. VAT (C = the T items paid this month, arrears included)', [iv.C, iv.T, iv.pct], [iv.P, iv.P, 100])
   check('R67 D drills incl. VAT = the headline', [iv.paidMonth.reduce((s, i) => s + i.amount, 0), iv.ytdItems.reduce((s, i) => s + i.amount, 0)], [iv.P, iv.ytd])
+}
+
+// ── Repair 68 F: card-paid expenses leave the bank on the card's settlement date ([TEST-R68] synthetic) ──
+{
+  const today = '2026-12-12'
+  const MAX = { card: 'max:9001', label: 'מקס 9001', day: 15, lagDays: 3 }, CAL = { card: 'cal:9002', label: 'כאל 9002', day: 10, lagDays: 2 }
+  const cardExp = (id, card, day, amount, pattern, o = {}) => ({ ...exp({ id, name: `[TEST-R68] ${id}`, amount, day, start: '2026-12-01', ...o }), payment_method: 'card', card_ref: card, match_pattern: pattern })
+  const bankExp = exp({ id: 'bank1', name: '[TEST-R68] bank', amount: 50000, day: 20, start: '2026-12-01' })
+  const exps = [cardExp('maxA', 'max:9001', 20, 10000, 'alpha', { end: '2026-12-01' }), cardExp('calA', 'cal:9002', 20, 20000, 'beta', { end: '2026-12-01' }), bankExp]
+  const inp = base({ today, balances: [{ id: 'b', as_of: today, amount_agorot: 0, note: null }], expenses: exps, horizon: 3 })
+  const plain = C.buildCashflow(inp)
+  const withCards = C.buildCashflow({ ...inp, cards: { schedules: [MAX, CAL], settlements: [] } })
+  const lineOf = (r, id) => r.months.flatMap((m) => m.out).filter((l) => l.itemKey === id).map((l) => l.date)
+  check('R68 nextSettlementDate: 20/12 → MAX 15/01, Cal 10/01; 11/12 (cut-off 3) → 15/12; 13/12 → 15/01', [C.nextSettlementDate(MAX, '2026-12-20'), C.nextSettlementDate(CAL, '2026-12-20'), C.nextSettlementDate(MAX, '2026-12-11'), C.nextSettlementDate(MAX, '2026-12-13')], ['2027-01-15', '2027-01-10', '2026-12-15', '2027-01-15'])
+  check('R68 a card expense on 20/12 leaves the bank 15/01 (MAX) / 10/01 (Cal)', [lineOf(withCards, 'maxA'), lineOf(withCards, 'calA')], [['2027-01-15'], ['2027-01-10']])
+  check('R68 without `cards` the card expense stays on its own day (Repair 67 behaviour)', [lineOf(plain, 'maxA'), lineOf(plain, 'calA')], [['2026-12-20'], ['2026-12-20']])
+  check('R68 a bank expense stays on its day', lineOf(withCards, 'bank1').slice(0, 2), ['2026-12-20', '2027-01-20'])
+  check('R68 card lines carry the card + purchase day', withCards.months[1].out.filter((l) => l.card).map((l) => [l.card, l.boughtOn]), [['cal:9002', '2026-12-20'], ['max:9001', '2026-12-20']])
+  check('R68 totals move between months only (Σ outflow over the horizon unchanged)', withCards.months.reduce((s, m) => s + m.outflow, 0), plain.months.reduce((s, m) => s + m.outflow, 0))
+  // a known (imported) settlement: the actual total once; a matched expense occurrence is not counted again
+  const inside = cardExp('maxB', 'max:9001', 1, 30000, 'gamma', { end: '2026-12-01' }) // 01/12 → MAX 15/12, which is imported
+  const notInside = cardExp('maxC', 'max:9001', 2, 7000, 'delta', { end: '2026-12-01' }) // 02/12 → 15/12 too, but no matching row
+  const st = { card: 'max:9001', label: 'מקס 9001', charge_date: '2026-12-15', total: 30000 + 12345, rows: [{ description: 'GAMMA SHOP', amount: 30500 }, { description: 'מסעדה', amount: 11845 }] }
+  const k = C.buildCashflow({ ...inp, expenses: [inside, notInside], cards: { schedules: [MAX], settlements: [st] } })
+  const dec = k.months[0]
+  check('R68 imported settlement 15/12 = ONE line with the actual total', dec.out.filter((l) => l.category === 'cards').map((l) => [l.date, l.amount]), [['2026-12-15', 42345]])
+  check('R68 an expense already inside the imported settlement is counted once (dropped)', dec.out.filter((l) => l.itemKey === 'maxB').length, 0)
+  check('R68 an unmatched card expense for the same date stays (shifted to 15/12)', dec.out.filter((l) => l.itemKey === 'maxC').map((l) => [l.date, l.amount]), [['2026-12-15', 7000]])
+  check('R68 December outflow = settlement + unmatched', dec.outflow, 42345 + 7000)
+  check('R68 the settlement item row exists under "חיובי אשראי (בפועל)"', k.items.filter((i) => i.category === 'cards').map((i) => i.label), ['חיוב מקס 9001'])
+  // input VAT keeps the purchase date
+  const vatCard = cardExp('vatc', 'max:9001', 20, 11800, 'eps', { end: '2026-12-01', vat: true })
+  const v0 = C.buildCashflow({ ...inp, expenses: [vatCard] }), v1 = C.buildCashflow({ ...inp, expenses: [vatCard], cards: { schedules: [MAX], settlements: [] } })
+  const vatOf = (r) => r.months.flatMap((m) => m.out).filter((l) => l.kind === 'vat').map((l) => [l.forMonth, l.amount])
+  check('R68 input VAT of a card expense stays in its purchase month (VAT lines identical)', vatOf(v1), vatOf(v0))
+  // schedules + settlements from movements
+  const mv = (o) => ({ id: o.id ?? Math.random().toString(36), source: o.src ?? 'max', account_ref: o.card ?? '9001', txn_date: o.txn, charge_date: o.charge, description: o.d ?? 'x', merchant_norm: 'x', amount: o.a ?? 100, kind: o.kind ?? 'spend', category_id: null })
+  const hist = [...['2026-10-01', '2026-10-05', '2026-10-12'].map((t) => mv({ txn: t, charge: '2026-10-15' })), ...['2026-11-02', '2026-11-08', '2026-11-13'].map((t) => mv({ txn: t, charge: '2026-11-15' })),
+    mv({ txn: '2026-12-05', charge: '2026-12-15', a: 5000 }), mv({ txn: '2026-12-06', charge: '2026-12-15', a: 2000, kind: 'balance_row' }), mv({ txn: '2026-12-01', charge: '2026-12-01', src: 'bank', card: 'mizrahi-business', kind: 'card_settlement', a: 999 })]
+  check('R68 cardSchedules: day = most frequent charge day, lag = median cut-off', C.cardSchedules(hist, today).map((x) => [x.card, x.day, x.lagDays, x.label]), [['max:9001', 15, 2, 'מקס 9001']])
+  check('R68 upcomingSettlements: charge after today, every row incl. balance rows, never a bank row', C.upcomingSettlements(hist, today).map((x) => [x.card, x.charge_date, x.total, x.rows.length]), [['max:9001', '2026-12-15', 7000, 2]])
+}
+// ── Repair 68 D: "לאן הלך הכסף החודש" ──
+{
+  const cats = [{ id: 'r', name: 'מסעדות וכיבוד', savable: true, sort: 1, hint: null }, { id: 't', name: 'מסים ורשויות', savable: false, sort: 20, hint: null }, { id: 'u', name: 'לא משויך', savable: false, sort: 99, hint: null }, { id: 's', name: 'חיסכון/קרן כספית', savable: true, sort: 9, hint: null }]
+  const mv = (charge, a, cat, o = {}) => ({ id: Math.random().toString(36), source: o.src ?? 'max', account_ref: '9001', txn_date: charge, charge_date: charge, description: o.d ?? 'שניצל', merchant_norm: o.m ?? 'שניצל', amount: a, kind: o.kind ?? 'spend', category_id: cat })
+  const movs = [mv('2026-12-15', 10000, 'r'), mv('2026-12-15', -2000, 'r', { d: 'זיכוי' }), mv('2026-12-10', 50000, 't', { src: 'bank' }), mv('2026-12-08', 300000, 's', { src: 'bank', kind: 'transfer' }),
+    mv('2026-12-09', -900000, 's', { src: 'bank', kind: 'transfer' }), mv('2026-12-10', 77777, null, { src: 'bank', kind: 'card_settlement' }), mv('2026-12-03', 1500, 'u', { d: 'חנות X', m: 'חנות x' }),
+    mv('2026-11-15', 4000, 'r'), mv('2026-10-15', 8000, 'r'), mv('2026-12-01', -500000, null, { src: 'bank', kind: 'income' })]
+  const ms = C.monthSpending(movs, cats, '2026-12')
+  check('R68 D savable sorted by amount; refunds net; fund purchase counted, redemption not', ms.savable.map((r) => [r.name, r.amount]), [['חיסכון/קרן כספית', 300000], ['מסעדות וכיבוד', 8000]])
+  check('R68 D card_settlement / income never counted; total = spend + transfers out', [ms.total, ms.savableTotal, ms.savablePct], [8000 + 50000 + 300000 + 1500, 308000, Math.round(308000 * 100 / 359500)])
+  check('R68 D 6-month average over the months that have data (Nov + Oct)', ms.savable.find((r) => r.id === 'r').avg6, 6000)
+  check('R68 D "לא משויך" + merchants', [ms.unassigned?.amount, ms.unassignedMerchants.map((u) => [u.merchant, u.count])], [1500, [['חנות x', 1]]])
+  check('R68 D revenue equivalent of saving ₪100 at 18% / 11% = ₪132.58 (factor from the rates, not hard-coded)', [C.revenueEquivalent(10000, 1800, 1100), Math.round(C.revenueFactor(1800, 1100) * 100) / 100], [13258, 1.33])
+  const rec = C.reconcile([mv('2026-12-10', 10000, 'r', { src: 'cal' }), mv('2026-12-10', 2000, 'r', { src: 'cal', kind: 'balance_row' }), mv('2026-12-11', 12000, null, { src: 'bank', kind: 'card_settlement', d: 'הרשאה כאל (י)' }),
+    mv('2026-12-10', 500, 'r', { src: 'amex' }), mv('2026-12-10', 700, null, { src: 'bank', kind: 'card_settlement', d: 'הרשאה אמריקן אקספרס(י)' }), mv('2026-12-02', 300, null, { src: 'bank', kind: 'card_settlement', d: 'ויזה כא"ל (י)' }), mv('2026-12-15', 900, 'r')], '2026-12', '2026-12-12')
+  check('R68 D reconciliation: Cal match (bank a day later), Amex gap, a bank debit without a file, MAX pending', rec.map((r) => [r.provider, r.charge_date, r.status, r.cards, r.bank]), [['cal', '2026-12-02', 'missing_file', 0, 300], ['amex', '2026-12-10', 'gap', 500, 700], ['cal', '2026-12-10', 'match', 12000, 12000], ['max', '2026-12-15', 'pending', 900, null]])
 }
 
 console.log(`\n${passes} passed, ${fails} failed`)

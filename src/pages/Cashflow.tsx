@@ -30,12 +30,14 @@ import { jerusalemYearMonth } from '@/lib/finance'
 import { supabase } from '@/lib/supabase'
 import type { Transaction } from '@/lib/types'
 import {
-  CATEGORY_LABEL, DEFAULT_SETTINGS, addMonths, bonusInputs, buildCashflow, cfMonthLabel, fmtAg, type CfInput, type CfLine, type CfMonth,
+  OUT_CATEGORY_LABEL, DEFAULT_SETTINGS, addMonths, bonusInputs, buildCashflow, cfMonthLabel, fmtAg, type CfInput, type CfLine, type CfMonth,
 } from '@/lib/cashflow'
 import {
   CF_KEYS, cfErrorText, saveRecoverMonths, saveScenarioItem, updateSettings, useBonusEvents, useBonusProfiles, useCfBalances, useCfExpenses, useCfScenario,
-  useCfSettings, useCfSources, usePlanBasis,
+  useCfSettings, useCfSources, useFinanceMovements, usePlanBasis,
 } from '@/lib/cashflowData'
+import { cardSchedules, upcomingSettlements } from '@/lib/financeMoney'
+import WhereMoneyWent from '@/components/cashflow/WhereMoneyWent'
 import {
   applyScenario, breakEvenRevenue, currentMonthTarget, historicalAverages, placementAverage, planColumns, planSummary, recoverByMonth,
   requiredRevenuePlan, savingsInsights, type InsightLine,
@@ -107,7 +109,8 @@ export default function Cashflow() {
   const profilesQ = useBonusProfiles()
   const bonusEventsQ = useBonusEvents()
   const scenarioQ = useCfScenario()
-  const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ, scenarioQ]
+  const movementsQ = useFinanceMovements() // Repair 68 (same query as the plan basis)
+  const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ, scenarioQ, movementsQ]
   const loading = queries.some((q) => q.isLoading)
   const error = queries.find((q) => q.error)?.error
 
@@ -124,10 +127,12 @@ export default function Cashflow() {
   const [dealOpen, setDealOpen] = useState<Transaction | null>(null)
   const [dealErr, setDealErr] = useState<string | null>(null)
 
+  // Repair 68: the card rules + imported settlements (one computation, shared with the engine input below)
+  const cardsIn = useMemo(() => (movementsQ.data ? { schedules: cardSchedules(movementsQ.data, today), settlements: upcomingSettlements(movementsQ.data, today) } : null), [movementsQ.data, today])
   // the engine input of the advanced tools (follows the toggles). Bonuses as far as the plan basis computes them; the
   // 12-month result is unchanged — a bonus paid after the horizon is never placed (parity checks, Repair 63 + 64)
   const engineInput: CfInput | null = useMemo(() => {
-    if (!sourcesQ.data || !expensesQ.data || !balancesQ.data) return null
+    if (!sourcesQ.data || !expensesQ.data || !balancesQ.data || !movementsQ.data) return null
     const profiles = (profilesQ.data ?? []).filter((p) => p.status !== 'inactive')
     const bonuses = bonusInputs(profiles, bonusEventsQ.data ?? [], ym0, addMonths(ym0, -24), addMonths(ym0, 30))
     return {
@@ -136,8 +141,9 @@ export default function Cashflow() {
       includePrivate, includeOverdue, includePlanned,
       serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])), // Repair 65
       hours: sourcesQ.data.hours, // Repair 66: unbilled hours → inflow of the next month (same input as usePlanBasis)
+      cards: cardsIn ?? undefined, // Repair 68: card-paid expenses leave the bank on the card's settlement date (same as usePlanBasis)
     }
-  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned])
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned, movementsQ.data, cardsIn])
   // Repair 62: the 12-month forecast (the monthly view)
   const result = useMemo(() => (engineInput ? buildCashflow(engineInput) : null), [engineInput])
 
@@ -238,7 +244,15 @@ export default function Cashflow() {
         }
         case 'inflow': return { id, title: `נכנס/צפוי להיכנס — ${when}`, subtitle: c.current ? 'כולל מע״מ · כולל מה שכבר נכנס החודש' : 'כולל מע״מ', columns: COLS, items: [...already, ...bm.flatMap((m) => inLines(m).map((l) => toItem(l)))] }
         case 'inflowRest': return { id, title: `ייכנס עוד החודש — ${when}`, subtitle: 'חשבונות שהופקו, באיחור וצפוי · כולל מע״מ', columns: COLS, items: bm.flatMap((m) => inLines(m).map((l) => toItem(l))) }
-        case 'outflow': return { id, title: `יוצא — ${when}`, subtitle: c.current ? 'מהיום ועד סוף החודש' : undefined, columns: COLS, items: bm.flatMap((m) => m.out.map((l) => toItem(l))) }
+        case 'outflow': {
+          // Repair 68: both parts listed — straight from the bank, then the card charges (card lines say which card)
+          const outs = bm.flatMap((m) => m.out)
+          const bankPart = outs.filter((l) => !l.card), cardPart = outs.filter((l) => l.card)
+          const sub = cardPart.length ? `מהבנק ישירות ${fmtAg(bankPart.reduce((t, l) => t + l.amount, 0))} · חיובי אשראי ${fmtAg(cardPart.reduce((t, l) => t + l.amount, 0))}` : null
+          return { id, title: `יוצא — ${when}`, subtitle: [c.current ? 'מהיום ועד סוף החודש' : null, sub].filter(Boolean).join(' · ') || undefined, columns: COLS, items: [...bankPart, ...cardPart].map((l) => toItem(l)) }
+        }
+        case 'outflowBank': return { id, title: `ייצא מהבנק ישירות — ${when}`, subtitle: 'הוראות קבע, העברות, מסים ושכר · מהיום ועד סוף החודש', columns: COLS, items: bm.flatMap((m) => m.out.filter((l) => !l.card)).map((l) => toItem(l)) }
+        case 'outflowCard': return { id, title: `חיובי אשראי — ${when}`, subtitle: 'חיובי כרטיס שנקלטו (סכום בפועל) והוצאות בכרטיס שיירדו במועד החיוב של הכרטיס', columns: COLS, items: bm.flatMap((m) => m.out.filter((l) => l.card)).map((l) => toItem(l)) }
         case 'target': return { id, title: `יעד הכנסה לפי התוכנית — ${when}`, subtitle: `הצפי הקיים + הכנסה חדשה נדרשת · כולל מע״מ${c.current ? ' · כולל מה שכבר נכנס החודש' : ''} · לא כולל בונוס על הכנסה חדשה`, columns: COLS, items: [...already, ...pm.flatMap((m) => inLines(m).map((l) => toItem(l)))] }
         case 'closing': return { id, title: `יתרת סגירה לפי הצפי — ${when}`, subtitle: 'יתרה היום/פתיחה + כניסות − יציאות', columns: COLS, items: closingItems(bm), totalLabel: 'יתרת סגירה' }
         case 'closingPlan': return { id, title: `יתרת סגירה אם עומדים ביעד — ${when}`, subtitle: 'כולל ההכנסה החדשה, המע״מ והמקדמות שלה', columns: COLS, items: closingItems(pm), totalLabel: 'יתרת סגירה אם עומדים ביעד' }
@@ -294,7 +308,7 @@ export default function Cashflow() {
       case 'planned': return { id, title: `צפי שטרם הופק — ${when}`, subtitle: 'חיובים מתוכננים (עסקאות מאושרות שלא נפלו) לפי תאריך החיוב + תנאי התשלום של הלקוח, כולל מע״מ', columns: COLS, items: m.planned.map((l) => toItem(l)) }
       case 'inflow': return { id, title: `סה״כ כניסות — ${when}`, columns: COLS, items: [...m.invoiced, ...m.overdue, ...m.planned].map((l) => toItem(l)) }
       case 'outflow': return { id, title: `סה״כ יציאות — ${when}`, subtitle: k === 0 ? 'מהיום והלאה' : undefined, columns: COLS, items: m.out.map((l) => toItem(l)) }
-      case 'category': return { id, title: `${CATEGORY_LABEL[drill.category]} — ${when}`, columns: COLS, items: m.out.filter((l) => l.category === drill.category).map((l) => toItem(l)) }
+      case 'category': return { id, title: `${OUT_CATEGORY_LABEL[drill.category]} — ${when}`, columns: COLS, items: m.out.filter((l) => l.category === drill.category).map((l) => toItem(l)) }
       case 'item': {
         const lines = m.out.filter((l) => l.itemKey === drill.itemKey)
         const label = result.items.find((i) => i.itemKey === drill.itemKey)?.label ?? ''
@@ -320,6 +334,21 @@ export default function Cashflow() {
   const basisUnplaced = basis.base?.unplaced ?? []
   const basisPipeline = basis.base?.pipeline ?? [] // Repair 65
   const openCell = (k: PlanCellKind) => setDrill({ row: 'plan', kind: k, col: 0 })
+  // Repair 68: "ייצא עוד החודש" = straight from the bank + card charges (per card + charge date)
+  const outSplit = useMemo(() => {
+    if (!B0) return null
+    const cardLines = B0.out.filter((l) => l.card)
+    if (!cardLines.length) return null
+    const byCard = new Map<string, { label: string; date: string; amount: number }>()
+    for (const l of cardLines) {
+      const label = (cardsIn?.schedules.find((x) => x.card === l.card)?.label ?? l.card ?? '')
+      const k = `${l.card}|${l.date}`
+      const g = byCard.get(k) ?? { label, date: l.date, amount: 0 }
+      g.amount += l.amount
+      byCard.set(k, g)
+    }
+    return { bank: B0.out.filter((l) => !l.card).reduce((t, l) => t + l.amount, 0), card: cardLines.reduce((t, l) => t + l.amount, 0), cards: [...byCard.values()].sort((a, b) => a.date.localeCompare(b.date)) }
+  }, [B0, cardsIn])
 
   // the Repair 62 notices that are not the "ללא מועד" line (that one moved into Block 1) — inside "כלים מתקדמים"
   const noticesEl = result && (negatives.length > 0 || overdueOff) && (
@@ -375,8 +404,11 @@ export default function Cashflow() {
                   inRestIncludesOverdue={settings?.include_overdue_in_current_month ?? true}
                   pipeline={{ count: basisPipeline.length, total: basisPipeline.reduce((s, l) => s + l.amount, 0) }} onPipeline={() => setDrill('pipeline')}
                   creditLimit={settings?.credit_limit_agorot ?? null}
+                  outSplit={outSplit}
                 />
               )}
+              {/* ── Repair 68: לאן הלך הכסף החודש (imported bank + card movements; a view, no budgets) ── */}
+              <WhereMoneyWent today={today} schedules={cardsIn?.schedules ?? []} vatBp={vatBp} advanceBp={(settings ?? DEFAULT_SETTINGS).advance_tax_rate_bp} />
               {/* ── Block 2: התוכנית שלי ── */}
               {basis.plan && summary && B0 && (
                 <PlanBlock months={N} recoverBy={basis.plan.recoverBy} setAt={settings?.recover_months_set_at ?? null} canSave={!!settings}

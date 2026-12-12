@@ -71,6 +71,12 @@ export default function OutlookConnectionSection() {
         )}
         {broken && <p className="font-medium text-red-700" role="alert" data-testid="outlook-status">החיבור לאאוטלוק פג — יש לחבר מחדש</p>}
         {conn && !conn.connected && <p className="font-medium text-muted-foreground" data-testid="outlook-status">לא מחובר</p>}
+        {/* Repair 68: the bank / card sync of /cashflow needs a new consent (files + mail) */}
+        {conn && conn.connected && !broken && !conn.files_ok && (
+          <p className="rounded border border-amber-200 bg-amber-50 p-2.5 text-amber-900" data-testid="outlook-files-scope">
+            חבר מחדש כדי לאשר הרשאת קריאת קבצים ומיילים — נדרש לסנכרון דפי הבנק והאשראי בתזרים. שליחת המיילים ממשיכה לעבוד גם בלי זה.
+          </p>
+        )}
         {conn && <ConnectOutlookButton reconnect={conn.connected} />}
       </CardContent>
     </Card>

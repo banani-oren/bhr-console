@@ -4,7 +4,7 @@
 // Repair 63: optional rows when the revenue target / the savings scenario are shown (without them: Repair 62 as is).
 import { Fragment, useState } from 'react'
 import { ChevronDown, ChevronLeft, AlertTriangle } from 'lucide-react'
-import { CATEGORIES, CATEGORY_LABEL, type CfCategory, type CfLine, type CfMonth, type CfResult } from '@/lib/cashflow'
+import { CARDS_CATEGORY, CATEGORIES, OUT_CATEGORY_LABEL, type CfOutCategory, type CfLine, type CfMonth, type CfResult } from '@/lib/cashflow'
 import type { PlanMonth } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
@@ -15,8 +15,8 @@ const cellMoney = (ag: number) => ILS0.format(Math.round(ag / 100))
 export type CellRef =
   | { row: 'opening' | 'closing' | 'inflow' | 'outflow'; month: string }
   | { row: 'invoiced' | 'overdue' | 'planned'; month: string }
-  | { row: 'category'; category: CfCategory; month: string }
-  | { row: 'item'; category: CfCategory; itemKey: string; month: string }
+  | { row: 'category'; category: CfOutCategory; month: string }
+  | { row: 'item'; category: CfOutCategory; itemKey: string; month: string }
   // Repair 63
   | { row: 'required' | 'gap' | 'targetClosing' | 'saving'; month: string }
 
@@ -61,12 +61,13 @@ export default function CashflowTable({ result, includePrivate, includeOverdue, 
   /** Repair 63: monthly saving of the scenario by month ("הצג תרחיש חיסכון") */
   saving?: Map<string, number> | null
 }) {
-  const [open, setOpen] = useState<Set<CfCategory>>(new Set())
+  const [open, setOpen] = useState<Set<CfOutCategory>>(new Set())
   const months = result.months
-  const cats = CATEGORIES.filter((c) => includePrivate || c !== 'private')
-  const toggle = (c: CfCategory) => setOpen((p) => { const n = new Set(p); if (n.has(c)) n.delete(c); else n.add(c); return n })
+  // Repair 68: + "חיובי אשראי (בפועל)" (imported card settlements) when there are any — the categories keep their order
+  const cats: CfOutCategory[] = [...CATEGORIES.filter((c) => includePrivate || c !== 'private'), ...(result.items.some((i) => i.category === CARDS_CATEGORY) ? [CARDS_CATEGORY] : [])]
+  const toggle = (c: CfOutCategory) => setOpen((p) => { const n = new Set(p); if (n.has(c)) n.delete(c); else n.add(c); return n })
 
-  const itemsOf = (c: CfCategory) => {
+  const itemsOf = (c: CfOutCategory) => {
     // only rows that move money somewhere in the 12 months (inactive / zero rows add nothing)
     const keys = result.items.filter((i) => i.category === c)
     return keys.filter((i) => months.some((m) => m.out.some((l) => l.itemKey === i.itemKey)))
@@ -139,7 +140,7 @@ export default function CashflowTable({ result, includePrivate, includeOverdue, 
                     <button type="button" onClick={() => toggle(c)} className="inline-flex items-center gap-1 hover:text-purple-700 cursor-pointer"
                       aria-expanded={isOpen} data-testid={`cf-cat-toggle-${c}`}>
                       {isOpen ? <ChevronDown className="size-3.5" /> : <ChevronLeft className="size-3.5" />}
-                      {CATEGORY_LABEL[c]}
+                      {OUT_CATEGORY_LABEL[c]}
                       <span className="text-[11px] text-muted-foreground">({items.length})</span>
                     </button>
                   </Head>

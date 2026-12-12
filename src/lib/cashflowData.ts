@@ -10,6 +10,7 @@ import {
   RECOVER_DEFAULT, clampRecover, currentMonthTarget, planHorizon, recoverByMonth, requiredRevenuePlan, type CfScenarioItem,
 } from '@/lib/cashflowPlan'
 import { jerusalemYearMonth } from '@/lib/finance'
+import { cardSchedules, decToAgorot, upcomingSettlements, type FinCat, type FinMov } from '@/lib/financeMoney'
 import type { Profile } from '@/lib/types'
 
 export const CF_KEYS = {
@@ -18,6 +19,43 @@ export const CF_KEYS = {
   balances: ['cashflow', 'balances'] as const,
   sources: ['cashflow', 'sources'] as const,
   scenario: ['cashflow', 'scenario'] as const, // Repair 63
+  movements: ['cashflow', 'finance-movements'] as const, // Repair 68
+  finCategories: ['cashflow', 'finance-categories'] as const,
+  finSync: ['cashflow', 'finance-sync'] as const,
+}
+
+// ── Repair 68: imported bank + card movements (admin only by RLS) ──
+const MOV_COLS = 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency'
+/** Every movement (paged — PostgREST returns at most 1000 rows per request). */
+export async function fetchFinanceMovements(): Promise<FinMov[]> {
+  const out: FinMov[] = []
+  for (let from = 0; ; from += 1000) {
+    const rows = must(await supabase.from('finance_movements').select(MOV_COLS).order('charge_date').order('id').range(from, from + 999)) as (Omit<FinMov, 'amount' | 'original_amount'> & { amount: string; original_amount: string | null })[]
+    for (const r of rows) out.push({ ...r, amount: decToAgorot(r.amount), original_amount: r.original_amount == null ? null : decToAgorot(r.original_amount) })
+    if (rows.length < 1000) return out
+  }
+}
+export const useFinanceMovements = () => useQuery({ queryKey: CF_KEYS.movements, queryFn: fetchFinanceMovements })
+export const useFinanceCategories = () => useQuery({
+  queryKey: CF_KEYS.finCategories,
+  queryFn: async () => must(await supabase.from('finance_categories').select('id, name, savable, sort, hint').order('sort')) as FinCat[],
+})
+export type FinSyncState = { last_synced_at: string | null; lastRun: { finished_at: string | null; trigger: string; rows_inserted: number; errors: unknown[] } | null }
+export const useFinanceSyncState = () => useQuery({
+  queryKey: CF_KEYS.finSync,
+  queryFn: async (): Promise<FinSyncState> => {
+    const [st, run] = await Promise.all([
+      supabase.from('finance_sync_settings').select('last_synced_at').maybeSingle(),
+      supabase.from('finance_sync_runs').select('finished_at, trigger, rows_inserted, errors').order('started_at', { ascending: false }).limit(1),
+    ])
+    return { last_synced_at: (must(st) as { last_synced_at: string | null } | null)?.last_synced_at ?? null, lastRun: ((must(run) as FinSyncState['lastRun'][]) ?? [])[0] ?? null }
+  },
+})
+/** "לא משויך" → a category for one merchant (rule + every movement of that merchant; audited). */
+export async function assignMerchantCategory(merchant: string, categoryId: string): Promise<{ movements: number }> {
+  const r = await supabase.rpc('finance_assign_merchant', { p_merchant: merchant, p_category: categoryId })
+  if (r.error) throw new Error(r.error.message)
+  return r.data as { movements: number }
 }
 
 /** Repair 64: + recover_months (THE plan decision, 1–24) and its server-stamped recover_months_set_at */
@@ -137,14 +175,15 @@ export function usePlanBasis() {
   const sourcesQ = useCfSources()
   const profilesQ = useBonusProfiles()
   const bonusEventsQ = useBonusEvents()
-  const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ]
+  const movementsQ = useFinanceMovements() // Repair 68: card settlement rules + imported upcoming settlements
+  const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ, movementsQ]
   const loading = queries.some((q) => q.isLoading)
   const error = queries.find((q) => q.error)?.error ?? null
   const settings = settingsQ.data ?? null
   const recoverMonths = clampRecover(settings?.recover_months ?? RECOVER_DEFAULT)
   const horizon = planHorizon(recoverMonths)
   const input: CfInput | null = useMemo(() => {
-    if (!sourcesQ.data || !expensesQ.data || !balancesQ.data) return null
+    if (!sourcesQ.data || !expensesQ.data || !balancesQ.data || !movementsQ.data) return null
     const s = settings ?? DEFAULT_SETTINGS
     const profiles = (profilesQ.data ?? []).filter((p) => p.status !== 'inactive')
     // bonuses far enough for any decision (a bonus paid after the horizon is never placed — proven by the parity checks)
@@ -157,12 +196,14 @@ export function usePlanBasis() {
       serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])),
       // Repair 66: unbilled שירות משאבי אנוש hours → inflow of the next month (hoursForecast.ts)
       hours: sourcesQ.data.hours,
+      // Repair 68: a card-paid expense leaves the bank on its card's settlement date; imported settlements = actual totals
+      cards: { schedules: cardSchedules(movementsQ.data, today), settlements: upcomingSettlements(movementsQ.data, today) },
     }
-  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data])
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, movementsQ.data])
   const base = useMemo(() => (input ? buildCashflow({ ...input, horizon }) : null), [input, horizon])
   const plan = useMemo(() => (input ? requiredRevenuePlan({ ...input, horizon }, { recoverByMonth: recoverByMonth(today, recoverMonths) }) : null), [input, horizon, today, recoverMonths])
   const target = useMemo(() => (input && plan ? currentMonthTarget(input, plan, recoverMonths) : null), [input, plan, recoverMonths])
-  return { today, settings, recoverMonths, horizon, input, base, plan, target, loading, error, sources: sourcesQ.data ?? null }
+  return { today, settings, recoverMonths, horizon, input, base, plan, target, loading, error, sources: sourcesQ.data ?? null, movements: movementsQ.data ?? null }
 }
 
 // ── Repair 63: the savings scenario (a draft — never changes a real expense until "החל") ──

@@ -18,7 +18,7 @@ const money = (ag: number) => ILS0.format(Math.round(ag / 100))
 const dmy = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`
 const stamp = (ts: string) => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ts))
 
-export type PlanCellKind = 'opening' | 'inflow' | 'inflowRest' | 'outflow' | 'target' | 'closing' | 'closingPlan'
+export type PlanCellKind = 'opening' | 'inflow' | 'inflowRest' | 'outflow' | 'target' | 'closing' | 'closingPlan' | 'outflowBank' | 'outflowCard'
 export type PlanCellRef = { row: 'plan'; kind: PlanCellKind; col: number }
 
 // ── Block 1 ────────────────────────────────────────────────────────────────
@@ -42,7 +42,7 @@ function Num({ label, value, sub, tone, onClick, testid, children }: {
   )
 }
 
-export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced, inRestIncludesOverdue = true, pipeline, onPipeline, creditLimit }: {
+export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced, inRestIncludesOverdue = true, pipeline, onPipeline, creditLimit, outSplit }: {
   /** null = no bank balance was ever entered */
   balanceToday: number | null
   balanceAsOf: string | null
@@ -61,6 +61,8 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
   onPipeline?: () => void
   /** Repair 66: cashflow_settings.credit_limit_agorot — one quiet line "מסגרת · נותרו" under the balance */
   creditLimit?: number | string | null
+  /** Repair 68: "ייצא עוד החודש" = straight from the bank + card charges (each card + its charge date) */
+  outSplit?: { bank: number; card: number; cards: { label: string; date: string; amount: number }[] } | null
 }) {
   const credit = balanceToday == null ? null : creditLine(creditLimit, balanceToday)
   return (
@@ -80,7 +82,20 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
           </Num>
           <Num label={inRestIncludesOverdue ? "ייכנס עוד החודש (כולל באיחור)" : "ייכנס עוד החודש (לא כולל באיחור)"} value={inRest} testid="cf-now-in" onClick={() => onCell('inflowRest')}
             sub={inRestIncludesOverdue ? "בפירעון עד סוף החודש, באיחור וצפוי · כולל מע״מ" : "בפירעון עד סוף החודש וצפוי · כולל מע״מ"} />
-          <Num label="ייצא עוד החודש" value={outRest} testid="cf-now-out" onClick={() => onCell('outflow')} sub="מהיום ועד סוף החודש" />
+          <Num label="ייצא עוד החודש" value={outRest} testid="cf-now-out" onClick={() => onCell('outflow')} sub="מהיום ועד סוף החודש">
+            {outSplit && (
+              <span className="text-[11px] leading-tight text-muted-foreground" data-testid="cf-now-out-split" data-bank={outSplit.bank} data-card={outSplit.card}>
+                <button type="button" onClick={() => onCell('outflowBank')} data-testid="cf-now-out-bank" className="hover:text-purple-700 hover:underline cursor-pointer">
+                  מהבנק ישירות <span dir="ltr" className="tabular-nums">{money(outSplit.bank)}</span>
+                </button>
+                {' · '}
+                <button type="button" onClick={() => onCell('outflowCard')} data-testid="cf-now-out-card" className="text-right hover:text-purple-700 hover:underline cursor-pointer">
+                  חיובי אשראי <span dir="ltr" className="tabular-nums">{money(outSplit.card)}</span>
+                  {' '}({outSplit.cards.map((c) => `${c.label} ${dmy(c.date).slice(0, 5)} ${money(c.amount)}`).join(' · ')})
+                </button>
+              </span>
+            )}
+          </Num>
           <Num label="צפי לסוף החודש" value={endOfMonth} tone="bad" testid="cf-now-end" onClick={() => onCell('closing')} sub="לפי הצפי, בלי כסף חדש" />
         </div>
         {unplaced.count > 0 && (

@@ -53,6 +53,8 @@ export async function handleCallback(deps: OauthDeps, q: URLSearchParams): Promi
     connected_at: new Date(deps.now()).toISOString(),
     last_used_at: null,
     last_error: null,
+    // Repair 68: what Microsoft granted (the code exchange asks for SCOPE incl. Files.Read.All) — /cashflow reads it
+    granted_scopes: tokens.scope || null,
   })
   return error ? back('store') : back(null)
 }

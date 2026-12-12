@@ -25,6 +25,8 @@ const targets = {
   'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail'],
   // Repair 55: the public fill link builds the SAME month model (attendanceMonth) and the SAME month bonus (bonusMonth).
   'attendance-fill': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'attendance', 'attendanceMonth', 'bonus', 'bonusMonth'],
+  // Repair 68: the bank / card import runs the SAME parser as the local import
+  'finance-sync': ['financeImport'],
 }
 
 const rewrite = (src) =>
@@ -57,6 +59,8 @@ const sharedTargets = {
   'send-billing-email': ['tokenCrypto', 'msGraph'],
   // Repair 50
   'send-payment-reminder': ['tokenCrypto', 'msGraph'],
+  // Repair 68
+  'finance-sync': ['tokenCrypto', 'msGraph'],
 }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')

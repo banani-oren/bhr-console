@@ -46,6 +46,8 @@ const ENTITY_OPTIONS = [
   { value: 'cashflow_bank_balances', label: 'יתרות בנק (תזרים)' },
   { value: 'cashflow_settings', label: 'הגדרות תזרים' },
   { value: 'cashflow_scenario_items', label: 'תרחיש חיסכון (תזרים)' },
+  { value: 'finance_categories', label: 'קטגוריית הוצאות (תזרים)' }, // Repair 68
+  { value: 'finance_category_rules', label: 'כלל סיווג (תזרים)' },
 ]
 const ACTION_BADGE = {
   insert: { label: 'נוצר', cls: 'text-green-700 border-green-400' },

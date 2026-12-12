@@ -3,7 +3,11 @@
 // the RPC get_my_mail_connection(), which returns {connected, ms_upn, connected_at, last_error} and nothing else.
 import { supabase } from '@/lib/supabase'
 
-export type MailConnection = { connected: boolean; ms_upn: string | null; connected_at: string | null; last_error: string | null }
+export type MailConnection = {
+  connected: boolean; ms_upn: string | null; connected_at: string | null; last_error: string | null
+  /** Repair 68: the scopes granted at the last connect; files_ok = Files.Read.All granted (bank/card sync) */
+  granted_scopes?: string | null; files_ok?: boolean
+}
 export type CallResult<T> = { ok: true; data: T } | { ok: false; code: string; error: string }
 
 const NETWORK = 'לא התקבלה תשובה מהשרת — בדוק את החיבור ונסה שוב'
@@ -82,3 +86,7 @@ export const sendPaymentReminder = (body: {
   body: string
   level: 1 | 2
 }) => callFn<ReminderSendResult>('send-payment-reminder', body, 120000)
+
+/** Repair 68: syncs the bank + card exports from the SharePoint FINANCE folder (finance-sync; read-only on Microsoft). */
+export type FinanceSyncResult = { run_id: string; files_seen: number; files_changed: number; rows_inserted: number; balance_inserted: string | null; errors: string[] }
+export const syncFinance = () => callFn<FinanceSyncResult>('finance-sync', { action: 'sync' }, 140000)

@@ -23,6 +23,11 @@
 //    "Collected in M": past months = actual payments (payment_date in M) × (1 + VAT); the current month = actual payments
 //    so far + the inflows still expected this month; future months = the forecast inflows.
 //  • Closing = opening + inflows − outflows; red when negative; low-balance warning when closing < next month's outflows.
+//  • Repair 68 (Oren 12/12/2026, "יורד באשראי, לא מחשבון הבנק"): with `cards` given, an expense paid by card leaves the
+//    BANK on that card's next settlement date after the purchase (day + cut-off measured from the imported card files).
+//    A settlement already imported (charge date after today) enters as ONE line with its actual total, and every card
+//    expense occurrence that is already inside it (same card + charge date, merchant pattern + amount ± tolerance) is
+//    not counted again. Input VAT keeps the purchase date. Without `cards` the output is byte-identical to Repair 67.
 import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
 import { isFallenDeal, isOpenRecruitment, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
 import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
@@ -72,6 +77,11 @@ export type CfExpense = {
   active: boolean
   /** Repair 63: optional group of a subscription ("ai", "telecom" …) — the "כפילות אפשרית" insight */
   tag?: string | null
+  /** Repair 68: 'card' = charged on a card (`card_ref` = 'max:8425' …) and leaves the bank on the card's settlement date */
+  payment_method?: 'bank' | 'card' | null
+  card_ref?: string | null
+  /** Repair 68: lower-case substring of the card row's description that identifies this expense */
+  match_pattern?: string | null
 }
 export type CfSettings = {
   vat_rate_bp: number
@@ -127,6 +137,23 @@ export type CfClient = { id: string; name: string; payment_terms: string | null;
 /** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
 export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
 
+/** Repair 68: a card's settlement rule, measured from the imported files (financeMoney.cardSchedules). */
+export type CfCardSchedule = { card: string; label: string; day: number; lagDays: number }
+/** Repair 68: a settlement already imported (every row of that card + charge date, balance rows included). */
+export type CfCardSettlement = {
+  card: string
+  label: string
+  charge_date: string
+  total: number
+  rows: { description: string; amount: number }[]
+}
+export type CfCards = { schedules: CfCardSchedule[]; settlements: CfCardSettlement[] }
+/** Line category of a known card settlement (an outflow group only — never an expense category in the DB). */
+export const CARDS_CATEGORY = 'cards' as const
+export const OUT_CATEGORIES = [...CATEGORIES, CARDS_CATEGORY] as const
+export type CfOutCategory = (typeof OUT_CATEGORIES)[number]
+export const OUT_CATEGORY_LABEL: Record<CfOutCategory, string> = { ...CATEGORY_LABEL, cards: 'חיובי אשראי (בפועל)' }
+
 // ── output types ────────────────────────────────────────────────────────────
 export type CfLineKind = 'invoiced' | 'overdue' | 'planned' | 'collected' | 'expense' | 'bonus' | 'vat' | 'advance' | 'target' | 'pipeline'
 export type CfLine = {
@@ -144,8 +171,8 @@ export type CfLine = {
   dealId?: string | null
   clientId?: string | null
   invoice?: string | null
-  /** outflow group: an expense category (bonus → payroll, VAT / מקדמות → taxes) */
-  category?: CfCategory
+  /** outflow group: an expense category (bonus → payroll, VAT / מקדמות → taxes); Repair 68: 'cards' = a known card settlement */
+  category?: CfOutCategory
   /** the row an outflow line belongs to inside its category (expense id, 'bonus:<name>', 'vat', 'advance') */
   itemKey?: string
   flag?: string | null
@@ -153,6 +180,10 @@ export type CfLine = {
   vatIncluded?: boolean
   /** the work month a tax / bonus line is computed from */
   forMonth?: string
+  /** Repair 68: the outflow goes through a card ('max:8425' …) — it leaves the bank on the settlement date */
+  card?: string | null
+  /** Repair 68: card lines — the day of the purchase (the expense's own day) */
+  boughtOn?: string | null
 }
 export type CfMonth = {
   key: string
@@ -189,7 +220,7 @@ export type CfResult = {
    */
   pipeline: CfLine[]
   /** item rows of each category: itemKey → label (ordered as first seen; expenses in table order) */
-  items: { category: CfCategory; itemKey: string; label: string; reviewNote?: string | null; expenseId?: string }[]
+  items: { category: CfOutCategory; itemKey: string; label: string; reviewNote?: string | null; expenseId?: string }[]
 }
 
 // ── month / date helpers (string math only) ────────────────────────────────
@@ -318,6 +349,11 @@ export type CfInput = {
    * on the 5th, as "צפי" lines (kind planned, the "כולל צפי" toggle). Absent → the Repair 65 output, byte-identical.
    */
   hours?: HoursRow[]
+  /**
+   * Repair 68: card settlement rules + the settlements already imported. Absent → card-paid expenses stay on their own day
+   * (the Repair 67 output, byte-identical).
+   */
+  cards?: CfCards
 }
 
 /** Repair 65: the advance (מקדמה) state of a deal, from its own events (description contains "מקדמה"). */
@@ -350,6 +386,26 @@ export function plannedPaymentDate(billingDate: string, paymentTerms: string | n
   const due = spec ? calculateTaxInvoiceDate(invoiceOn, spec) : null
   return { date: due ?? invoiceOn, due }
 }
+
+/** YYYY-MM-DD + n days. */
+const plusDays = (iso: string, n: number) => {
+  const d = new Date(Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10)) + n))
+  return d.toISOString().slice(0, 10)
+}
+/** Repair 68: the first settlement date of a card on or after purchase + lagDays (a day past a month's end = its last day). */
+export function nextSettlementDate(s: Pick<CfCardSchedule, 'day' | 'lagDays'>, purchase: string): string {
+  const earliest = plusDays(purchase, Math.max(0, s.lagDays))
+  let ym = earliest.slice(0, 7)
+  for (let k = 0; k < 3; k++) {
+    const d = dateIn(ym, s.day)
+    if (d >= earliest) return d
+    ym = addMonths(ym, 1)
+  }
+  return dateIn(ym, s.day)
+}
+/** Repair 68: does a settlement row carry this expense occurrence? merchant pattern + amount within max(₪5, 30%). */
+export const cardRowMatches = (row: { description: string; amount: number }, pattern: string, amount: number) =>
+  row.description.toLowerCase().includes(pattern.toLowerCase()) && Math.abs(row.amount - amount) <= Math.max(500, Math.round(amount * 0.3))
 
 export function buildCashflow(input: CfInput): CfResult {
   const { today, settings, events, deals, clients, bonuses } = input
@@ -479,7 +535,43 @@ export function buildCashflow(input: CfInput): CfResult {
       })
     }
   }
-  const inputVatOf = (ym: string) => expLines.filter((l) => inMonth(l, ym) && l.vatIncluded).reduce((s, l) => s + vatInside(l.amount, vat), 0)
+  // input VAT follows the PURCHASE date (Repair 68 moves only the bank date of card lines) → computed before the move
+  const vatLines = expLines.slice()
+  const inputVatOf = (ym: string) => vatLines.filter((l) => inMonth(l, ym) && l.vatIncluded).reduce((s, l) => s + vatInside(l.amount, vat), 0)
+
+  // ── Repair 68: card-paid expenses leave the bank on the card's settlement date; known settlements = actual totals ──
+  if (input.cards) {
+    const sched = new Map(input.cards.schedules.map((c) => [c.card, c]))
+    const known = input.cards.settlements.filter((st) => st.charge_date > today && st.charge_date.slice(0, 7) <= lastYm)
+    const knownAt = new Map(known.map((st) => [`${st.card}|${st.charge_date}`, { st, used: new Set<number>() }]))
+    const byId = new Map(exps.map((e) => [e.id, e]))
+    const moved: CfLine[] = []
+    for (const l of expLines) {
+      const e = byId.get(l.itemKey ?? '')
+      const sc = e && e.payment_method === 'card' && e.card_ref ? sched.get(e.card_ref) : undefined
+      if (!e || !sc) { moved.push(l); continue }
+      const bankDate = nextSettlementDate(sc, l.date)
+      const k = knownAt.get(`${sc.card}|${bankDate}`)
+      if (k && e.match_pattern) {
+        const idx = k.st.rows.findIndex((r, i) => !k.used.has(i) && cardRowMatches(r, e.match_pattern!, l.amount))
+        if (idx >= 0) { k.used.add(idx); continue } // already inside the imported settlement total — never both
+      }
+      if (bankDate.slice(0, 7) > lastYm) continue
+      moved.push({ ...l, id: `${l.id}:card`, date: bankDate, card: sc.card, boughtOn: l.date,
+        desc: [l.desc, `באשראי ${sc.label} · נרכש ${dmy(l.date)} · יורד מהבנק ${dmy(bankDate)}`].filter(Boolean).join(' · ') })
+    }
+    for (const { st } of knownAt.values()) {
+      const key = `card:${st.card}`
+      if (!items.some((i) => i.itemKey === key)) items.push({ category: CARDS_CATEGORY, itemKey: key, label: `חיוב ${st.label}` })
+      moved.push({
+        id: `cardsettle:${st.card}:${st.charge_date}`, kind: 'expense', date: st.charge_date, amount: st.total,
+        label: `חיוב ${st.label} ${dmy(st.charge_date).slice(0, 5)}`,
+        desc: `החיוב שנקלט מקובץ הכרטיס · ${st.rows.length} עסקאות`, category: CARDS_CATEGORY, itemKey: key, card: st.card,
+      })
+    }
+    expLines.length = 0
+    expLines.push(...moved)
+  }
 
   // ── bonus payments (work month W → salary day of W+1) ──
   const bonusLines: CfLine[] = []

@@ -144,6 +144,19 @@ export const AUDIT_FIELD_LABELS: Record<string, string> = {
   action: 'פעולה בתרחיש',
   from_month: 'מחודש',
   new_amount_agorot: 'סכום בתרחיש',
+  // bank / card movements (Repair 68)
+  payment_method: 'אמצעי תשלום',
+  card_ref: 'כרטיס',
+  match_pattern: 'זיהוי בתנועות',
+  savable: 'ניתן לשפר',
+  sort: 'סדר',
+  hint: 'הסבר',
+  pattern: 'תבנית',
+  match_field: 'שדה התאמה',
+  source: 'מקור',
+  from_date: 'מתאריך',
+  category_id: 'קטגוריה',
+  priority: 'עדיפות',
 }
 
 const MONEY_KEYS = new Set([
@@ -202,6 +215,8 @@ export const ENTITY_LABEL: Record<string, string> = {
   cashflow_bank_balances: 'יתרת בנק (תזרים)',
   cashflow_settings: 'הגדרות תזרים',
   cashflow_scenario_items: 'תרחיש חיסכון (תזרים)', // Repair 63
+  finance_categories: 'קטגוריית הוצאות (תזרים)', // Repair 68
+  finance_category_rules: 'כלל סיווג (תזרים)',
 }
 
 /** Key fields of an insert/delete snapshot, for the collapsed "הצג פרטים" view. */
