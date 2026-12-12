@@ -30,7 +30,7 @@ const targets = {
   // Repair 69
   'paperless-expenses': ['paperlessExpenses'],
   // Repair 70: the SAME matcher as the tab + the mail rules (search, scoring, working hours, texts)
-  'invoice-mail-search': ['expenseMatch', 'invoiceMail', 'movementEvidence'], // Repair 71: owner withdrawals (B1) are not "missing" in the mails either
+  'invoice-mail-search': ['expenseMatch', 'invoiceMail', 'movementEvidence', 'paperlessFeedback'], // Repair 73: attachment classifier + Paperless notifications // Repair 71: owner withdrawals (B1) are not "missing" in the mails either
   // Repair 72: the note check runs the SAME verification as the unit tests + the SAME matcher as the tab
   'recon-note-check': ['expenseMatch', 'movementEvidence', 'noteChecks'],
 }

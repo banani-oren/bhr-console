@@ -6,6 +6,7 @@
 //   draft_idit    C: a DRAFT in Oren's Outlook Drafts (never sent by the console) + the "סיכום לעידית" PDF
 //   send_missing  D: ONE message to oren@banani-hr.com with what was NOT found (Sun–Thu 09:00–17:00, else queued)
 //   status        the month's summary
+//   feedback      Repair 73: read Paperless's answers (notifications@paperless.tax, READ-ONLY) → invoice_forwards.result
 // Every log row is stamped with deps.now() (the guards compare against the same clock).
 // Cron (shared secret, no user): tick = dispatch the queue + advance the monthly run (E): sync → search → notify.
 // Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
@@ -19,7 +20,11 @@ import {
 } from './lib/invoiceMail.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshMailRwTokens, type Fetch, type MsCfg } from './lib/msGraph.ts'
-import { attachmentNames, createDraft, forwardMessage, GraphError, searchMessages, sendToSelf } from './lib/msMail.ts'
+import { attachmentMeta, attachmentNames, createDraft, forwardMessage, GraphError, messageBody, searchMessages, sendToSelf, sentTo } from './lib/msMail.ts'
+import {
+  classifyAttachment, correlate, documentStatus, htmlToText, invoiceLink, parseNotification, priorForward, PAPERLESS_NOTIFY_FROM,
+  type FwdRow, type NotifyMsg, type SentMessage,
+} from './lib/paperlessFeedback.ts'
 
 // deno-lint-ignore no-explicit-any
 type Sb = any
@@ -97,7 +102,10 @@ const toItem = (m: Mov): MailItem => ({
 })
 const vatIn = (x: number, bp: number) => Math.round((x * bp) / (10000 + bp))
 
-type Cand = { movement_id: string; status: 'found' | 'not_found'; score: number; message_id: string | null; sender: string | null; sender_name: string | null; subject: string | null; received_at: string | null; attachment_names: string[]; web_link: string | null; searched_at: string }
+type Cand = { movement_id: string; status: 'found' | 'not_found'; score: number; message_id: string | null; sender: string | null; sender_name: string | null; subject: string | null; received_at: string | null; attachment_names: string[]; web_link: string | null; searched_at: string
+  doc_kind?: 'document' | 'no_document' | null; prior_forward_at?: string | null } // Repair 73
+/** Repair 73: a found message Paperless can read and Oren never sent there before = forwardable */
+const forwardable = (c: Cand | undefined) => !!c && c.status === 'found' && c.doc_kind !== 'no_document' && !c.prior_forward_at
 type Fwd = { movement_id: string; message_id: string; graph_status: string; created_at: string }
 
 /** missing charges of the month + their candidate / forward state */
@@ -111,15 +119,20 @@ export async function monthState(admin: Sb, month: string, recon?: Recon) {
   const candOf = new Map(cands.map((c) => [c.movement_id, c]))
   const sentFwd = new Map<string, Fwd>()
   for (const f of fwds) if (f.graph_status === 'sent') sentFwd.set(f.movement_id, f)
-  const found = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status === 'found')
+  const found = missing.filter((m) => !sentFwd.has(m.id) && forwardable(candOf.get(m.id)))
   const forwarded = missing.filter((m) => sentFwd.has(m.id))
-  const notFound = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status !== 'found')
+  // Repair 73: found in the mail but nothing Paperless can read → still "not found" for the lists (download it from the site);
+  // already sent to the Paperless inbox by Oren → neither found nor not found
+  const already = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status === 'found' && !!candOf.get(m.id)?.prior_forward_at)
+  const noDoc = missing.filter((m) => !sentFwd.has(m.id) && candOf.get(m.id)?.status === 'found' && !candOf.get(m.id)?.prior_forward_at && candOf.get(m.id)?.doc_kind === 'no_document')
+  const notFound = missing.filter((m) => !sentFwd.has(m.id) && !forwardable(candOf.get(m.id)) && !already.includes(m))
   const sum = (a: Mov[]) => a.reduce((s, m) => s + m.amount, 0)
   return {
-    r, mo, missing, candOf, sentFwd, found, forwarded, notFound,
+    r, mo, missing, candOf, sentFwd, found, forwarded, notFound, already, noDoc,
     summary: {
       month, missing: { count: missing.length, amount: sum(missing) }, found: { count: found.length, amount: sum(found) },
       forwarded: { count: forwarded.length, amount: sum(forwarded) }, notFound: { count: notFound.length, amount: sum(notFound) },
+      noDocument: { count: noDoc.length, amount: sum(noDoc) }, alreadyForwarded: { count: already.length, amount: sum(already) }, // Repair 73
       searched: missing.filter((m) => candOf.has(m.id)).length,
       vatAtRisk: mo.vatAtRisk, vatNotFound: vatIn(sum(notFound), r.vatBp), vatAfterForward: vatIn(sum(missing) - sum(forwarded), r.vatBp),
     },
@@ -161,6 +174,7 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
   const groups = new Map<string, Mov[]>()
   for (const m of todo) groups.set(m.merchant_norm, [...(groups.get(m.merchant_norm) ?? []), m])
   let partial = false, searchedGroups = 0
+  const sent = new SentCache(deps.admin) // Repair 73: what Oren already sent to the Paperless inbox (read lazily, once per run)
   for (const [merchant, ms] of [...groups].sort((x, y) => y[1].reduce((s, m) => s + m.amount, 0) - x[1].reduce((s, m) => s + m.amount, 0))) {
     // resume: a group searched in the last 2 hours is skipped (unless fresh)
     if (!opts.fresh && ms.every((m) => { const c = st.candOf.get(m.id); return c && now.getTime() - Date.parse(c.searched_at) < RESEARCH_MS })) continue
@@ -204,9 +218,11 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
       if (h && p.score >= FOUND_SCORE) must(await deps.admin.from('invoice_candidates').update({ status: 'not_found', message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: deps.now().toISOString() }).eq('movement_id', h.movement_id).eq('message_id', h.message_id))
     }
     const at = deps.now().toISOString()
+    const extra = new Map<string, Record<string, unknown>>()
+    for (const p of picks) if (p.msg && p.score >= FOUND_SCORE) extra.set(p.itemId, await readability(deps, a.token, p.msg, terms.domains, sent))
     const rows = picks.map((p) => p.msg && p.score >= FOUND_SCORE
-      ? { movement_id: p.itemId, month, run_id: opts.runId, status: 'found', score: p.score, message_id: p.msg.id, sender: p.msg.fromAddress, sender_name: p.msg.fromName, subject: p.msg.subject.slice(0, 500), received_at: p.msg.receivedAt || null, attachment_names: p.msg.attachmentNames.slice(0, 10), web_link: p.msg.webLink ?? null, searched_at: at }
-      : { movement_id: p.itemId, month, run_id: opts.runId, status: 'not_found', score: p.score, message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: at })
+      ? { movement_id: p.itemId, month, run_id: opts.runId, status: 'found', score: p.score, message_id: p.msg.id, sender: p.msg.fromAddress, sender_name: p.msg.fromName, subject: p.msg.subject.slice(0, 500), received_at: p.msg.receivedAt || null, attachment_names: p.msg.attachmentNames.slice(0, 10), web_link: p.msg.webLink ?? null, searched_at: at, ...extra.get(p.itemId) }
+      : { movement_id: p.itemId, month, run_id: opts.runId, status: 'not_found', score: p.score, message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: at, ...NO_EXTRA })
     must(await deps.admin.from('invoice_candidates').upsert(rows, { onConflict: 'movement_id' }))
     searchedGroups++
   }
@@ -241,8 +257,9 @@ export async function searchOne(deps: Deps, body: Record<string, unknown>): Prom
   const pick = pickBest([item], terms, msgs.filter((x) => !fwd.has(x.id)), 1800)[0]
   const at = deps.now().toISOString()
   const found = !!pick?.msg && pick.score >= FOUND_SCORE
+  const extra = found ? await readability(deps, a.token, pick.msg!, terms.domains, new SentCache(deps.admin)) : {} // Repair 73
   const row = found
-    ? { movement_id: id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: pick.msg!.id, sender: pick.msg!.fromAddress, sender_name: pick.msg!.fromName, subject: pick.msg!.subject.slice(0, 500), received_at: pick.msg!.receivedAt || null, attachment_names: pick.msg!.attachmentNames.slice(0, 10), web_link: pick.msg!.webLink ?? null, searched_at: at }
+    ? { movement_id: id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: pick.msg!.id, sender: pick.msg!.fromAddress, sender_name: pick.msg!.fromName, subject: pick.msg!.subject.slice(0, 500), received_at: pick.msg!.receivedAt || null, attachment_names: pick.msg!.attachmentNames.slice(0, 10), web_link: pick.msg!.webLink ?? null, searched_at: at, ...extra }
     : null
   // a found message is stored like the monthly search (references only); a not-found result never overwrites an earlier "found"
   if (row) must(await deps.admin.from('invoice_candidates').upsert(row, { onConflict: 'movement_id' }))
@@ -281,7 +298,7 @@ async function deliver(deps: Deps, row: { id: string; subject: string; html: str
 }
 export async function sendMissing(deps: Deps, month: string): Promise<HandlerResult> {
   const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
-  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'missing_list').gte('created_at', since).limit(1)
+  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'missing_list').gte('created_at', since).lte('created_at', deps.now().toISOString()).limit(1)
   if (recent && recent.length) return fail('too_soon', 'רשימת חוסרים נשלחה זה עתה — המתן רגע לפני שליחה נוספת')
   const b = await buildMissing(deps, month)
   const now = deps.now()
@@ -309,11 +326,12 @@ async function forward(deps: Deps, body: Record<string, unknown>): Promise<Handl
   const to = String(settings?.paperless_inbox ?? '')
   if (!PAPERLESS_INBOX_RE.test(to)) return fail('bad_inbox', 'כתובת תיבת ההוצאות של פייפרלס אינה תקינה')
   const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
-  const { data: recent } = await deps.admin.from('invoice_forwards').select('id').gte('created_at', since).limit(1)
+  // (≤ now too: a row "from the future" of the clock — QA's mock clock vs real rows — is not a double click)
+  const { data: recent } = await deps.admin.from('invoice_forwards').select('id').gte('created_at', since).lte('created_at', deps.now().toISOString()).limit(1)
   if (recent && recent.length) return fail('too_soon', 'הועברו חשבוניות זה עתה — המתן רגע לפני העברה נוספת')
   // re-check every item on the server: still missing, a found candidate, never forwarded successfully
-  const { data: cands } = await deps.admin.from('invoice_candidates').select('movement_id, month, status, message_id, subject').in('movement_id', ids)
-  const candOf = new Map((cands ?? []).map((c: { movement_id: string }) => [c.movement_id, c])) as Map<string, { movement_id: string; month: string; status: string; message_id: string | null; subject: string | null }>
+  const { data: cands } = await deps.admin.from('invoice_candidates').select('movement_id, month, status, message_id, subject, attachment_names, doc_kind, prior_forward_at').in('movement_id', ids)
+  const candOf = new Map((cands ?? []).map((c: { movement_id: string }) => [c.movement_id, c])) as Map<string, { movement_id: string; month: string; status: string; message_id: string | null; subject: string | null; attachment_names: string[] | null; doc_kind: string | null; prior_forward_at: string | null }>
   const months = [...new Set([...candOf.values()].map((c) => c.month))]
   const recon = await loadRecon(deps.admin)
   const stillMissing = new Set<string>()
@@ -324,6 +342,9 @@ async function forward(deps: Deps, body: Record<string, unknown>): Promise<Handl
     const c = candOf.get(id)
     if (!c || c.status !== 'found' || !c.message_id) return fail('not_found', 'לאחת השורות אין חשבונית שנמצאה במייל')
     if (done.has(id)) return fail('already_forwarded', 'אחת החשבוניות כבר הועברה לפייפרלס')
+    // Repair 73: never forward what Paperless cannot read, nor what Oren already sent there himself
+    if (c.doc_kind === 'no_document') return fail('no_document', 'באחד המיילים החשבונית לא מצורפת — יש להוריד אותה מאתר הספק')
+    if (c.prior_forward_at) return fail('prior_forward', 'אחד המיילים כבר הועבר לפייפרלס בעבר')
     if (!stillMissing.has(id)) return fail('not_missing', 'אחד החיובים כבר אינו "חסרה חשבונית" — רענן את המסך')
   }
   const a = await access(deps)
@@ -336,11 +357,107 @@ async function forward(deps: Deps, body: Record<string, unknown>): Promise<Handl
       const r = await forwardMessage(deps.f, a.token, c.message_id!, to)
       if (!r.ok) graphStatus = `failed:${r.status}`
     } catch { graphStatus = 'failed:network' }
-    await deps.admin.from('invoice_forwards').insert({ movement_id: id, message_id: c.message_id, to_address: to, subject: c.subject, graph_status: graphStatus, created_by: deps.userId, created_at: deps.now().toISOString() })
+    await deps.admin.from('invoice_forwards').insert({ movement_id: id, message_id: c.message_id, to_address: to, subject: c.subject, graph_status: graphStatus, created_by: deps.userId, created_at: deps.now().toISOString(),
+      attachment_names: (c.attachment_names ?? []).slice(0, 10), result: graphStatus === 'sent' ? 'pending' : null }) // Repair 73
     results.push({ movement_id: id, ok: graphStatus === 'sent', status: graphStatus })
   }
   const sent = results.filter((r) => r.ok).length
   return ok({ sent, failed: results.length - sent, results })
+}
+
+// ── Repair 73 A: can Paperless read the found message, and was it already sent there? (READ-ONLY on the mailbox) ──
+const NO_EXTRA = { attachments: [], doc_kind: null, supplier_link: null, prior_forward_at: null, prior_forward_subject: null }
+/** the Paperless inbox's Sent Items (once per run) + attachment metadata of a sent message (cached, ≤ 20 per run) */
+class SentCache {
+  private list: SentMessage[] | null = null
+  private inbox: string | null = null
+  private metaCalls = 0
+  constructor(private admin: Sb) {}
+  async inboxAddr() {
+    if (this.inbox == null) { const { data } = await this.admin.from('invoice_mail_settings').select('paperless_inbox').limit(1).maybeSingle(); this.inbox = String(data?.paperless_inbox ?? '').toLowerCase() }
+    return this.inbox
+  }
+  async sent(f: Fetch, token: string): Promise<SentMessage[]> {
+    if (this.list) return this.list
+    const inbox = await this.inboxAddr()
+    try { this.list = PAPERLESS_INBOX_RE.test(inbox) ? (await sentTo(f, token, inbox)).filter((m) => (m.toAddresses ?? []).includes(inbox)).map((m) => ({ id: m.id, subject: m.subject, sentAt: m.sentAt, conversationId: m.conversationId ?? null, toAddresses: m.toAddresses, hasAttachments: m.hasAttachments } as SentMessage & { hasAttachments: boolean })) : [] }
+    catch { this.list = [] } // best effort: the check never fails the search
+    return this.list
+  }
+  async withAttachments(f: Fetch, token: string, around: string): Promise<SentMessage[]> {
+    const list = await this.sent(f, token)
+    const t = Date.parse(around)
+    for (const s of list as (SentMessage & { hasAttachments?: boolean })[]) {
+      if (s.attachments || !s.hasAttachments || this.metaCalls >= 20) continue
+      if (Math.abs(Date.parse(s.sentAt) - t) > 60 * 86400000) continue
+      this.metaCalls++
+      s.attachments = await attachmentMeta(f, token, s.id).catch(() => [])
+    }
+    return list
+  }
+}
+async function readability(deps: Deps, token: string, msg: MailMessage, domains: string[], sent: SentCache): Promise<Record<string, unknown>> {
+  const meta = await attachmentMeta(deps.f, token, msg.id).catch(() => [])
+  const atts = meta.map((m) => ({ ...m, kind: classifyAttachment(m) }))
+  const doc_kind = meta.length ? documentStatus(meta) : (msg.attachmentNames.length ? 'document' : 'no_document')
+  let supplier_link: string | null = null
+  if (doc_kind === 'no_document') {
+    const b = await messageBody(deps.f, token, msg.id).catch(() => null)
+    if (b) supplier_link = invoiceLink(b.html, domains, msg.fromAddress)
+  }
+  const inbox = await sent.inboxAddr()
+  const list = await sent.withAttachments(deps.f, token, msg.receivedAt)
+  const prior = priorForward({ id: msg.id, subject: msg.subject, receivedAt: msg.receivedAt, conversationId: msg.conversationId ?? null, attachments: meta, toAddresses: msg.toAddresses ?? [] }, list, inbox)
+  return { attachments: atts.slice(0, 15), doc_kind, supplier_link, prior_forward_at: prior?.at || null, prior_forward_subject: prior?.subject?.slice(0, 500) ?? null }
+}
+
+// ── Repair 73 B: Paperless's answers (notifications@paperless.tax) → invoice_forwards.result. READ-ONLY on the mailbox ──
+const FEEDBACK_DAYS = 7
+export async function checkFeedback(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const preview = body.preview === true // QA / Part C: return the parsed notifications, write nothing
+  const since = new Date(deps.now().getTime() - FEEDBACK_DAYS * 86400000).toISOString()
+  const pend = must(await deps.admin.from('invoice_forwards').select('id, movement_id, created_at, attachment_names, result, notification_id, subject').eq('graph_status', 'sent').eq('result', 'pending').gte('created_at', since).order('created_at')) as (FwdRow & { movement_id: string; subject: string | null })[]
+  if (!pend.length && !preview) return ok({ pending: 0, updated: 0, results: [] })
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  const from = (pend[0]?.created_at ?? since).slice(0, 10)
+  const dayBefore = new Date(Date.parse(`${from}T00:00:00Z`) - 86400000).toISOString().slice(0, 10)
+  let msgs: MailMessage[]
+  try { msgs = await searchMessages(deps.f, a.token, `from:${PAPERLESS_NOTIFY_FROM} AND received>=${dayBefore}`, 50) } catch (e) {
+    if (e instanceof GraphError && e.code === 'graph_forbidden') return fail('needs_consent', MSG.consent)
+    if (e instanceof GraphError && e.code === 'throttled') return fail('busy', MSG.busy)
+    return fail('ms_unavailable', 'לא ניתן לקרוא את תשובות פייפרלס כרגע — נסה שוב בעוד רגע')
+  }
+  msgs = msgs.filter((m) => m.fromAddress.toLowerCase() === PAPERLESS_NOTIFY_FROM)
+  const usedRows = msgs.length ? must(await deps.admin.from('invoice_forwards').select('notification_id').in('notification_id', msgs.map((m) => m.id))) as { notification_id: string }[] : []
+  const used = new Set(usedRows.map((u) => u.notification_id))
+  const notes: (NotifyMsg & { subject: string; text: string })[] = []
+  for (const m of msgs) {
+    if (used.has(m.id) && !preview) continue
+    const b = await messageBody(deps.f, a.token, m.id).catch(() => null)
+    const text = b ? htmlToText(b.html) : m.bodyPreview
+    notes.push({ id: m.id, receivedAt: m.receivedAt, parsed: parseNotification(m.subject, text), subject: m.subject, text })
+  }
+  const map = correlate(pend, notes)
+  if (preview) {
+    return ok({ pending: pend.length, notifications: notes.map((n) => ({ id: n.id, received_at: n.receivedAt, subject: n.subject, text: n.text.slice(0, 1500), parsed: n.parsed, used: used.has(n.id) })),
+      correlation: [...map].map(([fid, n]) => ({ forward_id: fid, notification_id: n.id, kind: n.parsed.kind })) })
+  }
+  const results: { forward_id: string; movement_id: string; result: string }[] = []
+  for (const f of pend) {
+    const n = map.get(f.id)
+    if (!n) continue
+    const full = notes.find((x) => x.id === n.id)!
+    // conditional: a second poller never overwrites a result already set
+    const upd = must(await deps.admin.from('invoice_forwards').update({ result: n.parsed.kind, result_at: deps.now().toISOString(), notification_id: n.id, notification_subject: full.subject.slice(0, 300), result_detail: { count: n.parsed.count, files: n.parsed.files.slice(0, 20), received_at: n.receivedAt } })
+      .eq('id', f.id).eq('result', 'pending').select('id')) as unknown[]
+    if (upd.length) results.push({ forward_id: f.id, movement_id: f.movement_id, result: n.parsed.kind })
+  }
+  const ingested = results.filter((r) => r.result === 'ingested').length
+  // a newly ingested document → one Paperless sync (cron path only; the browser asks for it itself — the sync refuses while one runs)
+  let sync: unknown = null
+  if (ingested && deps.trigger === 'cron' && deps.callFn) sync = await deps.callFn('paperless-expenses', { action: 'sync' }).catch(() => ({ ok: false }))
+  return ok({ pending: pend.length - results.length, updated: results.length, ingested, results, sync })
 }
 
 // ── C: עידית ──
@@ -379,7 +496,7 @@ async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<Han
   try { pdf = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)) } catch { return fail('bad_pdf', 'קובץ הסיכום אינו תקין') }
   if (!isPdf(pdf) || pdf.length > MAX_PDF) return fail('bad_pdf', 'קובץ הסיכום אינו PDF תקין או גדול מדי')
   const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
-  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'idit_draft').gte('created_at', since).limit(1)
+  const { data: recent } = await deps.admin.from('invoice_mail_outbox').select('id').eq('kind', 'idit_draft').gte('created_at', since).lte('created_at', deps.now().toISOString()).limit(1)
   if (recent && recent.length) return fail('too_soon', 'טיוטה נוצרה זה עתה — המתן רגע לפני יצירה נוספת')
 
   const st = await monthState(deps.admin, month)
@@ -509,7 +626,9 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     if (action !== 'tick') return { status: 403, json: { ok: false, error: 'forbidden' } }
     const queue = await dispatchQueue(deps)
     const monthly = await advanceMonthly(deps, t0)
-    return ok({ queue, monthly })
+    // Repair 73: "again on the next sync" — Paperless's answers to forwards still pending (cheap: nothing to do → no Graph call)
+    const feedback = await checkFeedback(deps, {}).then((r) => r.json).catch(() => ({ ok: false }))
+    return ok({ queue, monthly, feedback })
   }
   if (action === 'tick') return { status: 403, json: { ok: false, error: 'forbidden' } }
   const month = String(body.month ?? '')
@@ -533,6 +652,7 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
       return ok({ partial: s.partial, summary: s.st.summary })
     }
     case 'search_one': return await searchOne(deps, body) // Repair 72
+    case 'feedback': return await checkFeedback(deps, body) // Repair 73
     case 'forward': return await forward(deps, body)
     case 'find_idit': return await findIdit(deps)
     case 'set_idit': return await setIdit(deps, body)

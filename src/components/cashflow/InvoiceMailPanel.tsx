@@ -4,10 +4,14 @@
 //   • "הכן מייל לעידית" → (first time: confirm her address) → a DRAFT in Oren's Outlook Drafts with the PDF; nothing is sent
 //   • "שלח לי רשימת חוסרים" → ONE message to oren@banani-hr.com (Sun–Thu 09:00–17:00, else queued)
 //   • banner when the Microsoft connection expired (monthly run / connection error)
+// Repair 73 (additive): only what Paperless can read is offered for forwarding — "נמצא מייל, אבל החשבונית לא מצורפת"
+//   (+ "פתח באתר הספק") and "כבר הועבר לפייפרלס ב-…" are listed apart; after a forward the panel asks once a minute for up to
+//   15 minutes what Paperless answered (invoice-mail-search 'feedback', READ-ONLY on the mailbox) → a chip per forward, the
+//   line "הועברו היום N · נקלטו X · כפילות Y · ללא מסמך Z" and the forwards log.
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, ExternalLink, FileText, Forward, Loader2, Mail, Search, Send } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronLeft, ExternalLink, FileText, Forward, Loader2, Mail, Search, Send } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -15,8 +19,10 @@ import type { MovementResult } from '@/lib/expenseMatch'
 import { cardLabel } from '@/lib/financeMoney'
 import { reconPdfBytes, type ReconPdfData } from '@/lib/expenseReconPdf'
 import { bytesToBase64 } from '@/lib/outlookMail'
-import { callInvoiceMail, msExpired, useInvoiceMail, type InvoiceCandidate, type MonthSummary } from '@/lib/invoiceMailData'
-import { stampJerusalem } from '@/lib/invoiceMail'
+import { callInvoiceMail, isForwardable, msExpired, recentPending, useInvoiceMail, type InvoiceCandidate, type InvoiceForward, type MonthSummary } from '@/lib/invoiceMailData'
+import { jerusalemDate, stampJerusalem } from '@/lib/invoiceMail'
+import { forwardsSummary, summaryText } from '@/lib/paperlessFeedback'
+import ResultChip from '@/components/cashflow/ForwardResultChip'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const money = (ag: number) => ILS.format(ag / 100)
@@ -24,27 +30,46 @@ const dmy = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice
 const stamp = (ts: string) => stampJerusalem(new Date(ts))
 const payer = (m: MovementResult['m']) => (m.source === 'bank' ? 'בנק' : cardLabel(`${m.source}:${m.account_ref}`))
 
-export type MailRowState = { kind: 'forwarded' } | { kind: 'found'; c: InvoiceCandidate } | { kind: 'not_found' } | null
+export type MailRowState =
+  | { kind: 'forwarded'; f: InvoiceForward } // Repair 73: + Paperless's answer in f.result
+  | { kind: 'found'; c: InvoiceCandidate }
+  | { kind: 'no_document'; c: InvoiceCandidate } // Repair 73
+  | { kind: 'already'; c: InvoiceCandidate } // Repair 73
+  | { kind: 'not_found' } | null
 
 /** the mail state of every missing row (for the row line in the tab) */
 export function useMailRowStates(month: string) {
   const im = useInvoiceMail(month)
   return useMemo(() => {
-    const sent = new Set((im.forwardsQ.data ?? []).filter((f) => f.graph_status === 'sent').map((f) => f.movement_id))
+    // newest successful forward per movement (the list is newest first)
+    const sent = new Map<string, InvoiceForward>()
+    for (const f of im.forwardsQ.data ?? []) if (f.graph_status === 'sent' && !sent.has(f.movement_id)) sent.set(f.movement_id, f)
     const out = new Map<string, MailRowState>()
-    for (const c of im.candidatesQ.data ?? []) out.set(c.movement_id, sent.has(c.movement_id) ? { kind: 'forwarded' } : c.status === 'found' ? { kind: 'found', c } : { kind: 'not_found' })
-    for (const id of sent) out.set(id, { kind: 'forwarded' })
+    for (const c of im.candidatesQ.data ?? []) {
+      const f = sent.get(c.movement_id)
+      out.set(c.movement_id, f ? { kind: 'forwarded', f }
+        : c.status !== 'found' ? { kind: 'not_found' }
+        : c.prior_forward_at ? { kind: 'already', c }
+        : c.doc_kind === 'no_document' ? { kind: 'no_document', c }
+        : { kind: 'found', c })
+    }
+    for (const [id, f] of sent) out.set(id, { kind: 'forwarded', f })
     return out
   }, [im.candidatesQ.data, im.forwardsQ.data])
 }
 
-export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfData, onChanged }: {
+const POLL_MS = 60_000
+const POLL_WINDOW_MS = 15 * 60_000
+
+export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfData, onChanged, onIngested }: {
   month: string
   monthLabel: string
   /** the month's "חסרה חשבונית" rows (status missing) */
   missing: MovementResult[]
   buildPdfData: () => ReconPdfData
   onChanged: () => void
+  /** Repair 73: Paperless confirmed a forwarded document → the host syncs from Paperless (it respects the rate limit) */
+  onIngested?: () => void
 }) {
   const qc = useQueryClient()
   const im = useInvoiceMail(month)
@@ -57,10 +82,37 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
   const refresh = () => { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }); onChanged() }
   const sentFwd = useMemo(() => new Set((im.forwardsQ.data ?? []).filter((f) => f.graph_status === 'sent').map((f) => f.movement_id)), [im.forwardsQ.data])
   const candOf = useMemo(() => new Map((im.candidatesQ.data ?? []).map((c) => [c.movement_id, c])), [im.candidatesQ.data])
-  const found = useMemo(() => missing.filter((x) => !sentFwd.has(x.m.id) && candOf.get(x.m.id)?.status === 'found').sort((a, b) => b.m.amount - a.m.amount), [missing, sentFwd, candOf])
+  const found = useMemo(() => missing.filter((x) => !sentFwd.has(x.m.id) && isForwardable(candOf.get(x.m.id))).sort((a, b) => b.m.amount - a.m.amount), [missing, sentFwd, candOf])
+  // Repair 73: found but nothing Paperless can read / already sent to Paperless by Oren — listed apart, never forwardable
+  const noDoc = useMemo(() => missing.filter((x) => { const c = candOf.get(x.m.id); return !sentFwd.has(x.m.id) && c?.status === 'found' && !c.prior_forward_at && c.doc_kind === 'no_document' }).sort((a, b) => b.m.amount - a.m.amount), [missing, sentFwd, candOf])
+  const already = useMemo(() => missing.filter((x) => { const c = candOf.get(x.m.id); return !sentFwd.has(x.m.id) && c?.status === 'found' && !!c.prior_forward_at }), [missing, sentFwd, candOf])
   const forwarded = missing.filter((x) => sentFwd.has(x.m.id))
   const searched = missing.filter((x) => candOf.has(x.m.id)).length
-  const notFound = missing.length - found.length - forwarded.length
+  const notFound = missing.length - found.length - forwarded.length - already.length
+  const [logOpen, setLogOpen] = useState(false)
+  const fwds = useMemo(() => im.forwardsQ.data ?? [], [im.forwardsQ.data])
+  const today = jerusalemDate(new Date())
+  const todaySum = useMemo(() => forwardsSummary(fwds, today, (iso) => jerusalemDate(new Date(iso))), [fwds, today])
+  const movOf = useMemo(() => new Map(missing.map((x) => [x.m.id, x.m])), [missing])
+
+  // Repair 73 — Paperless's answer: once a minute for up to 15 minutes after the last forward (only while one is pending)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => { const iv = setInterval(() => setNowMs(Date.now()), POLL_MS); return () => clearInterval(iv) }, [])
+  const pendingRecent = recentPending(fwds, nowMs, POLL_WINDOW_MS).length
+  useEffect(() => {
+    if (!pendingRecent) return
+    let stop = false
+    const tick = async () => {
+      if (stop || document.hidden) return
+      const r = await callInvoiceMail<{ updated: number; ingested: number }>({ action: 'feedback' }, 60000)
+      if (stop || !r.ok) return
+      if (r.data.updated) { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }); onChanged() }
+      if (r.data.ingested) onIngested?.()
+    }
+    const first = setTimeout(() => void tick(), 20_000)
+    const iv = setInterval(() => void tick(), POLL_MS)
+    return () => { stop = true; clearTimeout(first); clearInterval(iv) }
+  }, [pendingRecent]) // eslint-disable-line react-hooks/exhaustive-deps
   const chosen = found.filter((x) => !unchecked.has(x.m.id))
   const lastSearch = (im.runsQ.data ?? []).find((r) => r.month === month && (r.status === 'ok' || r.status === 'partial'))
   const expired = msExpired(im.runsQ.data ?? [], im.connQ.data ?? null)
@@ -80,7 +132,7 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
     setConfirmOpen(false)
     if (!r.ok) { setMsg({ ok: false, text: r.error }); return }
     setUnchecked(new Set())
-    setMsg(r.data.failed ? { ok: false, text: `הועברו ${r.data.sent} · ${r.data.failed} נכשלו — הן נשארות ברשימה (בדוק בפריטים שנשלחו לפני ניסיון נוסף)` } : { ok: true, text: `הועברו לפייפרלס ${r.data.sent} חשבוניות — ממתינות לקליטה (יסומנו ✓ בסנכרון הבא מפייפרלס)` })
+    setMsg(r.data.failed ? { ok: false, text: `הועברו ${r.data.sent} · ${r.data.failed} נכשלו — הן נשארות ברשימה (בדוק בפריטים שנשלחו לפני ניסיון נוסף)` } : { ok: true, text: `הועברו לפייפרלס ${r.data.sent} חשבוניות — ממתינות לתשובת פייפרלס (נבדק כל דקה ב-15 הדקות הקרובות)` })
   })
   const sendList = () => run('list', async () => {
     const r = await callInvoiceMail<{ sent?: boolean; queued?: boolean; send_after?: string; lines: number }>({ action: 'send_missing', month })
@@ -111,7 +163,7 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
           <Mail className="size-4 text-muted-foreground" />
           <span className="font-semibold">חשבוניות במייל</span>
           <span className="text-sm text-muted-foreground" data-testid="im-counts">
-            {searched === 0 ? `טרם נבדק · ${missing.length} חיובים חסרי חשבונית` : `נמצאו ${found.length} · הועברו ${forwarded.length} · לא נמצאו ${notFound}`}
+            {searched === 0 ? `טרם נבדק · ${missing.length} חיובים חסרי חשבונית` : `נמצאו ${found.length} · הועברו ${forwarded.length} · לא נמצאו ${notFound}${noDoc.length ? ` (מתוכם ${noDoc.length} בלי קובץ מצורף)` : ''}${already.length ? ` · כבר בפייפרלס ${already.length}` : ''}`}
             {lastSearch?.finished_at ? ` · נבדק ${stamp(lastSearch.finished_at)}` : ''}
           </span>
           <div className="ms-auto flex flex-wrap gap-2">
@@ -131,6 +183,11 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
             {lastList && (lastList.status === 'queued' ? `רשימת חוסרים תישלח ב-${stamp(lastList.send_after!)}` : lastList.status === 'sent' ? `רשימת חוסרים נשלחה ${stamp(lastList.sent_at ?? lastList.created_at)}` : `רשימת חוסרים: השליחה נכשלה ${stamp(lastList.created_at)}`)}
             {lastList && lastDraft ? ' · ' : ''}
             {lastDraft && <>טיוטה לעידית נוצרה {stamp(lastDraft.created_at)}{lastDraft.web_link && <> · <a href={lastDraft.web_link} target="_blank" rel="noreferrer" className="underline">פתח באאוטלוק</a></>}</>}
+          </p>
+        )}
+        {todaySum.total > 0 && (
+          <p className="text-xs text-muted-foreground" data-testid="im-today">
+            {summaryText(todaySum)}{pendingRecent > 0 && <> · <Loader2 className="inline size-3 animate-spin" /> בודק את תשובת פייפרלס</>}
           </p>
         )}
         {msg && (
@@ -180,6 +237,74 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+
+        {noDoc.length > 0 && (
+          <div className="space-y-1 rounded-md border border-amber-200 bg-amber-50/40 p-2" data-testid="im-nodoc">
+            <span className="text-sm font-semibold text-amber-900">נמצא מייל, אבל החשבונית לא מצורפת · {noDoc.length} · {money(noDoc.reduce((s, x) => s + x.m.amount, 0))}</span>
+            <p className="text-xs text-amber-900/80">אין במייל קובץ שפייפרלס יכולה לקלוט (רק חתימות / תמונות קטנות) — לא יועבר. הורד את החשבונית מאתר הספק והעלה אותה לפייפרלס.</p>
+            <ul className="space-y-1 text-sm">
+              {noDoc.map((x) => {
+                const c = candOf.get(x.m.id)!
+                return (
+                  <li key={x.m.id} className="rounded border bg-background px-2 py-1" data-testid="im-nodoc-row" data-id={x.m.id}>
+                    <span>{x.m.description.trim()} · {dmy(x.m.txn_date)} · <span dir="ltr">{money(x.m.amount)}</span></span>
+                    <span className="block text-xs text-muted-foreground">{c.sender_name || c.sender} · {c.subject}{c.received_at ? ` · ${dmy(c.received_at.slice(0, 10))}` : ''}</span>
+                    <span className="flex flex-wrap gap-3 text-xs">
+                      {c.supplier_link && <a href={c.supplier_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-amber-900 underline" data-testid="im-supplier-link">פתח באתר הספק <ExternalLink className="size-3" /></a>}
+                      {c.web_link && <a href={c.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 text-sky-800 underline">פתח באאוטלוק <ExternalLink className="size-3" /></a>}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
+
+        {already.length > 0 && (
+          <div className="space-y-1 rounded-md border p-2" data-testid="im-already">
+            <span className="text-sm font-semibold">כבר הועברו לפייפרלס בעבר · {already.length}</span>
+            <ul className="space-y-0.5 text-xs text-muted-foreground">
+              {already.map((x) => {
+                const c = candOf.get(x.m.id)!
+                return <li key={x.m.id} data-testid="im-already-row" data-id={x.m.id}>{x.m.description.trim()} · {dmy(x.m.txn_date)} · <span dir="ltr">{money(x.m.amount)}</span> — כבר הועבר לפייפרלס ב-{dmy(c.prior_forward_at!.slice(0, 10))}{c.prior_forward_subject ? ` (${c.prior_forward_subject})` : ''}</li>
+              })}
+            </ul>
+          </div>
+        )}
+
+        {fwds.length > 0 && (
+          <div className="rounded-md border p-2" data-testid="im-log">
+            <button type="button" className="flex cursor-pointer items-center gap-1 text-sm font-semibold" onClick={() => setLogOpen((o) => !o)} aria-expanded={logOpen} data-testid="im-log-toggle">
+              {logOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />} יומן העברות לפייפרלס ({fwds.length})
+            </button>
+            {logOpen && (
+              <div className="mt-2 overflow-x-auto">
+                <table className="w-full text-xs" data-testid="im-log-table">
+                  <thead className="text-muted-foreground"><tr>
+                    <th className="px-2 py-1 text-right font-medium">הועבר</th>
+                    <th className="px-2 py-1 text-right font-medium">חיוב</th>
+                    <th className="px-2 py-1 text-right font-medium">המייל</th>
+                    <th className="px-2 py-1 text-right font-medium">תשובת פייפרלס</th>
+                  </tr></thead>
+                  <tbody>
+                    {fwds.slice(0, 30).map((f) => {
+                      const m = movOf.get(f.movement_id)
+                      const files = (f.result_detail?.files ?? []).filter((x) => x.reason === 'duplicate' || x.reason === 'received').map((x) => x.name)
+                      return (
+                        <tr key={f.id} className="border-t align-top" data-testid="im-log-row" data-result={f.result ?? ''}>
+                          <td className="px-2 py-1 tabular-nums">{stamp(f.created_at)}</td>
+                          <td className="px-2 py-1">{m ? <>{m.description.trim()} · {dmy(m.txn_date)} · <span dir="ltr">{money(m.amount)}</span></> : '—'}</td>
+                          <td className="px-2 py-1">{f.subject ?? '—'}</td>
+                          <td className="px-2 py-1">{f.graph_status === 'sent' ? <ResultChip f={f} /> : <span className="text-red-700">ההעברה נכשלה</span>}{files.length > 0 && <span className="block text-muted-foreground">{files.join(', ')}</span>}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </CardContent>

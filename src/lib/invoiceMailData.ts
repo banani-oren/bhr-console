@@ -6,14 +6,22 @@ import { supabase } from '@/lib/supabase'
 export type InvoiceCandidate = {
   movement_id: string; month: string; status: 'found' | 'not_found'; score: number; message_id: string | null; sender: string | null
   sender_name: string | null; subject: string | null; received_at: string | null; attachment_names: string[]; web_link: string | null; searched_at: string
+  // Repair 73: what Paperless can read + whether Oren already sent it there
+  attachments?: { name: string; contentType: string; size: number; isInline: boolean; kind: string }[]
+  doc_kind?: 'document' | 'no_document' | null; supplier_link?: string | null; prior_forward_at?: string | null; prior_forward_subject?: string | null
 }
-export type InvoiceForward = { id: string; movement_id: string; message_id: string; to_address: string; graph_status: string; created_at: string }
+export type ForwardResult = 'pending' | 'ingested' | 'no_document' | 'duplicate' | 'unknown'
+export type InvoiceForward = { id: string; movement_id: string; message_id: string; to_address: string; graph_status: string; created_at: string
+  // Repair 73: Paperless's answer (notifications@paperless.tax)
+  subject?: string | null; attachment_names?: string[]; result?: ForwardResult | null; result_at?: string | null
+  result_detail?: { count: number | null; files: { name: string; reason: string }[]; received_at?: string } | null }
 export type InvoiceMailSettings = { paperless_inbox: string; notify_email: string; idit_email: string | null; idit_name: string | null; idit_confirmed_at: string | null; last_monthly_run_month: string | null }
 export type InvoiceMailRun = { id: string; kind: 'search' | 'monthly'; month: string; trigger: string; step: string | null; status: string; started_at: string; finished_at: string | null; summary: Record<string, unknown> | null; error: string | null }
 export type InvoiceOutbox = { id: string; kind: 'missing_list' | 'idit_draft'; month: string; trigger: string; status: string; send_after: string | null; graph_status: string | null; web_link: string | null; created_at: string; sent_at: string | null; subject: string }
 export type MonthSummary = {
   month: string; missing: { count: number; amount: number }; found: { count: number; amount: number }; forwarded: { count: number; amount: number }
   notFound: { count: number; amount: number }; searched: number; vatAtRisk: number; vatNotFound: number; vatAfterForward: number
+  noDocument?: { count: number; amount: number }; alreadyForwarded?: { count: number; amount: number } // Repair 73
 }
 
 export const IM_KEYS = {
@@ -29,7 +37,7 @@ const must = <T,>(r: { data: T; error: { message: string } | null }): T => { if 
 
 export function useInvoiceMail(month: string) {
   const candidatesQ = useQuery({ queryKey: IM_KEYS.candidates(month), queryFn: async () => must(await supabase.from('invoice_candidates').select('*').eq('month', month)) as InvoiceCandidate[] })
-  const forwardsQ = useQuery({ queryKey: IM_KEYS.forwards, queryFn: async () => must(await supabase.from('invoice_forwards').select('id, movement_id, message_id, to_address, graph_status, created_at').order('created_at', { ascending: false }).limit(1000)) as InvoiceForward[] })
+  const forwardsQ = useQuery({ queryKey: IM_KEYS.forwards, queryFn: async () => must(await supabase.from('invoice_forwards').select('id, movement_id, message_id, to_address, graph_status, created_at, subject, attachment_names, result, result_at, result_detail').order('created_at', { ascending: false }).limit(1000)) as InvoiceForward[] })
   const settingsQ = useQuery({ queryKey: IM_KEYS.settings, queryFn: async () => (must(await supabase.from('invoice_mail_settings').select('paperless_inbox, notify_email, idit_email, idit_name, idit_confirmed_at, last_monthly_run_month').limit(1)) as InvoiceMailSettings[])[0] ?? null })
   const runsQ = useQuery({ queryKey: IM_KEYS.runs, queryFn: async () => must(await supabase.from('invoice_mail_runs').select('*').order('started_at', { ascending: false }).limit(30)) as InvoiceMailRun[] })
   const outboxQ = useQuery({ queryKey: IM_KEYS.outbox(month), queryFn: async () => must(await supabase.from('invoice_mail_outbox').select('id, kind, month, trigger, status, send_after, graph_status, web_link, created_at, sent_at, subject').eq('month', month).order('created_at', { ascending: false }).limit(20)) as InvoiceOutbox[] })
@@ -58,6 +66,12 @@ export async function callInvoiceMail<T>(body: Record<string, unknown>, timeoutM
   if (!d?.ok) return { ok: false, code: d?.code ?? 'unknown', error: d?.error ?? 'שגיאה בשרת — נסה שוב בעוד כמה דקות' }
   return { ok: true, data: d as unknown as T }
 }
+/** Repair 73: a found candidate Paperless can read and Oren never sent to the inbox before = forwardable */
+export const isForwardable = (c: InvoiceCandidate | undefined) => !!c && c.status === 'found' && c.doc_kind !== 'no_document' && !c.prior_forward_at
+/** Repair 73: forwards still waiting for Paperless's answer made in the last `ms` */
+export const recentPending = (fwds: InvoiceForward[], nowMs: number, ms: number) =>
+  fwds.filter((f) => f.graph_status === 'sent' && (f.result ?? 'pending') === 'pending' && nowMs - Date.parse(f.created_at) < ms)
+
 /** the banner: the last monthly run hit an expired Microsoft connection, or the connection itself carries an error */
 export function msExpired(runs: InvoiceMailRun[], conn: { last_error: string | null; connected_at?: string | null } | null): boolean {
   if (conn?.last_error) return true

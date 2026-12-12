@@ -12,19 +12,23 @@ const auth = (token: string) => ({ Authorization: `Bearer ${token}` })
 export type FoundMessage = {
   id: string; subject: string; fromAddress: string; fromName: string; receivedAt: string; bodyPreview: string
   hasAttachments: boolean; webLink: string | null; attachmentNames: string[]
+  /** Repair 73: the recipients (a message Oren sent himself to the Paperless inbox) + the conversation */
+  toAddresses?: string[]; conversationId?: string | null
 }
 type RawMsg = {
   id: string; subject?: string; receivedDateTime?: string; bodyPreview?: string; hasAttachments?: boolean; webLink?: string
   from?: { emailAddress?: { address?: string; name?: string } }
+  toRecipients?: { emailAddress?: { address?: string } }[]; conversationId?: string; sentDateTime?: string
 }
 const toFound = (m: RawMsg): FoundMessage => ({
   id: m.id, subject: m.subject ?? '', fromAddress: m.from?.emailAddress?.address ?? '', fromName: m.from?.emailAddress?.name ?? '',
   receivedAt: m.receivedDateTime ?? '', bodyPreview: m.bodyPreview ?? '', hasAttachments: !!m.hasAttachments, webLink: m.webLink ?? null, attachmentNames: [],
+  toAddresses: (m.toRecipients ?? []).map((r) => (r.emailAddress?.address ?? '').toLowerCase()).filter(Boolean), conversationId: m.conversationId ?? null,
 })
 
 /** GET /me/messages?$search="<kql>" — every folder of the mailbox. READ-ONLY. */
 export async function searchMessages(f: Fetch, token: string, kql: string, top = 25): Promise<FoundMessage[]> {
-  const q = `$search=${encodeURIComponent(`"${kql.replace(/"/g, '')}"`)}&$top=${top}&$select=id,subject,from,receivedDateTime,hasAttachments,bodyPreview,webLink`
+  const q = `$search=${encodeURIComponent(`"${kql.replace(/"/g, '')}"`)}&$top=${top}&$select=id,subject,from,receivedDateTime,hasAttachments,bodyPreview,webLink,toRecipients,conversationId`
   const r = await f(`${GRAPH}/me/messages?${q}`, { method: 'GET', headers: auth(token) })
   if (r.status === 401 || r.status === 403) throw new GraphError('graph_forbidden', r.status)
   if (r.status === 429) throw new GraphError('throttled', r.status)
@@ -39,6 +43,33 @@ export async function attachmentNames(f: Fetch, token: string, messageId: string
   if (!r.ok) return []
   const j = (await r.json()) as { value?: { name?: string }[] }
   return (j.value ?? []).map((a) => a.name ?? '').filter(Boolean)
+}
+
+// ── Repair 73 (all READ-ONLY) ──
+export type AttachmentMeta = { name: string; contentType: string; size: number; isInline: boolean }
+/** GET /me/messages/{id}/attachments?$select=name,contentType,size,isInline — metadata only, never the bytes. */
+export async function attachmentMeta(f: Fetch, token: string, messageId: string): Promise<AttachmentMeta[]> {
+  const r = await f(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}/attachments?$select=name,contentType,size,isInline`, { method: 'GET', headers: auth(token) })
+  if (!r.ok) return []
+  const j = (await r.json()) as { value?: { name?: string; contentType?: string; size?: number; isInline?: boolean }[] }
+  return (j.value ?? []).filter((a) => a.name).map((a) => ({ name: a.name!, contentType: a.contentType ?? '', size: Number(a.size ?? 0), isInline: !!a.isInline }))
+}
+/** GET /me/messages/{id}?$select=subject,receivedDateTime,body — one message's body (HTML). A GET never marks a message read. */
+export async function messageBody(f: Fetch, token: string, messageId: string): Promise<{ subject: string; receivedAt: string; html: string } | null> {
+  const r = await f(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}?$select=subject,receivedDateTime,body`, { method: 'GET', headers: auth(token) })
+  if (!r.ok) return null
+  const j = (await r.json()) as { subject?: string; receivedDateTime?: string; body?: { content?: string } }
+  return { subject: j.subject ?? '', receivedAt: j.receivedDateTime ?? '', html: j.body?.content ?? '' }
+}
+/** GET /me/mailFolders/sentitems/messages?$search="to:<address>" — what Oren already sent to that address (newest first by our sort). */
+export async function sentTo(f: Fetch, token: string, address: string, top = 100): Promise<(FoundMessage & { sentAt: string })[]> {
+  const q = `$search=${encodeURIComponent(`"to:${address.replace(/"/g, '')}"`)}&$top=${top}&$select=id,subject,from,receivedDateTime,sentDateTime,hasAttachments,bodyPreview,webLink,toRecipients,conversationId`
+  const r = await f(`${GRAPH}/me/mailFolders/sentitems/messages?${q}`, { method: 'GET', headers: auth(token) })
+  if (r.status === 401 || r.status === 403) throw new GraphError('graph_forbidden', r.status)
+  if (r.status === 429) throw new GraphError('throttled', r.status)
+  if (!r.ok) throw new GraphError('graph_error', r.status)
+  const j = (await r.json()) as { value?: RawMsg[] }
+  return (j.value ?? []).map((m) => ({ ...toFound(m), sentAt: m.sentDateTime ?? m.receivedDateTime ?? '' }))
 }
 
 /** POST /me/messages/{id}/forward → 202. One recipient, no comment. */

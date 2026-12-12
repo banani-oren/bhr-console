@@ -35,6 +35,9 @@ import ReconNotes, { NoteIcon, noteFailed } from '@/components/cashflow/ReconNot
 import { resultLine } from '@/lib/noteChecks'
 import { downloadReconPdf, type ReconPdfData, type ReconPdfRow } from '@/lib/expenseReconPdf'
 import InvoiceMailPanel, { useMailRowStates } from '@/components/cashflow/InvoiceMailPanel'
+import ResultChip from '@/components/cashflow/ForwardResultChip'
+import { duplicateCandidates } from '@/lib/paperlessFeedback'
+import { callInvoiceMail } from '@/lib/invoiceMailData'
 import { cn } from '@/lib/utils'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -181,6 +184,22 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     setBusy(null)
     setSyncMsg(r.ok ? { ok: true, text: `עודכן מפייפרלס: ${r.fetched ?? 0} מסמכים${r.inserted ? ` · ${r.inserted} חדשים` : ''}${r.removed ? ` · ${r.removed} נמחקו בפייפרלס` : ''}` } : { ok: false, text: r.error ?? 'שגיאה' })
     refresh()
+    // Repair 73: "again on the next sync" — Paperless's answers to forwards still pending (no Graph call when none is pending)
+    void callInvoiceMail({ action: 'feedback' }, 60000).then(() => { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }) })
+  }
+  /** Repair 73: a forwarded document was ingested → one sync, unless one ran in the last 7 minutes (Paperless ≈ 1 call / 7 min) */
+  const onIngested = () => {
+    const last = (data.syncsQ.data ?? [])[0]
+    if (busy === 'sync' || (last && Date.now() - Date.parse(last.started_at) < 7 * 60_000)) return
+    void sync()
+  }
+  /** Repair 73: "כבר קיים בפייפרלס" → the same supplier's document with a wider tolerance (±₪5 / ex-VAT, ±60 days) */
+  const dupSuggestion = (m: ReconMovement) => {
+    if (!result || !data.expensesQ.data) return null
+    const taken = new Set(result.movements.filter((x) => x.status === 'documented' || x.status === 'suggested').flatMap((x) => x.expenseIds))
+    const aliasSuppliers = (data.aliasesQ.data ?? []).filter((a) => a.merchant_norm === m.merchant_norm).map((a) => a.supplier_key)
+    const best = duplicateCandidates(m, data.expensesQ.data, { vatBp, aliasSuppliers, taken })[0]
+    return best ? expensesById.get(best.id) ?? null : null
   }
 
   const filt = (rows: MovementResult[]) => {
@@ -306,7 +325,20 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                   {x.status === 'missing' && (() => {
                     const ms = mailRows.get(x.m.id)
                     if (!ms) return null
-                    if (ms.kind === 'forwarded') return <span className="me-1 mt-0.5 inline-block rounded bg-sky-100 px-1.5 text-[11px] text-sky-900" data-testid="recon-mail-forwarded">הועבר לפייפרלס — ממתין לקליטה</span>
+                    if (ms.kind === 'forwarded') {
+                      // Repair 73: Paperless's answer on the row (pending keeps the Repair 70 text)
+                      const r = ms.f.result ?? 'pending'
+                      const dup = r === 'duplicate' ? dupSuggestion(x.m) : null
+                      return <span className="mt-0.5 block" data-testid="recon-mail-forwarded" data-result={r}>
+                        <ResultChip f={ms.f} />
+                        {r === 'duplicate' && (dup
+                          ? <span className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-violet-900" data-testid="recon-dup-suggest">התאמה מוצעת: {dup.supplier} · {money(dup.amount_total)} · {dup.doc_number ? `מסמך ${dup.doc_number} ` : ''}מ-{dmy(dup.doc_date)}
+                              <Button size="xs" disabled={busy != null} onClick={() => void thisIsIt(x.m, dup.id)} data-testid="recon-dup-this"><Check className="size-3" /> זה זה</Button></span>
+                          : <span className="block text-[11px] text-violet-900/80" data-testid="recon-dup-none">המסמך כבר בפייפרלס אבל לא נמצא בסנכרון — ייתכן שהוא עוד ממתין לטיפול בפייפרלס; סנכרן שוב מאוחר יותר</span>)}
+                      </span>
+                    }
+                    if (ms.kind === 'no_document') return <span className="mt-0.5 block text-[11px] text-amber-900" data-testid="recon-mail-nodoc">נמצא מייל, אבל החשבונית לא מצורפת · {ms.c.subject}{ms.c.supplier_link && <> · <a href={ms.c.supplier_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium underline">פתח באתר הספק <ExternalLink className="size-3" /></a></>}</span>
+                    if (ms.kind === 'already') return <span className="mt-0.5 block text-[11px] text-muted-foreground" data-testid="recon-mail-already">כבר הועבר לפייפרלס ב-{dmy(ms.c.prior_forward_at!.slice(0, 10))}</span>
                     if (ms.kind === 'found') return <span className="mt-0.5 block text-[11px] text-sky-800" data-testid="recon-mail-found">נמצאה במייל · {ms.c.subject}{ms.c.web_link && <> · <a href={ms.c.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח באאוטלוק <ExternalLink className="size-3" /></a></>}</span>
                     return <span className="mt-0.5 block text-[11px] text-muted-foreground" data-testid="recon-mail-not-found">לא נמצאה במייל</span>
                   })()}
@@ -411,7 +443,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
         </CardContent>
       </Card>
 
-      <InvoiceMailPanel month={ym} monthLabel={ymLabel(ym)} missing={mo.rows.missing} buildPdfData={pdfData} onChanged={refresh} />
+      <InvoiceMailPanel month={ym} monthLabel={ymLabel(ym)} missing={mo.rows.missing} buildPdfData={pdfData} onChanged={refresh} onIngested={onIngested} />
 
       {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: rowsEl({ rows: missingRows, kind: 'missing' }) })}
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}

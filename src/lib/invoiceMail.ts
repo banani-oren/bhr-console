@@ -171,6 +171,9 @@ export type MailMessage = {
   attachmentNames: string[] // may be empty until listed
   hasAttachments: boolean
   webLink?: string | null
+  /** Repair 73: recipients + conversation (a message Oren already sent to the Paperless inbox) */
+  toAddresses?: string[]
+  conversationId?: string | null
 }
 export type Scored = { score: number; reasons: string[] }
 const domainOf = (addr: string) => (addr ?? '').toLowerCase().split('@')[1] ?? ''
