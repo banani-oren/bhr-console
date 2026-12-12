@@ -101,5 +101,39 @@ check('categorize: card settlements / income / balance rows get no category', ['
 check('agorotToDecimal', [F.agorotToDecimal(123456), F.agorotToDecimal(-50), F.agorotToDecimal(0)], ['1234.56', '-0.50', '0.00'])
 check('toAgorot: strings, trailing minus, numbers', [F.toAgorot(' -87,269.62'), F.toAgorot('100-'), F.toAgorot(19.9), F.toAgorot('abc')], [-8726962, -10000, 1990, null])
 
+// ── Repair 71: row details + the private account's credit fingerprints ──
+check('R71 bank: אסמכתא + balance after + value date (when present)', [b.movements[3].reference, b.movements[3].balance_after_agorot, b.movements[0].reference, b.movements[0].balance_after_agorot, b.movements[0].value_date], ['3', -10000, '1', null, null])
+check('R71 bank: details never change the dedupe key', b.movements[0].dedupe_key, 'bank|mizrahi-business|2026-12-01|2026-12-01|הרשאה מקס איט פיננס(י)|100000|1')
+const OPTS71 = { ...OPTS, privateAccountSuffix: '390' }
+const pv = F.parseBankHtml(bankHtml('999-000390'), OPTS71)
+check('R71 private (HTML): status private, NO movements, NO balance, credits only', [pv.status, pv.movements.length, pv.balance ?? null, pv.privateCredits], ['private', 0, null,
+  [{ txn_date: '2026-12-02', amount_agorot: 590000, reference: '3' }, { txn_date: '2026-12-04', amount_agorot: 900099, reference: '5' }]])
+check('R71 private: fingerprints carry no description', Object.keys(pv.privateCredits[0]).sort(), ['amount_agorot', 'reference', 'txn_date'])
+check('R71 private: without privateAccountSuffix → skipped whole (as before)', [F.parseBankHtml(bankHtml('999-000390'), OPTS).privateCredits ?? null], [null])
+check('R71 unknown account (neither suffix) → private, nothing kept', (({ status, privateCredits }) => [status, privateCredits ?? null])(F.parseBankHtml(bankHtml('999-000111'), OPTS71)), ['private', null])
+check('R71 business file with privateAccountSuffix set → unchanged', F.parseBankHtml(bankHtml('999-000769'), OPTS71).movements.length, 7)
+// the private statement as a REAL .xlsx (serial dates, numbers) — same parser
+const xs = (acct) => [{ name: 'Sheet 1', rows: [['יתרה ותנועות בחשבון'], [''], ['מספר חשבון:', `${acct} ישראל ישראלי`], [''], ['יתרה בחשבון:', -1234.56, 'לתאריך -', 46368.6], ['מסגרת אשראי:', 1000], [''], ['תנועות אחרונות'], [''],
+  ['תאריך', 'תאריך ערך', 'סוג תנועה', 'זכות', 'חובה', 'יתרה בש"ח', 'אסמכתא'], [46023, '', 'יומן זכות', 7000, '', -500.25, '99824'], [46023, '', 'ריבית עו"ש', '', 481.47, '', '777'], [46024, '', 'זיכוי כלשהו', 50, '', '', ''],
+  [''], ['תנועות היום'], [46368, '', 'יומן זכות', 100, '', '', '1']] }]
+const px = F.parseBankSheets(xs('999-000390'), OPTS71)
+check('R71 private (.xlsx): credits only, "תנועות היום" ignored', [px.status, px.movements.length, px.privateCredits], ['private', 0, [{ txn_date: '2026-01-01', amount_agorot: 700000, reference: '99824' }, { txn_date: '2026-01-02', amount_agorot: 5000, reference: null }]])
+const bx = F.parseBankSheets(xs('999-000769'), OPTS71)
+check('R71 business (.xlsx): parsed like the HTML export (balance, kinds, details)', [bx.status, bx.movements.length, bx.balance, bx.movements.map((m) => [m.txn_date, m.amount_agorot, m.kind, m.reference, m.balance_after_agorot])],
+  ['ok', 3, { as_of: '2026-12-12', amount_agorot: -123456 }, [['2026-01-01', -700000, 'income', '99824', -50025], ['2026-01-01', 48147, 'spend', '777', null], ['2026-01-02', -5000, 'income', null, null]]])
+const sheetsOfFake = () => xs('999-000769')
+check('R71 parseBankBytes: "PK" → xlsx path, else HTML', [F.parseBankBytes(new Uint8Array([0x50, 0x4b, 3, 4]), OPTS71, sheetsOfFake).movements.length, F.parseBankBytes(new TextEncoder().encode(bankHtml('999-000769')), OPTS71, sheetsOfFake).movements.length], [3, 7])
+check('R71 fileKind: AccountActivity (9).xlsx is a bank file', F.fileKind('FINANCE/דפי חשבון/AccountActivity (9).xlsx'), 'bank')
+const imp71 = F.buildImport([{ path: 'a', parsed: pv }, { path: 'b', parsed: F.parseBankHtml(bankHtml('999-000390'), OPTS71) }, { path: 'c', parsed: b }], [], 'U')
+check('R71 buildImport: fingerprints deduped across files, never movements', [imp71.fingerprints.map((f) => [f.txn_date, f.amount, f.reference]), imp71.rows.length], [[['2026-12-02', '5900.00', '3'], ['2026-12-04', '9000.99', '5']], 7])
+check('R71 buildImport: balance_after as a decimal string, private balance never used', [imp71.rows.find((r) => r.reference === '3').balance_after, imp71.balance], ['-100.00', { as_of: '2026-12-12', amount_agorot: -123456 }])
+const MH71 = [...MH, 'תיוגים', 'מועדון הנחות', 'מפתח דיסקונט', 'אופן ביצוע ההעסקה', 'שער המרה ממטבע מקור/התחשבנות לש"ח']
+const mx71 = F.parseMax([{ name: 'עסקאות במועד החיוב', rows: [['x'], ['x'], ['x'], MH71, ['23-10-2026', 'העברה ב BIT בנה"פ', 'העברת כספים', '9111', 'רגילה', 260, '₪', 260, '₪', '15-11-2026', 'למי: ישראל ישראלי', '', '', '', 'תשלום בנייד', ''],
+  ['20-10-2026', 'MICROSOFT', 'חשמל ומחשבים', '9111', 'חיוב חודשי', 168.01, '₪', 52.52, '$', '15-11-2026', '', '', '', '', 'אינטרנט', ' 3.1060']] }], OPTS)
+check('R71 MAX: type · note · method · rate', mx71.movements.map((m) => [m.txn_type, m.provider_note, m.pay_method, m.fx_rate]), [['רגילה', 'למי: ישראל ישראלי', 'תשלום בנייד', null], ['חיוב חודשי', null, 'אינטרנט', '3.1060']])
+check('R71 MAX: an older export without the optional columns still parses', F.parseMax(maxSheets, OPTS).movements[0].provider_note, null)
+check('R71 Cal: סוג עסקה + הערות', [cal.movements[0].txn_type, cal.movements[1].provider_note], ['רגילה', 'עסקה בחיוב מיידי'])
+check('R71 Amex: מס\' שובר = reference, פירוט נוסף = note', [ax.movements[0].reference, ax.movements[0].provider_note], ['#1', 'אתר חו"ל'])
+
 console.log(`\n${passes} passed, ${fails} failed`)
 if (fails) process.exit(1)

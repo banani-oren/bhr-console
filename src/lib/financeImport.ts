@@ -28,7 +28,26 @@ export type FinMovement = {
   provider_category: string | null
   kind: FinKind
   dedupe_key: string
+  // ── Repair 71: row details (NOT part of the dedupe key; null when the source has no such field) ──
+  /** bank "תאריך ערך" */
+  value_date?: string | null
+  /** bank אסמכתא / Amex מס' שובר */
+  reference?: string | null
+  /** bank "יתרה בש"ח" after the movement (agorot) — Mizrahi fills it on some rows only */
+  balance_after_agorot?: number | null
+  /** MAX / Cal "סוג עסקה" (רגילה · הוראת קבע · תשלומים · חיוב חודשי …) */
+  txn_type?: string | null
+  /** MAX / Cal "הערות" (e.g. "למי: <name>" on a BIT transfer, "תשלום 2 מתוך 3"), Amex "פירוט נוסף" */
+  provider_note?: string | null
+  /** MAX "שער המרה" (text, as exported) */
+  fx_rate?: string | null
+  /** MAX "אופן ביצוע ההעסקה" */
+  pay_method?: string | null
 }
+
+/** Repair 71 — the ONLY thing kept from the PRIVATE account's statement: a fingerprint of each CREDIT (date, amount, אסמכתא).
+ *  No description, no balance, no debits, no account number. Used solely to recognise business transfers to the owner. */
+export type PrivateCredit = { txn_date: string; amount_agorot: number; reference: string | null }
 
 export type ParsedFile = {
   status: 'ok' | 'private' | 'unparsed' | 'ignored'
@@ -41,6 +60,8 @@ export type ParsedFile = {
   privateRows?: number
   /** MAX only: rolling-credit liability snapshots ("יתרת אשראי מתגלגל") */
   rolling?: { card: string; charge_date: string; amount_agorot: number }[]
+  /** Repair 71: the private account's credits (fingerprints only) — status stays 'private', movements stay empty */
+  privateCredits?: PrivateCredit[]
 }
 
 export type Sheet = { name: string; rows: unknown[][] }
@@ -48,6 +69,8 @@ export type ParseOpts = {
   businessAccountSuffix: string
   /** last-4 of cards that are NOT business (rows dropped, counted as private). Verified 12/12/2026: MAX 3227 is never debited from the business account. */
   privateCards?: string[]
+  /** Repair 71: last digits of the owner's PRIVATE account — its statement yields credit fingerprints only. Empty → skipped whole (as before). */
+  privateAccountSuffix?: string | null
 }
 
 export const BANK_ACCOUNT_REF = 'mizrahi-business'
@@ -162,33 +185,68 @@ export const isBusinessAccount = (accountText: string, suffix: string) => {
 }
 
 export function parseBankHtml(html: string, opts: ParseOpts): ParsedFile {
-  const rows = htmlRows(html)
+  return parseBankRows(htmlRows(html), opts)
+}
+
+/** Repair 71: a Mizrahi export saved as a REAL .xlsx (first sheet; dates are Excel serials, amounts numbers). */
+export function parseBankSheets(sheets: Sheet[], opts: ParseOpts): ParsedFile {
+  const sh = sheets[0]
+  if (!sh) return { status: 'unparsed', source: 'bank', reason: 'no sheet', movements: [] }
+  return parseBankRows(sh.rows.map((r) => (r ?? []).map((c) => (typeof c === 'number' ? c : cell(c)))) as unknown as string[][], opts)
+}
+
+/** Repair 71: either format — a zip (xlsx) starts with "PK", anything else is the HTML-as-.xls export. */
+export function parseBankBytes(bytes: Uint8Array, opts: ParseOpts, sheetsOf: (b: Uint8Array) => Sheet[]): ParsedFile {
+  if (bytes.length > 1 && bytes[0] === 0x50 && bytes[1] === 0x4b) return parseBankSheets(sheetsOf(bytes), opts)
+  return parseBankHtml(new TextDecoder('utf-8').decode(bytes), opts)
+}
+
+/** Shared by both formats. Cells may be strings (HTML) or numbers (xlsx). */
+function parseBankRows(rowsIn: unknown[][], opts: ParseOpts): ParsedFile {
+  const rows = rowsIn.map((r) => (r ?? []).map((c) => (typeof c === 'number' ? c : cell(c)))) as (string | number)[][]
+  const txt = (v: unknown) => cell(v)
   if (!rows.length) return { status: 'unparsed', source: 'bank', reason: 'no table', movements: [] }
-  const acct = rows.find((r) => /מספר\s*חשבון/.test(r[0] ?? ''))
+  const acct = rows.find((r) => /מספר\s*חשבון/.test(txt(r[0])))
   if (!acct) return { status: 'unparsed', source: 'bank', reason: 'no account line', movements: [] }
-  if (!isBusinessAccount(acct.slice(1).join(' '), opts.businessAccountSuffix)) return { status: 'private', source: 'bank', reason: 'private account', movements: [] }
+  const acctText = acct.slice(1).map(txt).join(' ')
+  const business = isBusinessAccount(acctText, opts.businessAccountSuffix)
+  const owner = !business && !!opts.privateAccountSuffix && isBusinessAccount(acctText, opts.privateAccountSuffix)
+  if (!business && !owner) return { status: 'private', source: 'bank', reason: 'private account', movements: [] }
+
+  const h = rows.findIndex((r) => txt(r[0]).replace(/\s/g, '') === 'תאריך' && r.some((c) => txt(c).includes('סוג תנועה')))
+  if (h < 0) return business ? { status: 'unparsed', source: 'bank', reason: 'no header row', movements: [] } : { status: 'private', source: 'bank', reason: 'private account', movements: [], privateCredits: [] }
+  const head = rows[h].map(txt)
+  const col = (re: RegExp) => head.findIndex((c) => re.test(c))
+  const cDate = 0, cValue = col(/תאריך\s*ערך/), cDesc = col(/סוג\s*תנועה/), cCredit = col(/^זכות$/), cDebit = col(/^חובה$/), cBal = col(/^יתרה/), cRef = col(/אסמכתא/)
+  if (cDesc < 0 || cCredit < 0 || cDebit < 0) return business ? { status: 'unparsed', source: 'bank', reason: 'missing columns', movements: [] } : { status: 'private', source: 'bank', reason: 'private account', movements: [], privateCredits: [] }
+  const refOf = (r: (string | number)[]) => (cRef >= 0 ? txt(r[cRef]) || null : null)
+
+  if (owner) {
+    // the PRIVATE account: keep a fingerprint of each credit — nothing else (no balance, no description, no debit)
+    const credits: PrivateCredit[] = []
+    for (const r of rows.slice(h + 1)) {
+      if (/תנועות\s*היום/.test(txt(r[0]))) break
+      const date = parseDate(r[cDate]), credit = toAgorot(r[cCredit])
+      if (!date || credit === null || credit <= 0) continue
+      credits.push({ txn_date: date, amount_agorot: credit, reference: refOf(r) })
+    }
+    return { status: 'private', source: 'bank', reason: 'private account', movements: [], privateCredits: credits }
+  }
 
   let balance: ParsedFile['balance'] = null
-  const bal = rows.find((r) => /יתרה\s*בחשבון/.test(r[0] ?? ''))
+  const bal = rows.find((r) => /יתרה\s*בחשבון/.test(txt(r[0])))
   if (bal) {
     const amount = toAgorot(bal[1])
-    const date = parseDate(bal.slice(2).find((c) => /\d{1,2}\/\d{1,2}\/\d{2}/.test(c)) ?? '')
+    const date = bal.slice(2).map((c) => (typeof c === 'number' ? parseDate(c) : /\d{1,2}\/\d{1,2}\/\d{2}/.test(c) ? parseDate(c) : null)).find(Boolean) ?? null
     if (amount !== null && date) balance = { as_of: date, amount_agorot: amount }
   }
 
-  const h = rows.findIndex((r) => r[0]?.replace(/\s/g, '') === 'תאריך' && r.some((c) => c.includes('סוג תנועה')))
-  if (h < 0) return { status: 'unparsed', source: 'bank', reason: 'no header row', movements: [], balance }
-  const head = rows[h]
-  const col = (re: RegExp) => head.findIndex((c) => re.test(c))
-  const cDate = 0, cDesc = col(/סוג\s*תנועה/), cCredit = col(/^זכות$/), cDebit = col(/^חובה$/)
-  if (cDesc < 0 || cCredit < 0 || cDebit < 0) return { status: 'unparsed', source: 'bank', reason: 'missing columns', movements: [], balance }
-
   const out: Omit<FinMovement, 'dedupe_key'>[] = []
   for (const r of rows.slice(h + 1)) {
-    if (/תנועות\s*היום/.test(r[0] ?? '')) break // today's movements are not final — ignore everything after
+    if (/תנועות\s*היום/.test(txt(r[0]))) break // today's movements are not final — ignore everything after
     const date = parseDate(r[cDate])
     if (!date) continue
-    const desc = r[cDesc] ?? ''
+    const desc = txt(r[cDesc])
     const credit = toAgorot(r[cCredit]), debit = toAgorot(r[cDebit])
     if (credit === null && debit === null) continue
     const amount = (debit ?? 0) - (credit ?? 0)
@@ -196,6 +254,8 @@ export function parseBankHtml(html: string, opts: ParseOpts): ParsedFile {
       source: 'bank', account_ref: BANK_ACCOUNT_REF, txn_date: date, charge_date: date, description: desc,
       merchant_norm: normalizeMerchant(desc), amount_agorot: amount, currency: 'ILS', original_amount_agorot: null, original_currency: null,
       provider_category: null, kind: bankKind(desc, amount),
+      value_date: cValue >= 0 ? parseDate(r[cValue]) : null, reference: refOf(r), balance_after_agorot: cBal >= 0 ? toAgorot(r[cBal]) : null,
+      txn_type: null, provider_note: null, fx_rate: null, pay_method: null,
     })
   }
   return { status: 'ok', source: 'bank', movements: withKeys(out), balance }
@@ -222,6 +282,9 @@ export function parseMax(sheets: Sheet[], opts?: ParseOpts): ParsedFile {
       amount: ix('סכום חיוב'), currency: ix('מטבע חיוב'), orig: ix('סכום עסקה מקורי'), origCur: ix('מטבע עסקה מקורי'), charge: ix('תאריך חיוב'),
     }
     if (Object.values(c).some((v) => v < 0)) return { status: 'unparsed', source: 'max', reason: `missing columns in ${sh.name}`, movements: [] }
+    // Repair 71: optional detail columns (absent in an older export → null)
+    const o = { type: ix('סוג עסקה'), note: ix('הערות'), rate: head.findIndex((x) => /שער\s*המרה/.test(x)), how: head.findIndex((x) => /אופן\s*ביצוע/.test(x)) }
+    const opt = (r: unknown[], i: number) => (i >= 0 ? cell(r?.[i]) || null : null)
     for (const r of sh.rows.slice(h + 1)) {
       const txn = parseDate(r?.[c.date]), charge = parseDate(r?.[c.charge]), amount = toAgorot(r?.[c.amount])
       if (!txn || !charge || amount === null) continue
@@ -236,6 +299,8 @@ export function parseMax(sheets: Sheet[], opts?: ParseOpts): ParsedFile {
         amount_agorot: amount, currency: cur, original_amount_agorot: oa !== null && (oc !== cur || oa !== amount) ? oa : null,
         original_currency: oa !== null && (oc !== cur || oa !== amount) ? oc : null,
         provider_category: cell(r[c.cat]) || null, kind: balanceRow ? 'balance_row' : 'spend',
+        value_date: null, reference: null, balance_after_agorot: null,
+        txn_type: opt(r, o.type), provider_note: opt(r, o.note), fx_rate: opt(r, o.rate), pay_method: opt(r, o.how),
       })
     }
   }
@@ -266,7 +331,7 @@ export function parseCal(sheets: Sheet[], opts: ParseOpts): ParsedFile {
     if ((r ?? []).some((c) => cell(c).replace(/\s/g, '') === 'שםביתעסק')) { head = r.map((c) => cell(c).replace(/\s+/g, ' ')); continue }
     if (!head || !charge) continue
     const ix = (re: RegExp) => head!.findIndex((x) => re.test(x))
-    const cDate = ix(/^תאריך עסקה$/), cM = ix(/^שם בית עסק$/), cTx = ix(/^סכום עסקה$/), cCh = ix(/^סכום חיוב$/), cBr = ix(/^ענף$/), cNote = ix(/^הערות$/)
+    const cDate = ix(/^תאריך עסקה$/), cM = ix(/^שם בית עסק$/), cTx = ix(/^סכום עסקה$/), cCh = ix(/^סכום חיוב$/), cBr = ix(/^ענף$/), cNote = ix(/^הערות$/), cType = ix(/^סוג עסקה$/)
     const txn = parseDate(r?.[cDate]), amount = toAgorot(r?.[cCh])
     if (!txn || amount === null) continue
     const desc = cell(r[cM])
@@ -282,6 +347,8 @@ export function parseCal(sheets: Sheet[], opts: ParseOpts): ParsedFile {
       // Cal does not say the original currency; an immediate charge with a different amount is a foreign purchase
       original_currency: oa !== null && oa !== amount ? (foreign ? curr(txRaw.replace(/[\d.,\s-]/g, '')) : immediate ? 'FX' : 'ILS') : null,
       provider_category: cBr >= 0 ? cell(r[cBr]) || null : null, kind: BALANCE_ROW_RE.test(desc) ? 'balance_row' : 'spend',
+      value_date: null, reference: null, balance_after_agorot: null,
+      txn_type: cType >= 0 ? cell(r[cType]) || null : null, provider_note: cNote >= 0 ? cell(r[cNote]) || null : null, fx_rate: null, pay_method: null,
     })
   }
   if (!charge) return { status: 'unparsed', source: 'cal', reason: 'no charge date', movements: [] }
@@ -317,6 +384,8 @@ export function parseAmex(sheets: Sheet[], fileName: string): ParsedFile {
       source: 'amex', account_ref: card, txn_date: txn, charge_date: charge, description: desc, merchant_norm: normalizeMerchant(desc),
       amount_agorot: amount, currency: cc, original_amount_agorot: differs ? oa : null, original_currency: differs ? oc : null,
       provider_category: null, kind: BALANCE_ROW_RE.test(desc) ? 'balance_row' : 'spend',
+      value_date: null, reference: ix("מס' שובר") >= 0 ? cells[ix("מס' שובר")] || null : null, balance_after_agorot: null,
+      txn_type: null, provider_note: ix('פירוט נוסף') >= 0 ? cells[ix('פירוט נוסף')] || null : null, fx_rate: null, pay_method: null,
     })
   }
   return { status: 'ok', source: 'amex', movements: withKeys(out) }
@@ -369,17 +438,23 @@ export function categorize(m: Pick<FinMovement, 'kind' | 'description' | 'mercha
 
 // ── one import pass (shared by the local import and the finance-sync edge function) ──
 export type ImportFile = { path: string; parsed: ParsedFile }
-export type ImportRow = Omit<FinMovement, 'amount_agorot' | 'original_amount_agorot'> & {
+export type ImportRow = Omit<FinMovement, 'amount_agorot' | 'original_amount_agorot' | 'balance_after_agorot'> & {
   amount: string
   original_amount: string | null
+  /** Repair 71 */
+  balance_after: string | null
   category_id: string | null
 }
+/** Repair 71: a private-account credit fingerprint row (`private_credit_fingerprints`). */
+export type FingerprintRow = { txn_date: string; amount: string; reference: string | null; dedupe_key: string }
 export type ImportResult = {
   rows: ImportRow[]
   stats: { files_seen: number; files_ok: number; skipped: Record<string, number>; rows_parsed: number; rows_unique: number; rows_duplicate_in_files: number; private_rows: number }
   /** the newest "יתרה בחשבון" among the bank files */
   balance: { as_of: string; amount_agorot: number } | null
   files: { path: string; status: ParsedFile['status']; rows: number; reason?: string }[]
+  /** Repair 71: fingerprints of the private account's credits (deduped across files) */
+  fingerprints: FingerprintRow[]
 }
 /** agorot → "123.45" / "-0.50" (string math, for a numeric column). */
 export const agorotToDecimal = (ag: number) => {
@@ -391,20 +466,32 @@ export function buildImport(files: ImportFile[], rules: FinRule[], unassignedId:
   const skipped: Record<string, number> = {}
   let parsedRows = 0, dup = 0, privateRows = 0, ok = 0
   let balance: ImportResult['balance'] = null
+  const fps = new Map<string, FingerprintRow>()
   for (const f of files) {
     const p = f.parsed
     privateRows += p.privateRows ?? 0
+    if (p.privateCredits?.length) {
+      const seen = new Map<string, number>()
+      for (const c of p.privateCredits) {
+        const base = `${c.txn_date}|${c.amount_agorot}|${c.reference ?? ''}`
+        const n = (seen.get(base) ?? 0) + 1
+        seen.set(base, n)
+        const key = `${base}|${n}`
+        if (!fps.has(key)) fps.set(key, { txn_date: c.txn_date, amount: agorotToDecimal(c.amount_agorot), reference: c.reference, dedupe_key: key })
+      }
+    }
     if (p.status !== 'ok') { skipped[p.status] = (skipped[p.status] ?? 0) + 1; continue }
     ok++
     if (p.balance && (!balance || p.balance.as_of > balance.as_of)) balance = p.balance
     for (const m of p.movements) {
       parsedRows++
       if (byKey.has(m.dedupe_key)) { dup++; continue }
-      const { amount_agorot, original_amount_agorot, ...rest } = m
+      const { amount_agorot, original_amount_agorot, balance_after_agorot, ...rest } = m
       byKey.set(m.dedupe_key, {
         ...rest,
         amount: agorotToDecimal(amount_agorot),
         original_amount: original_amount_agorot === null ? null : agorotToDecimal(original_amount_agorot),
+        balance_after: balance_after_agorot == null ? null : agorotToDecimal(balance_after_agorot),
         category_id: categorize(m, rules, unassignedId),
       })
     }
@@ -414,5 +501,6 @@ export function buildImport(files: ImportFile[], rules: FinRule[], unassignedId:
     stats: { files_seen: files.length, files_ok: ok, skipped, rows_parsed: parsedRows, rows_unique: byKey.size, rows_duplicate_in_files: dup, private_rows: privateRows },
     balance,
     files: files.map((f) => ({ path: f.path, status: f.parsed.status, rows: f.parsed.movements.length, reason: f.parsed.reason })),
+    fingerprints: [...fps.values()],
   }
 }

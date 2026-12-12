@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { CF_KEYS, useFinanceCategories, useFinanceMovements } from '@/lib/cashflowData'
 import type { ReconAlias, ReconDecision, ReconExpense } from '@/lib/expenseMatch'
+import type { Fingerprint, MovementLabel } from '@/lib/movementEvidence'
 
 export const RECON_KEYS = {
   expenses: ['recon', 'paperless-expenses'] as const,
@@ -10,6 +11,8 @@ export const RECON_KEYS = {
   aliases: ['recon', 'aliases'] as const,
   syncs: ['recon', 'syncs'] as const,
   months: ['recon', 'months'] as const,
+  fingerprints: ['recon', 'private-fingerprints'] as const, // Repair 71
+  labels: ['recon', 'movement-labels'] as const, // Repair 71
 }
 const must = <T,>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data }
 /** "1234.56" → 123456 agorot without floating point */
@@ -47,15 +50,36 @@ export function useReconData() {
   const aliasesQ = useQuery({ queryKey: RECON_KEYS.aliases, queryFn: async () => must(await supabase.from('supplier_aliases').select('merchant_norm, supplier_key')) as ReconAlias[] })
   const syncsQ = useQuery({ queryKey: RECON_KEYS.syncs, queryFn: async () => must(await supabase.from('paperless_expense_syncs').select('*').order('started_at', { ascending: false }).limit(20)) as ReconSync[] })
   const monthsQ = useQuery({ queryKey: RECON_KEYS.months, queryFn: async () => must(await supabase.from('expense_recon_months').select('*')) as ReconMonthRow[] })
-  const all = [movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ]
+  // Repair 71: private-account credit fingerprints (date, amount, אסמכתא — used only to recognise owner withdrawals) + Oren's labels
+  const fingerprintsQ = useQuery({ queryKey: RECON_KEYS.fingerprints, queryFn: fetchFingerprints })
+  const labelsQ = useQuery({ queryKey: RECON_KEYS.labels, queryFn: async () => must(await supabase.from('movement_labels').select('movement_id, label')) as MovementLabel[] })
+  const all = [movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ]
   return {
-    movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ,
+    movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ,
     loading: all.some((q) => q.isLoading),
     error: (all.find((q) => q.error)?.error as Error | undefined) ?? null,
     refetchAll: () => Promise.all(all.map((q) => q.refetch())),
   }
 }
-export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements]
+export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements, RECON_KEYS.labels, RECON_KEYS.fingerprints]
+
+/** Repair 71 — fingerprints only (no description exists in the table). Paged. */
+export async function fetchFingerprints(): Promise<Fingerprint[]> {
+  const out: Fingerprint[] = []
+  for (let from = 0; ; from += 1000) {
+    const rows = must(await supabase.from('private_credit_fingerprints').select('id, txn_date, amount, reference').order('id').range(from, from + 999)) as { id: string; txn_date: string; amount: string; reference: string | null }[]
+    for (const r of rows) out.push({ id: r.id, txn_date: r.txn_date, amount: decToAg(r.amount), reference: r.reference })
+    if (rows.length < 1000) return out
+  }
+}
+/** Repair 71 — Oren's "מי זה?" (one label per movement; an empty text deletes it). */
+export async function saveMovementLabel(movement_id: string, label: string) {
+  const t = label.trim()
+  const r = t
+    ? await supabase.from('movement_labels').upsert({ movement_id, label: t }, { onConflict: 'movement_id' }).select('id')
+    : await supabase.from('movement_labels').delete().eq('movement_id', movement_id).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
 
 export { coveredMonths } from '@/lib/expenseMatch'
 

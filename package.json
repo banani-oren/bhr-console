@@ -19,7 +19,8 @@
     "test:cashflow": "node scripts/test-cashflow.mjs",
     "test:finance-import": "node scripts/test-finance-import.mjs",
     "test:expense-match": "node scripts/test-expense-match.mjs",
-    "test:invoice-mail": "node scripts/test-invoice-mail.mjs"
+    "test:invoice-mail": "node scripts/test-invoice-mail.mjs",
+    "test:movement-evidence": "node scripts/test-movement-evidence.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

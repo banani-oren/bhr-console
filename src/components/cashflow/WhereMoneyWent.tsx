@@ -43,7 +43,9 @@ const MOV_COLS: DrillColumn[] = [
 ]
 const movItems = (ms: FinMov[]) => ms.map((m) => ({
   id: m.id, dealId: null, clientId: null, client: m.description.trim(), desc: payerLabel(m), date: m.txn_date, planned: m.charge_date,
-  text: m.original_currency && m.original_currency !== 'ILS' && m.original_amount != null ? `${(m.original_amount / 100).toFixed(2)} ${m.original_currency}` : m.amount < 0 ? 'זיכוי' : m.kind === 'transfer' ? 'העברה' : null,
+  // Repair 71: + the provider's note, a non-ordinary transaction type and the bank reference (additive)
+  text: [m.original_currency && m.original_currency !== 'ILS' && m.original_amount != null ? `${(m.original_amount / 100).toFixed(2)} ${m.original_currency}` : m.amount < 0 ? 'זיכוי' : m.kind === 'transfer' ? 'העברה' : null,
+    m.provider_note || null, m.txn_type && m.txn_type !== 'רגילה' ? m.txn_type : null, m.reference ? `אסמכתא ${m.reference}` : null].filter(Boolean).join(' · ') || null,
   amount: m.amount, plainClient: true,
 }))
 

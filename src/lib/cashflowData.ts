@@ -25,13 +25,13 @@ export const CF_KEYS = {
 }
 
 // ── Repair 68: imported bank + card movements (admin only by RLS) ──
-const MOV_COLS = 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency'
+const MOV_COLS = 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency, provider_category, value_date, reference, balance_after, txn_type, provider_note, fx_rate, pay_method' // Repair 71: + row details
 /** Every movement (paged — PostgREST returns at most 1000 rows per request). */
 export async function fetchFinanceMovements(): Promise<FinMov[]> {
   const out: FinMov[] = []
   for (let from = 0; ; from += 1000) {
-    const rows = must(await supabase.from('finance_movements').select(MOV_COLS).order('charge_date').order('id').range(from, from + 999)) as (Omit<FinMov, 'amount' | 'original_amount'> & { amount: string; original_amount: string | null })[]
-    for (const r of rows) out.push({ ...r, amount: decToAgorot(r.amount), original_amount: r.original_amount == null ? null : decToAgorot(r.original_amount) })
+    const rows = must(await supabase.from('finance_movements').select(MOV_COLS).order('charge_date').order('id').range(from, from + 999)) as (Omit<FinMov, 'amount' | 'original_amount' | 'balance_after'> & { amount: string; original_amount: string | null; balance_after: string | null })[]
+    for (const r of rows) out.push({ ...r, amount: decToAgorot(r.amount), original_amount: r.original_amount == null ? null : decToAgorot(r.original_amount), balance_after: r.balance_after == null ? null : decToAgorot(r.balance_after) })
     if (rows.length < 1000) return out
   }
 }

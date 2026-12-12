@@ -16,6 +16,16 @@ export type FinMov = {
   category_id: string | null
   original_amount?: number | null
   original_currency?: string | null
+  // Repair 71: row details (null when the source has none)
+  value_date?: string | null
+  reference?: string | null
+  /** agorot */
+  balance_after?: number | null
+  txn_type?: string | null
+  provider_note?: string | null
+  fx_rate?: string | null
+  pay_method?: string | null
+  provider_category?: string | null
 }
 export type FinCat = { id: string; name: string; savable: boolean; sort: number; hint: string | null }
 

@@ -16,7 +16,7 @@ export const sheetsOf = (buf) => { const wb = XLSX.read(buf, { type: 'buffer', r
 export function parseBuffer(rel, buf, opts) {
   const kind = F.fileKind(rel)
   if (kind === 'ignore') return { status: 'ignored', source: null, movements: [] }
-  if (kind === 'bank') return F.parseBankHtml(new TextDecoder('utf-8').decode(buf), opts)
+  if (kind === 'bank') return F.parseBankBytes(new Uint8Array(buf), opts, sheetsOf) // Repair 71: HTML .xls or real .xlsx
   const sheets = sheetsOf(buf)
   if (kind === 'max') return F.parseMax(sheets, opts)
   if (kind === 'cal') return F.parseCal(sheets, opts)

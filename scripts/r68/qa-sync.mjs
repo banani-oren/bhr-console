@@ -64,7 +64,7 @@ function mockMs(o = {}) {
 const encKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64')
 function memStore(conn) {
   const db = { conn: { ...conn }, settings: { business_account_suffix: '769', private_cards: ['9333'], folder_path: 'BANANI HR/BHR OFFICE/FINANCE', folder_url: 'https://example.sharepoint.com/sites/x/Shared Documents/BANANI HR/BHR OFFICE/FINANCE', drive_id: null, folder_item_id: null },
-    movements: new Map(), files: new Map(), runs: [], balances: ['2026-12-10'] }
+    movements: new Map(), files: new Map(), runs: [], balances: ['2026-12-10'], fingerprints: new Map() }
   return { db, store: {
     settings: async () => db.settings, connection: async () => db.conn, saveConnection: async (_p, patch) => { Object.assign(db.conn, patch) },
     saveFolderIds: async (d, i) => { db.settings.drive_id = d; db.settings.folder_item_id = i },
@@ -72,6 +72,7 @@ function memStore(conn) {
     knownFiles: async () => [...db.files.values()].map((x) => ({ path: x.path, etag: x.etag })),
     startRun: async () => { db.runs.push({ id: 'run' + db.runs.length }); return 'run' + (db.runs.length - 1) },
     insertMovements: async (rows) => { let n = 0; for (const r of rows) if (!db.movements.has(r.dedupe_key)) { db.movements.set(r.dedupe_key, r); n++ } return n },
+    insertFingerprints: async (rows) => { let n = 0; for (const r of rows) if (!db.fingerprints.has(r.dedupe_key)) { db.fingerprints.set(r.dedupe_key, r); n++ } return n },
     saveFiles: async (rows) => { for (const r of rows) db.files.set(r.path, r) },
     latestBalanceDate: async () => db.balances.sort().at(-1) ?? null, insertBalance: async (a) => { db.balances.push(a) },
     finishRun: async (id, patch) => { Object.assign(db.runs.find((r) => r.id === id), patch) },
@@ -123,5 +124,28 @@ check('hasFilesScope', [H.G.hasFilesScope('Files.Read.All Mail.Send'), H.G.hasFi
 { const { store } = memStore({ refresh_token_enc: rt, last_error: null, granted_scopes: null }); const r = await H.handle({}, deps(store, mockMs({ folderMissing: true }).f)); check('folder not found → Hebrew error', r.json.code, 'sync_failed') }
 { const { store } = memStore({ refresh_token_enc: rt, last_error: null, granted_scopes: null }); store.settings = async () => ({ business_account_suffix: '', private_cards: [], folder_path: 'x', folder_url: null, drive_id: null, folder_item_id: null })
   const r = await H.handle({}, deps(store, mockMs().f)); check('no business account configured → refused before reading', r.json.code, 'not_configured') }
+
+// ── Repair 71: the private statement as a real .xlsx → credit fingerprints ONLY; a business .xlsx → movements with details ──
+{
+  const privX = xlsxOf([['יתרה ותנועות בחשבון'], [''], ['מספר חשבון:', '999-000390 ישראל'], [''], ['יתרה בחשבון:', -50, 'לתאריך -', 46368.5], [''], ['תאריך', 'תאריך ערך', 'סוג תנועה', 'זכות', 'חובה', 'יתרה בש"ח', 'אסמכתא'],
+    [46023, '', 'יומן זכות', 7000, '', -10, '824'], [46023, '', 'משיכה פרטית', '', 300, -20, '5'], [''], ['תנועות היום'], [46368, '', 'יומן זכות', 1, '', '', '9']], 'Sheet 1')
+  const busX = xlsxOf([['מספר חשבון:', '999-000769 ישראל'], ['יתרה בחשבון:', -900, 'לתאריך -', 46368.5], ['תאריך', 'תאריך ערך', 'סוג תנועה', 'זכות', 'חובה', 'יתרה בש"ח', 'אסמכתא'],
+    [46023, '', 'העברה באינטרנט (י)', '', 7000, -77, '824']], 'Sheet 1')
+  items.children.fBank.push({ id: 'b3', name: 'AccountActivity (9).xlsx', file: {}, eTag: 'b3v1', parentReference: { driveId: DRIVE, path: ROOTP + '/FINANCE/דפי חשבון' } },
+    { id: 'b4', name: 'AccountActivity (10).xlsx', file: {}, eTag: 'b4v1', parentReference: { driveId: DRIVE, path: ROOTP + '/FINANCE/דפי חשבון' } })
+  items.content.b3 = privX; items.content.b4 = busX
+  const { store, db } = memStore({ refresh_token_enc: rt, last_error: null, granted_scopes: null })
+  const noSuffix = await H.handle({}, deps(store, mockMs().f))
+  check('R71: without private_account_suffix the private .xlsx is skipped whole (no fingerprints)', [noSuffix.json.fingerprints_inserted, db.fingerprints.size], [0, 0])
+  const { store: s2, db: d2 } = memStore({ refresh_token_enc: rt, last_error: null, granted_scopes: null })
+  d2.settings.private_account_suffix = '390'
+  const r = await H.handle({}, deps(s2, mockMs().f))
+  check('R71: private .xlsx → credit fingerprints only (date, amount, אסמכתא), "תנועות היום" ignored', [r.json.fingerprints_inserted, [...d2.fingerprints.values()].map((f) => [f.txn_date, f.amount, f.reference])], [1, [['2026-01-01', '7000.00', '824']]])
+  check('R71: fingerprints carry no description / balance / account', Object.keys([...d2.fingerprints.values()][0]).sort(), ['amount', 'dedupe_key', 'reference', 'txn_date'])
+  check('R71: nothing of the private account in movements or balances', [[...d2.movements.values()].some((m) => /משיכה פרטית|יומן זכות|390/.test(JSON.stringify(m))), d2.balances.length], [false, 2])
+  const bx = [...d2.movements.values()].find((m) => m.description.startsWith('העברה באינטרנט'))
+  check('R71: business .xlsx parsed with details (אסמכתא, balance after)', bx && [bx.amount, bx.reference, bx.balance_after], ['7000.00', '824', '-77.00'])
+  check('R71: the run records the fingerprint count', d2.runs[0].files_skipped.private_credit_fingerprints, 1)
+}
 console.log(`\n${passes} passed, ${fails} failed`)
 if (fails) process.exit(1)

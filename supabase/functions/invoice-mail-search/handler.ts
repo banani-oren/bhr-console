@@ -11,6 +11,7 @@
 // Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
 // code against a MOCK Microsoft. No environment flag swaps the mock in production. One attempt per send; no automatic retry.
 import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement } from './lib/expenseMatch.ts'
+import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import {
   buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
   MAX_FORWARDS_PER_CLICK, missingListHtml, missingSubject, monthlyRunDue, nextWorkingSlot, OREN_EMAIL, PAPERLESS_INBOX_RE, pickBest,
@@ -61,21 +62,25 @@ async function page(admin: Sb, table: string, cols: string) {
   }
 }
 export async function loadRecon(admin: Sb): Promise<Recon> {
-  const [movs, cats, exps, decs, aliases, syncs, settings] = await Promise.all([
-    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency'),
+  const [movs, cats, exps, decs, aliases, syncs, settings, fps] = await Promise.all([
+    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency, reference'),
     admin.from('finance_categories').select('id, name').then(must),
     page(admin, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
     admin.from('expense_recon_decisions').select('*').then(must),
     admin.from('supplier_aliases').select('merchant_norm, supplier_key, supplier_name').then(must),
     admin.from('paperless_expense_syncs').select('status, window_from, window_to').then(must),
     admin.from('cashflow_settings').select('vat_rate_bp').limit(1).then(must),
+    page(admin, 'private_credit_fingerprints', 'id, txn_date, amount, reference'), // Repair 71
   ])
   const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
+  const movements = movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[]
+  const owner = ownerTransfers(movements as unknown as EvMovement[], fps.map((f) => ({ ...f, amount: dec(f.amount) })) as unknown as Fingerprint[])
   const r = reconcileExpenses({
-    movements: movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[],
+    movements,
     expenses: exps.map((e) => ({ ...e, amount_total: dec(e.amount_total), vat: dec(e.vat) })) as unknown as ReconExpense[],
     decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
     coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
+    ownerTransferIds: new Set(owner.keys()),
   })
   const aliasNames = new Map<string, string[]>()
   for (const a of aliases as { merchant_norm: string; supplier_name: string | null; supplier_key: string }[]) aliasNames.set(a.merchant_norm, [...(aliasNames.get(a.merchant_norm) ?? []), a.supplier_name ?? a.supplier_key])

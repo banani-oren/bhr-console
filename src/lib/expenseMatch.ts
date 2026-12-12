@@ -64,6 +64,8 @@ export type MovementResult = {
   flags: { decision: ReconDecision['decision']; reason: string | null; id: string }[]
   /** why it needs no invoice: the category or Oren's reason */
   why?: string | null
+  /** Repair 71: set when the status came from an automatic rule (owner withdrawal B1 / payroll B6), not from Oren or a category */
+  auto?: 'owner' | 'payroll' | null
 }
 export type ExpenseResult = {
   e: ReconExpense
@@ -73,6 +75,10 @@ export type ExpenseResult = {
 }
 export type ReconResult = { movements: MovementResult[]; expenses: ExpenseResult[] }
 
+// Repair 71 (kept here, not imported, so the edge copy of this file stays self-contained)
+export const OWNER_WHY = 'העברה לחשבון הפרטי (משיכת בעלים)'
+export const PAYROLL_WHY = 'משכורות'
+export const PAYROLL_DESC_RE = /משכורת|משכורות/
 export const EXCLUDED_CATEGORIES = ['מסים ורשויות', 'שכר', 'פנסיה וקופות', 'הלוואות (החזר קרן)', 'ריבית ועמלות בנק', 'חיסכון/קרן כספית']
 export const PRIVATE_CATEGORY = 'פרטי בכרטיס העסקי'
 export const AMOUNT_TOL = 100 // ₪1
@@ -126,6 +132,8 @@ export function reconcileExpenses(input: {
   aliases: ReconAlias[]
   /** months ('YYYY-MM') that a Paperless sync covers; a movement of another month is "pending_source" instead of missing */
   coveredMonths?: Set<string> | null
+  /** Repair 71 B1: business bank debits that arrived in the owner's private account (same date + amount) → "לא דורש חשבונית" automatically, unless Oren confirmed a document for them */
+  ownerTransferIds?: Set<string> | null
 }): ReconResult {
   const active = input.decisions.filter((d) => !d.revoked_at).sort((a, b) => a.created_at.localeCompare(b.created_at))
   const movs = input.movements.filter(isCandidate)
@@ -153,8 +161,14 @@ export function reconcileExpenses(input: {
     const last = [...fl].reverse().find((f) => f.decision === 'private' || f.decision === 'no_invoice')
     if (last?.decision === 'private') { res.set(m.id, { m, status: 'private', expenseIds: [], flags: fl, why: 'סומן כפרטי' }); continue }
     if (last?.decision === 'no_invoice') { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: last.reason }); continue }
+    // Repair 71 B1: a transfer to the owner's private account needs no invoice (auto) — Oren's own confirm of a document wins
+    if (input.ownerTransferIds?.has(m.id) && !active.some((d) => d.decision === 'confirm_match' && d.movement_id === m.id)) {
+      res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: OWNER_WHY, auto: 'owner' }); continue
+    }
     if (m.category === PRIVATE_CATEGORY) { res.set(m.id, { m, status: 'private', expenseIds: [], flags: fl, why: m.category }); continue }
     if (m.category && EXCLUDED_CATEGORIES.includes(m.category)) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: m.category }); continue }
+    // Repair 71 B6: "תשלום משכורות" from the bank = salaries (normally already in the category שכר)
+    if (m.source === 'bank' && PAYROLL_DESC_RE.test(m.description)) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: PAYROLL_WHY, auto: 'payroll' }); continue }
     open.push(m)
   }
   // 2) Oren's confirmed matches (N movements ↔ 1 document allowed)

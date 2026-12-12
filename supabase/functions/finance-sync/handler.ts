@@ -3,7 +3,7 @@
 // READ-ONLY on Microsoft: only GET requests exist in this file (no Graph write call). Every item must sit under the
 // configured folder (drive + path checked on the server); anything else is rejected and never downloaded.
 // Dependency-injected (store, fetch, xlsx reader) so scripts/r68/qa-sync.mjs runs it against a mock Graph + an in-memory store.
-import { buildImport, fileKind, parseAmex, parseBankHtml, parseCal, parseMax, type FinRule, type ImportFile, type ImportRow, type ParsedFile, type ParseOpts, type Sheet } from './lib/financeImport.ts'
+import { buildImport, fileKind, parseAmex, parseBankBytes, parseCal, parseMax, type FingerprintRow, type FinRule, type ImportFile, type ImportRow, type ParsedFile, type ParseOpts, type Sheet } from './lib/financeImport.ts'
 import { decryptText, encryptText, toB64Url } from './lib/tokenCrypto.ts'
 import { MsError, hasFilesScope, refreshFilesTokens, type Fetch, type MsCfg } from './lib/msGraph.ts'
 
@@ -13,6 +13,8 @@ export const MSG_NEEDS_CONSENT = 'כדי לסנכרן דפי בנק ואשראי
 export type SyncSettings = {
   business_account_suffix: string; private_cards: string[]; folder_path: string; folder_url: string | null
   drive_id: string | null; folder_item_id: string | null
+  /** Repair 71: last digits of the owner's private account (credits → fingerprints only); null → that file is skipped whole */
+  private_account_suffix?: string | null
 }
 export type SyncConn = { refresh_token_enc: string | null; last_error: string | null; granted_scopes: string | null }
 export type KnownFile = { path: string; etag: string | null }
@@ -26,6 +28,8 @@ export interface SyncStore {
   knownFiles(): Promise<KnownFile[]>
   startRun(profileId: string): Promise<string>
   insertMovements(rows: (ImportRow & { sync_run_id: string })[]): Promise<number>
+  /** Repair 71: private-account credit fingerprints (date, amount, אסמכתא) — insert-only, deduped */
+  insertFingerprints(rows: FingerprintRow[]): Promise<number>
   saveFiles(rows: { path: string; etag: string | null; status: string; rows: number; last_run_id: string }[]): Promise<void>
   latestBalanceDate(): Promise<string | null>
   insertBalance(asOf: string, amountAgorot: number, note: string): Promise<void>
@@ -109,7 +113,7 @@ export function parseBytes(rel: string, bytes: Uint8Array, opts: ParseOpts, shee
   const empty = (status: ParsedFile['status'], reason?: string): ParsedFile => ({ status, source: null, movements: [], balance: null, rolling: [], privateRows: 0, reason } as unknown as ParsedFile)
   if (kind === 'ignore') return empty('ignored')
   try {
-    if (kind === 'bank') return parseBankHtml(new TextDecoder('utf-8').decode(bytes), opts)
+    if (kind === 'bank') return parseBankBytes(bytes, opts, sheetsOf) // Repair 71: HTML .xls or real .xlsx, either account
     const sheets = sheetsOf(bytes)
     if (kind === 'max') return parseMax(sheets, opts)
     if (kind === 'cal') return parseCal(sheets, opts)
@@ -159,7 +163,7 @@ export async function handle(body: Record<string, unknown>, d: Deps): Promise<Re
     const known = new Map((await d.store.knownFiles()).map((k) => [k.path, k.etag]))
     const changed = files.filter((x) => fileKind(x.rel) !== 'ignore' && (!x.eTag || known.get(x.rel) !== x.eTag))
     const unchanged = files.length - changed.length
-    const opts: ParseOpts = { businessAccountSuffix: s.business_account_suffix, privateCards: s.private_cards ?? [] }
+    const opts: ParseOpts = { businessAccountSuffix: s.business_account_suffix, privateCards: s.private_cards ?? [], privateAccountSuffix: s.private_account_suffix ?? null }
     const parsed: (ImportFile & { etag: string | null })[] = []
     for (let i = 0; i < changed.length; i += 4) {
       await Promise.all(changed.slice(i, i + 4).map(async (x) => {
@@ -175,6 +179,7 @@ export async function handle(body: Record<string, unknown>, d: Deps): Promise<Re
     let inserted = 0
     for (let i = 0; i < res.rows.length; i += 500) inserted += await d.store.insertMovements(res.rows.slice(i, i + 500).map((r) => ({ ...r, sync_run_id: runId })))
     await d.store.saveFiles(parsed.map((p) => ({ path: p.path, etag: p.etag, status: p.parsed.status, rows: p.parsed.movements.length, last_run_id: runId })))
+    const fingerprints = res.fingerprints.length ? await d.store.insertFingerprints(res.fingerprints) : 0
     let balance: string | null = null
     if (res.balance) {
       const latest = await d.store.latestBalanceDate()
@@ -185,10 +190,10 @@ export async function handle(body: Record<string, unknown>, d: Deps): Promise<Re
     }
     await d.store.finishRun(runId, {
       finished_at: d.now().toISOString(), files_seen: files.length, files_imported: res.stats.files_ok,
-      files_skipped: { ...res.stats.skipped, unchanged }, rows_inserted: inserted,
+      files_skipped: { ...res.stats.skipped, unchanged, private_credit_fingerprints: fingerprints }, rows_inserted: inserted,
       rows_duplicate: res.stats.rows_duplicate_in_files + (res.rows.length - inserted), errors,
     })
-    return ok({ run_id: runId, files_seen: files.length, files_changed: changed.length, rows_inserted: inserted, balance_inserted: balance, errors })
+    return ok({ run_id: runId, files_seen: files.length, files_changed: changed.length, rows_inserted: inserted, fingerprints_inserted: fingerprints, balance_inserted: balance, errors })
   } catch (e) {
     const code = e instanceof MsError ? e.code : 'internal'
     errors.push(code)
@@ -204,7 +209,7 @@ export async function handle(body: Record<string, unknown>, d: Deps): Promise<Re
 export function supabaseStore(admin: any): SyncStore {
   const must = <T,>(r: { data: T; error: { message: string } | null }) => { if (r.error) throw new Error(r.error.message); return r.data }
   return {
-    settings: async () => must(await admin.from('finance_sync_settings').select('business_account_suffix, private_cards, folder_path, folder_url, drive_id, folder_item_id').single()),
+    settings: async () => must(await admin.from('finance_sync_settings').select('business_account_suffix, private_cards, folder_path, folder_url, drive_id, folder_item_id, private_account_suffix').single()),
     connection: async (pid) => must(await admin.from('ms_mail_connections').select('refresh_token_enc, last_error, granted_scopes').eq('profile_id', pid).maybeSingle()),
     saveConnection: async (pid, patch) => { must(await admin.from('ms_mail_connections').update(patch).eq('profile_id', pid)) },
     saveFolderIds: async (driveId, itemId) => { must(await admin.from('finance_sync_settings').update({ drive_id: driveId, folder_item_id: itemId }).eq('singleton', true)) },
@@ -216,6 +221,7 @@ export function supabaseStore(admin: any): SyncStore {
     knownFiles: async () => must(await admin.from('finance_sync_files').select('path, etag')),
     startRun: async (pid) => (must(await admin.from('finance_sync_runs').insert({ trigger: 'sync', created_by: pid }).select('id').single()) as { id: string }).id,
     insertMovements: async (rows) => (must(await admin.from('finance_movements').upsert(rows, { onConflict: 'dedupe_key', ignoreDuplicates: true }).select('id')) as unknown[]).length,
+    insertFingerprints: async (rows) => (must(await admin.from('private_credit_fingerprints').upsert(rows, { onConflict: 'dedupe_key', ignoreDuplicates: true }).select('id')) as unknown[]).length,
     saveFiles: async (rows) => { if (rows.length) must(await admin.from('finance_sync_files').upsert(rows.map((r) => ({ ...r, updated_at: new Date().toISOString() })))) },
     latestBalanceDate: async () => ((must(await admin.from('cashflow_bank_balances').select('as_of').order('as_of', { ascending: false }).limit(1)) as { as_of: string }[])[0]?.as_of ?? null),
     insertBalance: async (asOf, amount, note) => { must(await admin.from('cashflow_bank_balances').insert({ as_of: asOf, amount_agorot: amount, note, created_by: null })) },
