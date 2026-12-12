@@ -10,9 +10,9 @@ import { Target } from 'lucide-react'
 import { usePlanBasis } from '@/lib/cashflowData'
 import { targetBar, type DueParts } from '@/lib/dashboardMoney'
 import { cn } from '@/lib/utils'
+// Repair 65: the SAME formatter as the due card and the drills (agorot shown when not round) — one number, one look
+import { money } from '@/components/DrillDownDialog'
 
-const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
-const money = (ag: number) => ILS0.format(Math.round(ag / 100))
 const pct = (part: number, whole: number) => (whole > 0 ? Math.max(0, Math.min(100, Math.round((part * 1000) / whole) / 10)) : 0)
 export const STRIPES = 'repeating-linear-gradient(-45deg, #86efac 0 6px, #dcfce7 6px 12px)'
 export const AMBER_STRIPES = 'repeating-linear-gradient(-45deg, #fcd34d 0 6px, #fef3c7 6px 12px)'

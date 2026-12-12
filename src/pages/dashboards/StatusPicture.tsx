@@ -105,7 +105,7 @@ function Row({ title, hint, children, testid, titleNote }: { title: string; hint
   return (
     <div className="grid grid-cols-1 gap-2 border-t border-border/60 py-3 first:border-t-0 lg:grid-cols-[11rem_1fr]" data-testid={testid}>
       <div>
-        <p className="text-sm font-semibold text-foreground">{title}{titleNote && <span className="mr-1 text-xs font-normal text-muted-foreground" data-testid={testid + '-note'}>{titleNote}</span>}</p>
+        <p className="text-sm font-semibold text-foreground">{title}{titleNote && <span className="mr-1 inline-block whitespace-nowrap text-xs font-normal text-muted-foreground" data-testid={testid + '-note'}>{titleNote}</span>}</p>
         {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
       </div>
       <div className={mobile ? 'flex flex-col gap-2' : 'flex flex-wrap gap-2'}>{children}</div>
