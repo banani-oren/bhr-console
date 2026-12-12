@@ -31,16 +31,17 @@ const must = (r) => { if (r.error) throw new Error(r.error.message); return r.da
 /** The page's inputs, read-only. today = Jerusalem date. */
 export async function loadReal() {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date())
-  const [settings, expenses, balances, ev, tx, cl, st, profiles, scenario] = await Promise.all([
+  const [settings, expenses, balances, ev, tx, cl, st, profiles, scenario, hr] = await Promise.all([
     svc.from('cashflow_settings').select('*').maybeSingle(),
     svc.from('cashflow_expenses').select('*').order('category').order('created_at').order('name'),
     svc.from('cashflow_bank_balances').select('id, as_of, amount_agorot, note, created_at').order('as_of', { ascending: false }).order('created_at', { ascending: false }),
     svc.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
-    svc.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date'),
-    svc.from('clients').select('id, name, payment_terms'),
+    svc.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date, kind, period_start, period_end'),
+    svc.from('clients').select('id, name, payment_terms, hourly_rate'),
     svc.from('service_types').select('id, name'),
     svc.from('profiles').select('*').not('bonus_model', 'is', null),
     svc.from('cashflow_scenario_items').select('*'),
+    svc.from('hours_log').select('client_id, client_name, hours, month, year').is('billed_transaction_id', null),
   ])
   const bonusEvents = await C.fetchBonusEvents(svc)
   const ym0 = today.slice(0, 7)
@@ -51,10 +52,10 @@ export async function loadReal() {
     today, settings: must(settings), expenses: must(expenses).map((e) => ({ ...e, amount_agorot: Number(e.amount_agorot) })),
     balances: must(balances).map((b) => ({ ...b, amount_agorot: Number(b.amount_agorot) })),
     events: must(ev), deals: must(tx), clients: must(cl), bonuses, serviceName: (d) => (d.service_type_id ? stName.get(d.service_type_id) : null) ?? d.service_type,
-    scenario: must(scenario), serviceNames: Object.fromEntries(must(st).map((s) => [s.id, s.name])),
+    scenario: must(scenario), hours: must(hr), serviceNames: Object.fromEntries(must(st).map((s) => [s.id, s.name])),
   }
 }
 export const inputOf = (d, o = {}) => ({
   today: d.today, settings: d.settings, expenses: d.expenses, balances: d.balances, events: d.events, deals: d.deals, clients: d.clients,
-  bonuses: d.bonuses, serviceNames: d.serviceNames, includePrivate: true, includeOverdue: d.settings.include_overdue_in_current_month, includePlanned: d.settings.include_planned_not_invoiced, ...o,
+  bonuses: d.bonuses, serviceNames: d.serviceNames, hours: d.hours, includePrivate: true, includeOverdue: d.settings.include_overdue_in_current_month, includePlanned: d.settings.include_planned_not_invoiced, ...o,
 })

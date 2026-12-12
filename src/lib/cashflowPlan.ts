@@ -503,3 +503,11 @@ export function creditLine(limitAgorot: number | string | null | undefined, bala
   const remaining = limit + balanceAgorot
   return { limit, remaining, low: remaining * 10 < limit }
 }
+
+/**
+ * Repair 66: the plan's required money IN per month, incl. VAT ('YYYY-MM' → agorot) = plan.result.months[i].inflow —
+ * the same number as Block 3's "יעד הכנסה לפי התוכנית" for a future month. Months past the horizon are absent.
+ */
+export function monthTargets(plan: CfPlan): Map<string, number> {
+  return new Map(plan.result.months.map((m) => [m.key, m.inflow]))
+}

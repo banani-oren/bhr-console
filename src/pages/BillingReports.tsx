@@ -11,7 +11,7 @@ import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { formatDate } from '@/lib/dates'
 import { cn } from '@/lib/utils'
-import { jerusalemYearMonth, toAgorot, fromAgorot, ungeneratedRemainderAgorot, isFallenDeal } from '@/lib/finance'
+import { jerusalemYearMonth, toAgorot, fromAgorot, billableRemainderAgorot, isFallenDeal } from '@/lib/finance'
 import {
   buildBillingEventPatch,
   isDueToInvoice,
@@ -381,8 +381,10 @@ export default function BillingReports() {
     if (unsentOnly) return [] // a remainder has no invoice, so it can never be an unsent one
     if (billBuckets.size > 0 && !billBuckets.has('not_billed')) return []
     const rows: RemainderRow[] = []
+    const stName = new Map(serviceTypes.map((t) => [t.id, t.name]))
     for (const d of deals) {
-      const amountAgorot = ungeneratedRemainderAgorot(d, d.billing_events ?? [])
+      // Repair 66: an unfilled position's remainder is "בתהליך גיוס" (cash flow), never a "טרם חויב" row
+      const amountAgorot = billableRemainderAgorot(d, d.billing_events ?? [], d.service_type_id ? stName.get(d.service_type_id) ?? null : null)
       if (amountAgorot <= 0) continue
       const what = [d.position_name, d.candidate_name].filter(Boolean).join(' · ')
       const period = d.period_start ? formatDate(d.period_start) + (d.period_end ? '–' + formatDate(d.period_end) : '') : ''
@@ -395,7 +397,7 @@ export default function BillingReports() {
         .filter(Boolean)
         .some((s) => String(s).toLowerCase().includes(searchDebounced)),
     )
-  }, [deals, dateRangeActive, billBuckets, searchDebounced, unsentOnly, fallenOnly])
+  }, [deals, serviceTypes, dateRangeActive, billBuckets, searchDebounced, unsentOnly, fallenOnly])
 
   const getRowSortValue = (r: Row, key: string): unknown => {
     if (r.kind === 'remainder') {

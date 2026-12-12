@@ -4,6 +4,7 @@ import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { fetchBonusEvents, type BonusEvent } from '@/lib/bonus'
+import type { HoursRow } from '@/lib/hoursForecast'
 import { DEFAULT_SETTINGS, addMonths, bonusInputs, buildCashflow, type CfBalance, type CfClient, type CfDeal, type CfEvent, type CfExpense, type CfInput, type CfSettings } from '@/lib/cashflow'
 import {
   RECOVER_DEFAULT, clampRecover, currentMonthTarget, planHorizon, recoverByMonth, requiredRevenuePlan, type CfScenarioItem,
@@ -47,19 +48,21 @@ export const useCfBalances = () => useQuery({
     .map((b) => ({ ...b, amount_agorot: Number(b.amount_agorot) })),
 })
 
-export type CfSources = { events: CfEvent[]; deals: CfDeal[]; clients: CfClient[]; serviceTypes: { id: string; name: string }[] }
+export type CfSources = { events: CfEvent[]; deals: CfDeal[]; clients: CfClient[]; serviceTypes: { id: string; name: string }[]; hours: HoursRow[] }
 /** The billing data the inflows and the taxes are computed from — one batch, no per-row query. */
 export const useCfSources = () => useQuery({
   queryKey: CF_KEYS.sources,
   queryFn: async (): Promise<CfSources> => {
     // Repair 63: + invoice_sent / invoice_send_date (insights), service type + close date (average per placement)
-    const [ev, tx, cl, st] = await Promise.all([
+    // Repair 66: + hours deals' kind / period, client hourly_rate, and every hours row not linked to a deal (unbilled hours)
+    const [ev, tx, cl, st, hr] = await Promise.all([
       supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
-      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date'),
-      supabase.from('clients').select('id, name, payment_terms'),
+      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date, kind, period_start, period_end'),
+      supabase.from('clients').select('id, name, payment_terms, hourly_rate'),
       supabase.from('service_types').select('id, name'),
+      supabase.from('hours_log').select('client_id, client_name, hours, month, year').is('billed_transaction_id', null),
     ])
-    return { events: must(ev) as CfEvent[], deals: must(tx) as CfDeal[], clients: must(cl) as CfClient[], serviceTypes: must(st) as { id: string; name: string }[] }
+    return { events: must(ev) as CfEvent[], deals: must(tx) as CfDeal[], clients: must(cl) as CfClient[], serviceTypes: must(st) as { id: string; name: string }[], hours: must(hr) as HoursRow[] }
   },
 })
 
@@ -152,6 +155,8 @@ export function usePlanBasis() {
       includePrivate: true, includeOverdue: s.include_overdue_in_current_month, includePlanned: s.include_planned_not_invoiced,
       // Repair 65: resolved service names → isOpenRecruitment ("בתהליך גיוס" remainders leave the forecast)
       serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])),
+      // Repair 66: unbilled שירות משאבי אנוש hours → inflow of the next month (hoursForecast.ts)
+      hours: sourcesQ.data.hours,
     }
   }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data])
   const base = useMemo(() => (input ? buildCashflow({ ...input, horizon }) : null), [input, horizon])

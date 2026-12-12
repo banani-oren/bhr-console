@@ -30,7 +30,7 @@ import { groupPaidEvents, jerusalemYearMonth, paidEventsInRange, sumEventIncome,
 import { normalizeLead } from '@/lib/bonus'
 import { YtdKpiRow, ServiceTypeBreakdown } from './YtdFinance'
 import StatusPicture from './StatusPicture'
-import { ungeneratedRemainderAgorot, fromAgorot } from '@/lib/finance'
+import { billableRemainderAgorot, fromAgorot } from '@/lib/finance'
 import {
   BarChart,
   Bar,
@@ -500,15 +500,20 @@ export default function AdminDashboard() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from('transactions')
-        .select('id, net_invoice_amount, placement_status, billing_events(amount, status)')
+        // Repair 66: + the isOpenRecruitment fields — an unfilled position's remainder is not "טרם חויב"
+        .select('id, net_invoice_amount, placement_status, service_type, service_type_id, close_date, candidate_name, work_start_date, service_types(name), billing_events(amount, status)')
       if (error) throw error
-      return (data ?? []) as unknown as { id: string; net_invoice_amount: number | string | null; placement_status: string | null; billing_events: { amount: number | string; status: string }[] }[]
+      return (data ?? []) as unknown as {
+        id: string; net_invoice_amount: number | string | null; placement_status: string | null
+        service_type: string | null; service_type_id: string | null; close_date: string | null; candidate_name: string | null; work_start_date: string | null
+        service_types: { name: string } | null; billing_events: { amount: number | string; status: string }[]
+      }[]
     },
   })
   const remainder = useMemo(() => {
     let agorot = 0, count = 0
     for (const d of dealRows ?? []) {
-      const a = ungeneratedRemainderAgorot(d, d.billing_events ?? [])
+      const a = billableRemainderAgorot(d, d.billing_events ?? [], d.service_types?.name ?? null)
       if (a > 0) { agorot += a; count += 1 }
     }
     return { sum: fromAgorot(agorot), count }

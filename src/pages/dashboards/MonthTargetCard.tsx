@@ -17,14 +17,16 @@ const pct = (part: number, whole: number) => (whole > 0 ? Math.max(0, Math.min(1
 export const STRIPES = 'repeating-linear-gradient(-45deg, #86efac 0 6px, #dcfce7 6px 12px)'
 export const AMBER_STRIPES = 'repeating-linear-gradient(-45deg, #fcd34d 0 6px, #fef3c7 6px 12px)'
 
-export default function MonthTargetCard({ mobile = false, due, dueLoading = false, dueError = false }: {
+export default function MonthTargetCard({ mobile = false, due, dueLoading = false, dueError = false, basis }: {
   mobile?: boolean
   /** "צריך להיכנס החודש" incl. VAT — null while תמונת מצב loads / fails */
   due: DueParts | null
   dueLoading?: boolean
   dueError?: boolean
+  /** Repair 66: the host's usePlanBasis() (StatusPicture also needs the plan for the month cards — computed ONCE) */
+  basis: ReturnType<typeof usePlanBasis>
 }) {
-  const { target, recoverMonths, base, loading, error } = usePlanBasis()
+  const { target, recoverMonths, base, loading, error } = basis
   const shell = 'mb-3 rounded-lg border border-green-200 bg-green-50/40 px-3 py-2.5'
   if (loading || (dueLoading && !due)) return <div className={shell} data-testid="month-target-loading"><p className="text-sm text-muted-foreground">טוען יעד החודש…</p></div>
   if (error || !target || dueError || !due) {

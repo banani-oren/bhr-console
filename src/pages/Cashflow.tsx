@@ -135,6 +135,7 @@ export default function Cashflow() {
       events: sourcesQ.data.events, deals: sourcesQ.data.deals, clients: sourcesQ.data.clients, bonuses,
       includePrivate, includeOverdue, includePlanned,
       serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])), // Repair 65
+      hours: sourcesQ.data.hours, // Repair 66: unbilled hours → inflow of the next month (same input as usePlanBasis)
     }
   }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned])
   // Repair 62: the 12-month forecast (the monthly view)

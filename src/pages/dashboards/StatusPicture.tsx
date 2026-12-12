@@ -31,7 +31,10 @@ import { Button } from '@/components/ui/button'
 import { nameWithStatus } from '@/lib/userStatus'
 import MonthTargetCard from '@/pages/dashboards/MonthTargetCard'
 import { dueIncVat, grossItems, type DueParts } from '@/lib/dashboardMoney'
-import { useCfSettings } from '@/lib/cashflowData'
+import { useCfSettings, usePlanBasis } from '@/lib/cashflowData'
+import { monthTargets } from '@/lib/cashflowPlan'
+import { monthVsTarget, type MonthVsTarget } from '@/lib/dashboardMoney'
+import type { HoursRow } from '@/lib/hoursForecast'
 import { DEFAULT_SETTINGS } from '@/lib/cashflow'
 import { cn } from '@/lib/utils'
 
@@ -42,32 +45,36 @@ type Loaded = {
   serviceTypes: { id: string; name: string }[]
   clients: ClientLink[]
   hours: PicHours[]
+  /** Repair 66: every hours row not linked to a deal (all work months) → row 5 "צפוי לחיוב" of the next month */
+  pendingHours: HoursRow[]
 }
 
 const QUERY_KEY = ['status-picture']
 const MobileCtx = createContext(false)
 
 async function load(month: number, year: number): Promise<Loaded> {
-  // ONE batch of five selects (no per-row queries). Admin RLS reads everything here.
-  const [ev, dl, st, cl, hr] = await Promise.all([
+  // ONE batch of selects (no per-row queries). Admin RLS reads everything here.
+  const [ev, dl, st, cl, hr, ph] = await Promise.all([
     supabase.from('billing_events').select('*'),
     supabase.from('transactions').select('*'),
     supabase.from('service_types').select('id, name'),
     supabase.from('clients').select('id, name, hourly_rate, company_id, paperless_client_id, paperless_client_name'),
     supabase.from('hours_log').select('client_id, client_name, hours').eq('month', month).eq('year', year).is('billed_transaction_id', null),
+    supabase.from('hours_log').select('client_id, client_name, hours, month, year').is('billed_transaction_id', null),
   ])
-  for (const r of [ev, dl, st, cl, hr]) if (r.error) throw r.error
+  for (const r of [ev, dl, st, cl, hr, ph]) if (r.error) throw r.error
   return {
     events: (ev.data ?? []) as unknown as PicEvent[],
     deals: (dl.data ?? []) as unknown as (PicDeal & Transaction)[],
     serviceTypes: (st.data ?? []) as { id: string; name: string }[],
     clients: (cl.data ?? []) as unknown as ClientLink[],
     hours: (hr.data ?? []) as unknown as PicHours[],
+    pendingHours: (ph.data ?? []) as unknown as HoursRow[],
   }
 }
 
 function Metric({
-  label, value, sub, onClick, testid, tone = 'default', disabled = false, compact = false,
+  label, value, sub, onClick, testid, tone = 'default', disabled = false, compact = false, children,
 }: {
   label: string
   value: string
@@ -77,6 +84,8 @@ function Metric({
   tone?: 'default' | 'good' | 'warn' | 'bad'
   disabled?: boolean
   compact?: boolean
+  /** Repair 66: extra content under the sub line (the month cards' target / bar / gap) */
+  children?: React.ReactNode
 }) {
   const mobile = useContext(MobileCtx)
   const color = tone === 'good' ? 'text-emerald-700' : tone === 'warn' ? 'text-amber-700' : tone === 'bad' ? 'text-red-600' : 'text-foreground'
@@ -96,6 +105,7 @@ function Metric({
       <span className="text-xs text-muted-foreground">{label}</span>
       <span className={cn(compact ? 'text-base' : 'text-xl', 'font-bold leading-tight', color)} data-testid={testid + '-value'}>{value}</span>
       {sub && <span className="text-[11px] leading-tight text-muted-foreground">{sub}</span>}
+      {children}
     </button>
   )
 }
@@ -110,6 +120,27 @@ function Row({ title, hint, children, testid, titleNote }: { title: string; hint
       </div>
       <div className={mobile ? 'flex flex-col gap-2' : 'flex flex-wrap gap-2'}>{children}</div>
     </div>
+  )
+}
+
+/**
+ * Repair 66: inside a "צפי לשלושה החודשים הבאים" card — "יעד ₪X", a thin bar (expected / target, capped at 100%) and
+ * "Y% מהיעד · חסר ₪Z" (amber) or "מעל היעד ב-₪Z" (green). Target and expected incl. VAT. Beyond the plan → nothing.
+ */
+function MonthVsTargetLine({ v, loading, error, testid }: { v: MonthVsTarget | null; loading: boolean; error: boolean; testid: string }) {
+  if (loading) return <span className="text-[11px] text-muted-foreground" data-testid={testid + '-target-loading'}>טוען יעד…</span>
+  if (error) return <span className="text-[11px] text-muted-foreground" data-testid={testid + '-target-error'}>היעד לא זמין</span>
+  if (!v) return null
+  return (
+    <span className="mt-1 flex w-full flex-col gap-1" data-testid={testid + '-target'} data-target={v.target} data-expected={v.expected} data-gap={v.gap}>
+      <span className="text-[11px] leading-tight text-muted-foreground">יעד <span dir="ltr" className="tabular-nums font-medium text-foreground">{money(v.target)}</span> <span className="text-[10px]">(כולל מע״מ)</span></span>
+      <span className="block h-1.5 w-full overflow-hidden rounded-full bg-muted" data-testid={testid + '-bar'} role="img" aria-label={`${v.pct ?? 0}% מהיעד`}>
+        <span className={cn('block h-full rounded-full', v.above ? 'bg-emerald-500' : 'bg-amber-400')} style={{ width: `${Math.round(v.fill * 100)}%` }} />
+      </span>
+      <span className={cn('text-[11px] leading-tight', v.above ? 'font-medium text-emerald-700' : 'text-amber-700')} data-testid={testid + '-gap'}>
+        {v.above ? <>מעל היעד ב-<span dir="ltr" className="tabular-nums">{money(-v.gap)}</span></> : <>{v.pct ?? 0}% מהיעד · חסר <span dir="ltr" className="tabular-nums">{money(v.gap)}</span></>}
+      </span>
+    </span>
   )
 }
 
@@ -262,14 +293,22 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
     return buildPicture({
       events: data.events, deals: data.deals,
       serviceNameById: new Map(data.serviceTypes.map((s) => [s.id, s.name])),
-      clients: data.clients, hours: data.hours, today,
+      clients: data.clients, hours: data.hours, today, pendingHoursRows: data.pendingHours,
     })
   }, [data, today])
+  // Repair 66: THE plan (usePlanBasis — the same one /cashflow shows), computed once here for the target card AND the month cards
+  const basis = usePlanBasis()
+  const targets = useMemo(() => (basis.plan ? monthTargets(basis.plan) : null), [basis.plan])
 
   // Repair 65: the VAT rate of the cash-flow settings (same query as the plan basis); both dashboard cards use it
   const cfSettings = useCfSettings()
   const vatBp = cfSettings.data?.vat_rate_bp ?? DEFAULT_SETTINGS.vat_rate_bp
   const due: DueParts | null = useMemo(() => (pic ? dueIncVat(pic, vatBp) : null), [pic, vatBp])
+  // Repair 66: each forecast month against its target (incl. VAT, per line); null = beyond the plan / plan not loaded
+  const monthVs = useMemo(() => (pic?.row5.months ?? []).map((m) => {
+    const t = targets?.get(m.key)
+    return t == null ? null : monthVsTarget(grossItems(m.items, vatBp).reduce((s, i) => s + i.amount, 0), t)
+  }), [pic, targets, vatBp])
 
   const clientById = useMemo(() => new Map((data?.clients ?? []).map((c) => [c.id, c])), [data])
   const serviceNameById = useMemo(() => new Map((data?.serviceTypes ?? []).map((s) => [s.id, s.name])), [data])
@@ -339,7 +378,12 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
       case 'r4rem': return { id: key, title: 'יתרות שטרם נוצר להן חיוב', subtitle: 'סכום העסקה פחות חיובים קיימים — אין עדיין אירוע חיוב', columns: COLS.rem, items: r.row4.remainder }
       case 'm1': case 'm2': case 'm3': {
         const m = r.row5.months[Number(key[1]) - 1]
-        return { id: key, title: `צפי גבייה — ${m.label}`, subtitle: `חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`, columns: COLS.fc, items: m.items }
+        const v = monthVs[Number(key[1]) - 1]
+        return {
+          id: key, title: `צפי גבייה — ${m.label}`, subtitle: `חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`, columns: COLS.fc, items: m.items,
+          // Repair 66: the month's target and gap at the top (incl. VAT)
+          topNote: v ? `יעד החודש לפי התוכנית ${money(v.target)} · צפוי ${money(v.expected)} (כולל מע״מ) · ${v.above ? `מעל היעד ב-${money(-v.gap)}` : `${v.pct ?? 0}% מהיעד · חסר ${money(v.gap)}`}` : undefined,
+        }
       }
       case 'nodue': return { id: key, title: 'ללא תאריך פירעון', subtitle: 'חויב, אך תנאי התשלום של הלקוח לא מוגדרים', columns: COLS.open, items: r.row5.noDueItems }
       case 'open': return { id: key, title: 'השמות גיוס פתוחות', subtitle: 'גיוס שטרם אויש: ללא תאריך סגירה, או ללא מועמד וללא תאריך תחילת עבודה', columns: COLS.deals, items: r.row6.open }
@@ -406,7 +450,7 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
           {isFetching && !isLoading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
         </CardHeader>
         <CardContent>
-          <MonthTargetCard mobile={mobile} due={due} dueLoading={isLoading} dueError={isError} />
+          <MonthTargetCard mobile={mobile} due={due} dueLoading={isLoading} dueError={isError} basis={basis} />
           {isLoading ? (
             <p className="py-6 text-center text-sm text-muted-foreground" data-testid="picture-loading">טוען תמונת מצב…</p>
           ) : isError || !pic ? (
@@ -446,7 +490,9 @@ export default function StatusPicture({ variant = 'desktop' }: { variant?: 'desk
 
               <Row title="צפי לשלושה החודשים הבאים" hint="חויב לפי מועד פירעון + צפוי לחיוב" testid="row-forecast">
                 {pic.row5.months.map((m, idx) => (
-                  <Metric key={m.key} label={m.label} value={money(m.total)} sub={`חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`} onClick={drill('m' + (idx + 1))} testid={`m-m${idx + 1}`} />
+                  <Metric key={m.key} label={m.label} value={money(m.total)} sub={`חויב ${money(m.billed)} · צפוי לחיוב ${money(m.planned)}`} onClick={drill('m' + (idx + 1))} testid={`m-m${idx + 1}`}>
+                    <MonthVsTargetLine v={monthVs[idx]} loading={basis.loading} error={!!basis.error} testid={`m-m${idx + 1}`} />
+                  </Metric>
                 ))}
                 {pic.row5.noDue > 0 && (
                   <Metric label="ללא תאריך פירעון" value={money(pic.row5.noDue)} sub={`${pic.row5.noDueItems.length} חיובים · תנאי תשלום לא מוגדרים`} tone="warn" onClick={drill('nodue')} testid="m-nodue" />

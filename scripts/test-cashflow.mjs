@@ -23,7 +23,7 @@ const r62bundle = `${tmp}/r62-engine-orig.bundle.mjs`
 // one entry = the engine + the Repair 63 plan module; the Repair 62 engine itself is rebuilt from git for parity
 const entry = resolve(root, 'src/lib/__r63_test_entry.ts')
 const r62src = resolve(root, 'src/lib/__r62_engine.ts')
-writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { isOpenRecruitment } from './finance'\n")
+writeFileSync(entry, "export * from './cashflow'\nexport * from './cashflowPlan'\nexport * from './dashboardMoney'\nexport { buildPicture } from './statusPicture'\nexport { isOpenRecruitment, billableRemainderAgorot } from './finance'\nexport { pendingHours } from './hoursForecast'\n")
 writeFileSync(r62src, execSync('git show ea8fc39:src/lib/cashflow.ts', { cwd: root, encoding: 'utf8' }))
 // billingEvents.ts imports the browser Supabase client — the engine never touches it; stub it out
 const stubPlugin = { name: 'stub-supabase', resolveId: (id) => (id === '@/lib/supabase' || /[\\/]lib[\\/]supabase(\.ts)?$/.test(id) ? stub : null) }
@@ -508,6 +508,71 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   const loan = { id: 'loan', name: 'החזר הלוואה', category: 'business_fixed', amount_agorot: 3000000, includes_vat: false, frequency: 'installments', day_of_month: 18, start_month: '2027-01-01', end_month: null, installments_count: 3, review_note: 'מועד משוער', active: true, tag: 'loan' }
   check('R66 loan ₪30,000 → 3 × ₪10,000 on 18/01, 18/02, 18/03/2027', C.expandExpense(loan, '2026-12', '2027-12').map((o) => [o.date, o.amount]), [['2027-01-18', 1000000], ['2027-02-18', 1000000], ['2027-03-18', 1000000]])
   check('R66 TAG_LABEL loan = הלוואה', C.TAG_LABEL.loan, 'הלוואה')
+}
+
+// ── Repair 66 E/F/G: unbilled hours = next month's inflow · the month cards vs target · the remainder list ──
+{
+  const today = '2026-12-12'
+  const cls = [{ id: 'hc', name: 'לקוח שעות', payment_terms: 'שוטף+30', hourly_rate: 400 }, { id: 'nr', name: 'ללא תעריף', payment_terms: null, hourly_rate: null }]
+  const rows = [
+    { client_id: 'hc', client_name: 'לקוח שעות', hours: 10, month: 12, year: 2026 },
+    { client_id: 'hc', client_name: 'לקוח שעות', hours: 11.91, month: 12, year: 2026 },
+    { client_id: 'hc', client_name: 'לקוח שעות', hours: 40, month: 11, year: 2026 }, // covered by the November hours deal
+    { client_id: 'hc', client_name: 'לקוח שעות', hours: 5, month: 10, year: 2026 },  // uncovered, past → due today
+    { client_id: 'nr', client_name: 'ללא תעריף', hours: 3, month: 12, year: 2026 },  // no rate → skipped
+  ]
+  const novDeal = deal('nov', { client_id: 'hc', client_name: 'לקוח שעות', kind: 'time_period', service_type: 'שירות משאבי אנוש', period_start: '2026-11-01', period_end: '2026-11-30', net_invoice_amount: 16000 })
+  const ph = C.pendingHours(rows, cls, [novDeal], () => null, today)
+  check('R66 F pendingHours: Dec 21.91 h × ₪400 = ₪8,764 → 05/01/2027; Oct uncovered → today; Nov covered + no-rate skipped',
+    ph.map((h) => [h.workYm, h.date, h.net]), [['2026-10', today, 200000], ['2026-12', '2027-01-05', 876400]])
+  check('R66 F drill text: "שעות דצמבר — <client> · ייגבה בתחילת ינואר"', ph.find((h) => h.workYm === '2026-12').desc, 'שעות דצמבר — לקוח שעות · ייגבה בתחילת ינואר')
+  check('R66 F a fallen hours deal does not bill the hours', C.pendingHours(rows.slice(2, 3), cls, [{ ...novDeal, placement_status: 'not_completed' }], () => null, today).length, 1)
+  const inp = base({ today, clients: cls, deals: [novDeal], events: [] })
+  const without = C.buildCashflow(inp)
+  check('R66 F no `hours` input → byte-identical to hours: []', JSON.stringify(C.buildCashflow({ ...inp, hours: [] })), JSON.stringify(without))
+  const w = C.buildCashflow({ ...inp, hours: rows })
+  const jan = w.months.find((m) => m.key === '2027-01'), jan0 = without.months.find((m) => m.key === '2027-01')
+  check('R66 F engine: December hours = a "צפי" line in January, incl. VAT (₪10,341.52)', [jan.planned.filter((l) => l.id.startsWith('hours:')).map((l) => [l.date, l.amount, l.net]), jan.inflow - jan0.inflow], [[['2027-01-05', 1034152, 876400]], 1034152])
+  check('R66 F engine: an uncovered past work month comes in this month (dated today)', w.months[0].planned.filter((l) => l.id.startsWith('hours:')).map((l) => l.date), [today])
+  check('R66 F engine: hours revenue drives VAT + מקדמות of the next month', month(w, '2027-02').out.find((l) => l.id === 'vat:2027-01').amount - month(without, '2027-02').out.find((l) => l.id === 'vat:2027-01').amount, C.vatInside(1034152, 1800))
+  check('R66 F engine: "כולל צפי" off → no hours line', C.buildCashflow({ ...inp, hours: rows, includePlanned: false }).months.flatMap((m) => m.planned).length, 0)
+  // no double count: the same December hours once billed (a deal covering December + its event) → only the event
+  const decDeal = deal('dec', { client_id: 'hc', client_name: 'לקוח שעות', kind: 'time_period', service_type: 'שירות משאבי אנוש', period_start: '2026-12-01', period_end: '2026-12-31', net_invoice_amount: 8764 })
+  const decEv = ev('hd', { tx: 'dec', amount: 8764, status: 'billed', inv: 'H1', due: '2027-01-05', invDate: '2027-01-01' })
+  const billed = C.buildCashflow({ ...inp, deals: [novDeal, decDeal], events: [decEv], hours: rows.slice(0, 2) })
+  const janB = billed.months.find((m) => m.key === '2027-01')
+  check('R66 F no double count: billed hours → counted once as the event, hours source 0', [janB.invoiced.map((l) => l.id), janB.planned.filter((l) => l.id.startsWith('hours:')).length, janB.inflow], [['invoiced:hd'], 0, C.grossOf(876400, 1800)])
+  // the dashboard's 3-month forecast uses the same rule
+  const pic = C.buildPicture({ events: [], deals: [novDeal], hours: [], clients: cls, today, serviceNameById: new Map(), pendingHoursRows: rows })
+  check('R66 F row 5: January = the December hours, in "צפוי לחיוב" (before VAT, like the card)', [pic.row5.months[0].key, pic.row5.months[0].planned, pic.row5.months[0].hours, pic.row5.months[0].total, pic.row5.months[0].items[0].desc.startsWith('שעות דצמבר — לקוח שעות · ייגבה בתחילת ינואר')], ['2027-01', 876400, 876400, 876400, true])
+  check('R66 F row 5 without pendingHoursRows = as before', C.buildPicture({ events: [], deals: [novDeal], hours: [], clients: cls, today, serviceNameById: new Map() }).row5.months[0].total, 0)
+}
+{
+  // E: the month card vs its target
+  check('R66 E monthVsTarget below: 37%, חסר, bar 0.37', (({ pct, gap, above, fill }) => [pct, gap, above, Math.round(fill * 100)])(C.monthVsTarget(5221972, 13964289)), [37, 8742317, false, 37])
+  check('R66 E monthVsTarget above: "מעל היעד", bar capped at 100%', (({ pct, gap, above, fill }) => [pct, gap, above, fill])(C.monthVsTarget(150, 100)), [150, -50, true, 1])
+  check('R66 E monthVsTarget equal = above (gap 0); target 0 → pct null', [C.monthVsTarget(100, 100).above, C.monthVsTarget(0, 0).pct, C.monthVsTarget(5, 0).fill], [true, null, 1])
+  const inp = base({ today: '2026-12-12', balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -5000000, note: null }],
+    expenses: [{ id: 'x', name: 'שכר', category: 'payroll', amount_agorot: 2000000, includes_vat: false, frequency: 'monthly', day_of_month: 9, start_month: '2026-01-01', end_month: null, installments_count: null, review_note: null, active: true }] })
+  const plan = C.requiredRevenuePlan({ ...inp, horizon: 12 }, { recoverByMonth: C.recoverByMonth('2026-12-12', 6) })
+  const t = C.monthTargets(plan)
+  check('R66 E monthTargets = the plan\'s money in per month (= Block 3 "יעד הכנסה לפי התוכנית")', [t.get('2027-01'), t.get('2027-03'), t.has('2028-01')], [plan.result.months[1].inflow, plan.result.months[3].inflow, false])
+}
+{
+  // G: an unfilled position with an advance never appears in "יתרות שטרם נוצר להן חיוב" (drill, total, דוחות חיוב, admin card)
+  const g = (id, o) => deal(id, { service_type: 'גיוס', service_type_id: null, close_date: '2026-11-28', candidate_name: null, work_start_date: null, entry_date: '2026-11-28', ...o })
+  const deals = [g('open', { client_name: '[TEST-R66] פתוחה', net_invoice_amount: 54000 }), g('filled', { client_name: 'מאוישת', net_invoice_amount: 12000, candidate_name: 'דנה' }), deal('trn', { client_name: 'הדרכה', service_type: 'הדרכה', net_invoice_amount: 3003, close_date: null })]
+  const evs = [
+    { id: 'a', transaction_id: 'open', event_index: 1, amount: 5000, supplier_amount: 0, description: 'מקדמה', status: 'billed', billing_date: '2026-11-28', invoice_date: '2026-11-28', invoice_number: '1', due_date: '2026-11-30', payment_date: null, receipt_number: null, advance_applied: 5000, cancelled_reason: null },
+    { id: 'f', transaction_id: 'filled', event_index: 1, amount: 3240, supplier_amount: 0, description: '30%', status: 'paid', billing_date: '2026-03-22', invoice_date: '2026-03-22', invoice_number: '2', due_date: '2026-04-22', payment_date: '2026-04-20', receipt_number: '3', advance_applied: 0, cancelled_reason: null },
+  ]
+  const pic = C.buildPicture({ events: evs, deals, hours: [], clients: [], today: '2026-12-12', serviceNameById: new Map() })
+  check('R66 G drill: the open position is NOT listed; a filled deal and a non-גיוס deal still are', pic.row4.remainder.map((i) => [i.dealId, i.amount]), [['filled', 876000], ['trn', 300300]])
+  check('R66 G card total = Σ the listed items', pic.row4.remainderTotal, 876000 + 300300)
+  check('R66 G billableRemainderAgorot: open → 0 (the raw remainder ₪49,000 stays in בתהליך גיוס); fallen → 0; filled → remainder',
+    [C.billableRemainderAgorot(deals[0], [evs[0]], 'גיוס'), C.billableRemainderAgorot({ ...deals[1], placement_status: 'not_completed' }, [evs[1]], 'גיוס'), C.billableRemainderAgorot(deals[1], [evs[1]], 'גיוס')], [0, 0, 876000])
+  const cf = C.buildCashflow(base({ today: '2026-12-12', events: evs, deals, clients: [] }))
+  check('R66 G sanity: the open position\'s remainder is exactly its "בתהליך גיוס" line (49,000 × 1.18)', cf.pipeline.map((l) => [l.dealId, l.amount]), [['open', 5782000]])
 }
 
 console.log(`\n${passes} passed, ${fails} failed`)

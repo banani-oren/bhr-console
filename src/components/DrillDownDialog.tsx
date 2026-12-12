@@ -54,6 +54,8 @@ export type DrillSpec = {
   id: string
   title: string
   subtitle?: string
+  /** Repair 66: one line shown at the top of the list (e.g. the month's target and gap) */
+  topNote?: string
   columns: DrillColumn[]
   items: DrillItem[]
   groupByClient?: boolean
@@ -182,6 +184,9 @@ export default function DrillDownDialog({
           <DialogDescription data-testid="drill-subtitle">
             {loading ? 'טוען…' : error ? '' : `${items.length} פריטים · ${money(totalAmount)}${spec?.subtitle ? ' · ' + spec.subtitle : ''}`}
           </DialogDescription>
+          {spec?.topNote && !loading && !error && (
+            <p className="text-sm font-medium text-foreground" data-testid="drill-top-note">{spec.topNote}</p>
+          )}
         </DialogHeader>
 
         {spec?.link && !readOnly && (

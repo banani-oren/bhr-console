@@ -26,6 +26,7 @@
 import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
 import { isFallenDeal, isOpenRecruitment, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
 import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
+import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
 import type { BonusTier } from '@/lib/types'
 
 // ── vocabulary ──────────────────────────────────────────────────────────────
@@ -116,8 +117,13 @@ export type CfDeal = {
   close_date?: string | null
   /** Repair 65: isOpenRecruitment (a placement is filled once a candidate or a start date exists) */
   work_start_date?: string | null
+  /** Repair 66: an hours deal (kind 'time_period') covers its period → those hours are billed (hoursForecast.ts) */
+  kind?: string | null
+  period_start?: string | null
+  period_end?: string | null
 }
-export type CfClient = { id: string; name: string; payment_terms: string | null }
+/** Repair 66: + hourly_rate (unbilled hours × the client's rate) */
+export type CfClient = { id: string; name: string; payment_terms: string | null; hourly_rate?: number | string | null }
 /** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
 export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
 
@@ -306,6 +312,12 @@ export type CfInput = {
    * own service_type text decides whether it is a גיוס deal.
    */
   serviceNames?: Record<string, string>
+  /**
+   * Repair 66: logged hours rows not linked to a deal (hours_log, billed_transaction_id IS NULL). The unbilled ones
+   * (pendingHours: not covered by an hours deal of the client) are expected inflows of the month after the work month,
+   * on the 5th, as "צפי" lines (kind planned, the "כולל צפי" toggle). Absent → the Repair 65 output, byte-identical.
+   */
+  hours?: HoursRow[]
 }
 
 /** Repair 65: the advance (מקדמה) state of a deal, from its own events (description contains "מקדמה"). */
@@ -385,6 +397,15 @@ export function buildCashflow(input: CfInput): CfResult {
         flag: due ? null : 'ללא תנאי תשלום — שובץ בחודש החיוב המתוכנן',
         desc: [e.description, what(d), `חיוב מתוכנן ${dmy(e.billing_date!)}`].filter(Boolean).join(' · '),
       }))
+    }
+  }
+  // Repair 66 (Oren 2026-12-12): unbilled hours of work month M come in at the start of M+1 (before VAT → × (1 + VAT))
+  if (input.hours) {
+    for (const h of pendingHours(input.hours, clients, deals, (d) => serviceName(d as CfDeal), today)) {
+      plannedAll.push({
+        id: h.id, kind: 'planned', date: h.date, amount: grossOf(h.net, vat), net: h.net, label: h.client,
+        desc: `${h.desc} · ${h.hours} שעות × ₪${h.rate}`, dealId: null, clientId: h.clientId, invoice: null, flag: 'שעות שלא חויבו',
+      })
     }
   }
   for (const d of deals) {

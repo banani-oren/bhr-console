@@ -518,3 +518,16 @@ export const isOpenRecruitment = (
 ): boolean =>
   isGiyus(t, resolvedName) && !isFallenDeal(t)
   && (!t.close_date || (!(t.candidate_name ?? '').trim() && !t.work_start_date))
+
+/**
+ * Repair 66 (Oren 2026-12-12) — "יתרות שטרם נוצר להן חיוב" / "טרם חויב": the remainder that is MONEY TO BILL.
+ * The remainder of an unfilled position (isOpenRecruitment) is never "טרם חויב" — the deal has not closed, so no
+ * billing event can exist for it; it lives only in "בתהליך גיוס" (the cash-flow pipeline). Its advance is a normal
+ * receivable (an event), untouched here. Fallen deals → 0 (ungeneratedRemainderAgorot). THE one function for the
+ * dashboard drill + card total, the admin dashboard "טרם חויב" card and the virtual "טרם חויב" rows of דוחות חיוב.
+ */
+export const billableRemainderAgorot = (
+  t: Pick<FinanceTransaction, 'net_invoice_amount'> & Parameters<typeof isOpenRecruitment>[0],
+  events: { amount: Numish; status?: string | null }[],
+  resolvedName?: string | null,
+): number => (isOpenRecruitment(t, resolvedName) ? 0 : ungeneratedRemainderAgorot(t, events))

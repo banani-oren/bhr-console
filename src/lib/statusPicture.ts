@@ -11,8 +11,9 @@
 //  6 מצב העסקאות      open גיוס · closed this month · fallen this year
 import {
   collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, paidEventsInRange, toAgorot,
-  ungeneratedRemainderAgorot, eventInvoiceAgorot,
+  billableRemainderAgorot, eventInvoiceAgorot,
 } from '@/lib/finance'
+import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
 import { isPlannedNotBilledBy } from '@/lib/billingEvents'
 import type { DrillItem } from '@/components/DrillDownDialog'
 
@@ -55,6 +56,10 @@ export type PicDeal = {
   needs_approval: boolean
   approved_at: string | null
   custom_fields?: Record<string, unknown> | null
+  /** Repair 66: an hours deal covers its period (hoursForecast.ts) */
+  kind?: string | null
+  period_start?: string | null
+  period_end?: string | null
 }
 export type PicClient = { id: string; name: string; hourly_rate: number | string | null }
 export type PicHours = { client_id: string | null; client_name: string | null; hours: number | string | null }
@@ -86,8 +91,14 @@ export function buildPicture(input: {
   clients: PicClient[]
   hours: PicHours[]
   today: string
+  /**
+   * Repair 66: every hours row not linked to a deal (all work months). The unbilled ones (pendingHours) join row 5 in the
+   * month after their work month as "צפוי לחיוב". Absent → row 5 as before. Row 7 (the current month) is unchanged.
+   */
+  pendingHoursRows?: HoursRow[]
 }) {
   const { events, deals, serviceNameById, clients, hours, today } = input
+  const nameOf = (d: PicDeal) => (d.service_type_id ? serviceNameById.get(d.service_type_id) ?? null : null)
   const dealById = new Map(deals.map((d) => [d.id, d]))
   const live = events.filter((e) => e.status !== 'cancelled')
   const ym = today.slice(0, 7)
@@ -140,7 +151,8 @@ export function buildPicture(input: {
   for (const e of events) { const l = eventsByDeal.get(e.transaction_id) ?? []; l.push(e); eventsByDeal.set(e.transaction_id, l) }
   const remainder: PicItem[] = []
   for (const d of deals) {
-    const a = ungeneratedRemainderAgorot(d, eventsByDeal.get(d.id) ?? [])
+    // Repair 66: an unfilled position's remainder is "בתהליך גיוס", never "יתרה שטרם נוצר לה חיוב"
+    const a = billableRemainderAgorot(d, eventsByDeal.get(d.id) ?? [], nameOf(d))
     if (a <= 0) continue
     remainder.push({
       id: 'rem:' + d.id, dealId: d.id, clientId: d.client_id, client: d.client_name,
@@ -150,6 +162,8 @@ export function buildPicture(input: {
   const row4 = { total: sum(toBill), items: toBill, remainderTotal: sum(remainder), remainder }
 
   // ── 5: next three Jerusalem months ──
+  // Repair 66: unbilled hours of work month M → "צפוי לחיוב" of M+1 (the same rule as the cash-flow engine)
+  const hoursAhead = input.pendingHoursRows ? pendingHours(input.pendingHoursRows, clients.map((c) => ({ id: c.id, name: c.name, hourly_rate: c.hourly_rate })), deals, (d) => (d.service_type_id ? serviceNameById.get(d.service_type_id) ?? null : null), today) : []
   const months = [1, 2, 3].map((k) => {
     const key = addMonths(ym, k)
     const start = `${key}-01`, end = monthEndOf(key)
@@ -163,13 +177,16 @@ export function buildPicture(input: {
       .filter((e) => isPlannedNotBilledBy(e, end) && e.billing_date! > prevEnd
         && approved(dealById.get(e.transaction_id)) && !isFallenDeal(dealById.get(e.transaction_id)))
       .map((e) => mk(e, { desc: (e.description ?? '') + ' · צפוי לחיוב' }))
-    const items = [...billed, ...planned]
-    return { key, label: monthLabel(key), billed: sum(billed), planned: sum(planned), total: sum(items), items }
+    const hoursItems: PicItem[] = hoursAhead.filter((h) => h.payYm === key).map((h) => ({
+      id: h.id, dealId: null, clientId: h.clientId, client: h.client, desc: `${h.desc} · ${h.hours} שעות × ₪${h.rate}`,
+      planned: h.date, amount: h.net,
+    }))
+    const items = [...billed, ...planned, ...hoursItems]
+    return { key, label: monthLabel(key), billed: sum(billed), planned: sum(planned) + sum(hoursItems), hours: sum(hoursItems), total: sum(items), items }
   })
   const row5 = { months, noDue: sum(noDue), noDueItems: noDue }
 
   // ── 6: מצב העסקאות ──
-  const nameOf = (d: PicDeal) => (d.service_type_id ? serviceNameById.get(d.service_type_id) ?? null : null)
   const giyus = deals.filter((d) => isGiyus({ service_type: d.service_type }, nameOf(d)))
   const dealItem = (d: PicDeal, extra: Partial<PicItem> = {}): PicItem => ({
     id: d.id, dealId: d.id, clientId: d.client_id, client: d.client_name, desc: dealWhat(d) || null,
