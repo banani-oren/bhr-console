@@ -94,6 +94,8 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
   const today = jerusalemDate(new Date())
   const todaySum = useMemo(() => forwardsSummary(fwds, today, (iso) => jerusalemDate(new Date(iso))), [fwds, today])
   const movOf = useMemo(() => new Map(missing.map((x) => [x.m.id, x.m])), [missing])
+  // the log shows the forwards of this month's charges (searched or still missing); "הועברו היום" above counts every month
+  const monthFwds = useMemo(() => fwds.filter((f) => movOf.has(f.movement_id) || candOf.has(f.movement_id)), [fwds, movOf, candOf])
 
   // Repair 73 — Paperless's answer: once a minute for up to 15 minutes after the last forward (only while one is pending)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -274,10 +276,10 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
           </div>
         )}
 
-        {fwds.length > 0 && (
+        {monthFwds.length > 0 && (
           <div className="rounded-md border p-2" data-testid="im-log">
             <button type="button" className="flex cursor-pointer items-center gap-1 text-sm font-semibold" onClick={() => setLogOpen((o) => !o)} aria-expanded={logOpen} data-testid="im-log-toggle">
-              {logOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />} יומן העברות לפייפרלס ({fwds.length})
+              {logOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />} יומן העברות לפייפרלס ({monthFwds.length})
             </button>
             {logOpen && (
               <div className="mt-2 overflow-x-auto">
@@ -289,7 +291,7 @@ export default function InvoiceMailPanel({ month, monthLabel, missing, buildPdfD
                     <th className="px-2 py-1 text-right font-medium">תשובת פייפרלס</th>
                   </tr></thead>
                   <tbody>
-                    {fwds.slice(0, 30).map((f) => {
+                    {monthFwds.slice(0, 30).map((f) => {
                       const m = movOf.get(f.movement_id)
                       const files = (f.result_detail?.files ?? []).filter((x) => x.reason === 'duplicate' || x.reason === 'received').map((x) => x.name)
                       return (
