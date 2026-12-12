@@ -49,10 +49,14 @@ export type ReconDecision = {
   revoked_at?: string | null
 }
 export type ReconAlias = { merchant_norm: string; supplier_key: string }
+/** Repair 72: "אשר והחל" — a movement covered by ONE tax invoice (many movements → one document) */
+export type ReconLink = { movement_id: string; paperless_expense_id: string; revoked_at?: string | null }
+/** Repair 72: later payments of the same amount (±₪1) of these merchants are linked to the same document while its balance lasts */
+export type ReconSeriesRule = { id: string; paperless_expense_id: string; merchant_norms: string[]; payment_amount: number; revoked_at?: string | null }
 
 export type MovementStatus = 'documented' | 'suggested' | 'missing' | 'pending_source' | 'not_required' | 'private'
 export type ExpenseStatus = 'matched' | 'suggested' | 'no_payment' | 'paid_private' | 'cash' | 'duplicate' | 'removed'
-export type MatchHow = 'confirmed' | 'amount_date_name' | 'alias' | 'unique_amount_date' | 'installments' | 'suggested'
+export type MatchHow = 'confirmed' | 'amount_date_name' | 'alias' | 'unique_amount_date' | 'installments' | 'suggested' | 'covered_series' | 'series'
 
 export type MovementResult = {
   m: ReconMovement
@@ -66,6 +70,10 @@ export type MovementResult = {
   why?: string | null
   /** Repair 71: set when the status came from an automatic rule (owner withdrawal B1 / payroll B6), not from Oren or a category */
   auto?: 'owner' | 'payroll' | null
+  /** Repair 72: covered by a consolidated tax invoice — 'link' = Oren applied it, 'rule' = a later payment of the same series */
+  covered?: 'link' | 'rule' | null
+  /** Repair 72: a payment of a series whose document is already used up ("התשלומים עברו את סכום חשבונית N") */
+  seriesNote?: string | null
 }
 export type ExpenseResult = {
   e: ReconExpense
@@ -86,12 +94,25 @@ export const FX_TOL_BP = 300 // 3%
 export const DATE_BEFORE = 20 // document up to 20 days BEFORE the charge
 export const DATE_AFTER = 10 // … or up to 10 days after
 export const SPLIT_DAYS = 60
+/** Repair 72: N payments ↔ 1 document may span up to 12 months (suggestion only) */
+export const SERIES_DAYS = 366
+export const seriesExhaustedText = (docNumber: string | null) => `התשלומים עברו את סכום חשבונית ${docNumber ?? ''}`.trim()
 
 const day = (iso: string) => Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10))) / 86400000
 const days = (a: string, b: string) => day(b) - day(a)
 
 /** Lower-case, Latin + Hebrew letters and digits only, legal suffixes and noise words dropped. */
+const NORM_CACHE = new Map<string, string>() // Repair 72: the matcher calls this ~10⁶ times on real data — same input, same output
 export function normName(s: string): string {
+  const k = s ?? ''
+  const hit = NORM_CACHE.get(k)
+  if (hit !== undefined) return hit
+  if (NORM_CACHE.size > 20000) NORM_CACHE.clear()
+  const v = normNameRaw(k)
+  NORM_CACHE.set(k, v)
+  return v
+}
+function normNameRaw(s: string): string {
   return (s ?? '').toLowerCase()
     .replace(/["'`׳״]/g, '')
     .replace(/בע"?מ|בעמ|ltd|inc|llc|pbc|gmbh|limited|co\b|com\b|www|paypal \*|paypal|\*/g, ' ')
@@ -134,6 +155,9 @@ export function reconcileExpenses(input: {
   coveredMonths?: Set<string> | null
   /** Repair 71 B1: business bank debits that arrived in the owner's private account (same date + amount) → "לא דורש חשבונית" automatically, unless Oren confirmed a document for them */
   ownerTransferIds?: Set<string> | null
+  /** Repair 72: movements Oren covered with one consolidated tax invoice (+ the supplier rules for later payments) */
+  links?: ReconLink[] | null
+  seriesRules?: ReconSeriesRule[] | null
 }): ReconResult {
   const active = input.decisions.filter((d) => !d.revoked_at).sort((a, b) => a.created_at.localeCompare(b.created_at))
   const movs = input.movements.filter(isCandidate)
@@ -141,7 +165,13 @@ export function reconcileExpenses(input: {
   const expById = new Map(exps.map((e) => [e.id, e]))
   const aliasSet = new Set(input.aliases.map((a) => `${a.merchant_norm}|${a.supplier_key}`))
   const hasAlias = (m: ReconMovement, e: ReconExpense) => aliasSet.has(`${m.merchant_norm}|${supplierKey(e)}`)
-  const nameSig = (m: ReconMovement, e: ReconExpense) => hasAlias(m, e) || nameSimilar(m.description, e.supplier) || nameSimilar(m.merchant_norm, e.supplier)
+  const sigCache = new Map<string, boolean>() // Repair 72: same pair, same answer (pure)
+  const nameSig = (m: ReconMovement, e: ReconExpense) => {
+    const k = `${m.id}|${e.id}`
+    let v = sigCache.get(k)
+    if (v === undefined) { v = hasAlias(m, e) || nameSimilar(m.description, e.supplier) || nameSimilar(m.merchant_norm, e.supplier); sigCache.set(k, v) }
+    return v
+  }
   const rejected = new Set(active.filter((d) => d.decision === 'reject_match').map((d) => `${d.movement_id}|${d.paperless_expense_id}`))
   const flagsOf = new Map<string, MovementResult['flags']>()
   for (const d of active) if (d.movement_id && ['private', 'no_invoice', 'invoice_requested', 'uploaded'].includes(d.decision)) {
@@ -182,6 +212,35 @@ export function reconcileExpenses(input: {
   }
   const freeExp = () => exps.filter((e) => !e.removed_at && !usedExp.has(e.id) && !expDecision.has(e.id))
   const freeMov = () => open.filter((m) => openIds.has(m.id) && !res.has(m.id))
+
+  // 2b) Repair 72: "מכוסה בחשבונית מרוכזת" — Oren's applied links (many movements → one document)
+  const seriesNotes = new Map<string, string>()
+  const links = (input.links ?? []).filter((l) => !l.revoked_at)
+  const movAll = new Map(movs.map((m) => [m.id, m]))
+  for (const l of links) {
+    const m = open.find((x) => x.id === l.movement_id)
+    if (!m || res.has(m.id) || !expById.has(l.paperless_expense_id)) continue
+    res.set(m.id, { m, status: 'documented', expenseIds: [l.paperless_expense_id], how: 'covered_series', covered: 'link', flags: flagsOf.get(m.id) ?? [] })
+    takeExp(l.paperless_expense_id, [m.id])
+  }
+  // 2c) … and the supplier rule: later payments of the same amount go to the same document while its balance > 0
+  for (const rule of (input.seriesRules ?? []).filter((r) => !r.revoked_at)) {
+    const e = expById.get(rule.paperless_expense_id)
+    if (!e || e.removed_at) continue
+    const linked = links.filter((l) => l.paperless_expense_id === e.id).map((l) => movAll.get(l.movement_id)).filter((x): x is ReconMovement => !!x)
+    const lastLinked = linked.map((m) => m.txn_date).sort().reverse()[0] ?? e.doc_date
+    let remaining = e.amount_total - linked.reduce((s, m) => s + m.amount, 0)
+    const norms = new Set(rule.merchant_norms)
+    const cands = freeMov().filter((m) => norms.has(m.merchant_norm) && Math.abs(m.amount - rule.payment_amount) <= AMOUNT_TOL && m.txn_date > lastLinked
+      && !rejected.has(`${m.id}|${e.id}`)).sort((a, b) => a.txn_date.localeCompare(b.txn_date) || a.id.localeCompare(b.id))
+    for (const m of cands) {
+      if (m.amount <= remaining + AMOUNT_TOL) {
+        res.set(m.id, { m, status: 'documented', expenseIds: [e.id], how: 'covered_series', covered: 'rule', flags: flagsOf.get(m.id) ?? [] })
+        takeExp(e.id, [m.id])
+        remaining -= m.amount
+      } else seriesNotes.set(m.id, seriesExhaustedText(e.doc_number))
+    }
+  }
 
   // 3) automatic one-to-one: strongest pairs first
   type Pair = { m: ReconMovement; e: ReconExpense; score: number; dist: number; how: MatchHow }
@@ -237,6 +296,33 @@ export function reconcileExpenses(input: {
     }
   }
 
+  // 4b) Repair 72: a series of payments ↔ 1 document across up to 12 months (Σ within ₪1) — a SUGGESTION only, never automatic
+  const seriesSug = new Map<string, string[]>() // expense id → movement ids
+  const fm4 = freeMov()
+  for (const e of freeExp()) {
+    const pool = fm4.filter((m) => !res.has(m.id) && Math.abs(days(e.doc_date, m.txn_date)) <= SERIES_DAYS
+      && nameSig(m, e) && !rejected.has(`${m.id}|${e.id}`))
+      .sort((a, b) => a.txn_date.localeCompare(b.txn_date) || a.id.localeCompare(b.id))
+    const byMerchant = new Map<string, ReconMovement[]>()
+    for (const m of pool) byMerchant.set(m.merchant_norm, [...(byMerchant.get(m.merchant_norm) ?? []), m])
+    let grp: ReconMovement[] | null = null
+    for (const list of byMerchant.values()) {
+      for (let i = 0; i < list.length && !grp; i++) {
+        let sum = 0
+        for (let j = i; j < list.length; j++) {
+          if (days(list[i].txn_date, list[j].txn_date) > SERIES_DAYS) break
+          sum += list[j].amount
+          if (j > i && Math.abs(sum - e.amount_total) <= AMOUNT_TOL) { grp = list.slice(i, j + 1); break }
+          if (sum > e.amount_total + AMOUNT_TOL) break
+        }
+      }
+      if (grp) break
+    }
+    if (!grp) continue
+    for (const m of grp) res.set(m.id, { m, status: 'suggested', expenseIds: [e.id], how: 'series', flags: flagsOf.get(m.id) ?? [] })
+    seriesSug.set(e.id, grp.map((m) => m.id))
+  }
+
   // 5) suggestions (below the bar): amount + date without a unique pairing, or name + date with the amount within 20%
   const sugPairs: Pair[] = []
   const fe2 = freeExp()
@@ -249,7 +335,7 @@ export function reconcileExpenses(input: {
     sugPairs.push({ m, e, score: amt ? 2 : 1, dist, how: 'suggested' })
   }
   sugPairs.sort((a, b) => b.score - a.score || a.dist - b.dist || a.m.id.localeCompare(b.m.id))
-  const sugUsed = new Set<string>()
+  const sugUsed = new Set<string>(seriesSug.keys())
   for (const p of sugPairs) {
     if (res.has(p.m.id) || sugUsed.has(p.e.id)) continue
     res.set(p.m.id, { m: p.m, status: 'suggested', expenseIds: [p.e.id], how: 'suggested', flags: flagsOf.get(p.m.id) ?? [] })
@@ -259,7 +345,7 @@ export function reconcileExpenses(input: {
   // 6) the rest: missing (or no Paperless data yet for that month)
   for (const m of freeMov()) {
     const covered = !input.coveredMonths || input.coveredMonths.has(m.txn_date.slice(0, 7))
-    res.set(m.id, { m, status: covered ? 'missing' : 'pending_source', expenseIds: [], flags: flagsOf.get(m.id) ?? [] })
+    res.set(m.id, { m, status: covered ? 'missing' : 'pending_source', expenseIds: [], flags: flagsOf.get(m.id) ?? [], ...(seriesNotes.has(m.id) ? { seriesNote: seriesNotes.get(m.id) } : {}) })
   }
 
   // reverse list: Paperless documents with no payment found

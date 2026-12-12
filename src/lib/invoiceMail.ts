@@ -359,6 +359,8 @@ export type IditDraft = {
   noPayment: IditLine[]
   stillMissing: number
   missingKartesset: string[] // 'YYYY-MM'
+  /** Repair 72: Oren's notes on charges of the month + the console's check result ("הערות שלי") */
+  notes?: { date: string; name: string; amount: number; note: string; result: string }[]
 }
 export const iditSubject = (month: string) => `BANANI HR | התאמת הוצאות ${mmYyyy(month)}`
 export const iditPdfName = (month: string) => `התאמת הוצאות ${month.slice(5, 7)}-${month.slice(0, 4)} - סיכום לעידית.pdf`
@@ -372,6 +374,7 @@ export function iditDraftHtml(d: IditDraft): string {
   if (d.privates.length) h += p('<b>הוצאות פרטיות שחויבו בכרטיס העסקי</b> (לרישום כמשיכת בעלים):') + t(d.privates)
   if (d.noPayment.length) h += p('<b>הוצאות בפייפרלס שלא מצאנו להן תשלום</b> (בחשבון העסקי או בכרטיסים העסקיים):') + t(d.noPayment)
   if (d.stillMissing > 0) h += p(`עדיין חסרות ${d.stillMissing} חשבוניות — אני מטפל.`)
+  if (d.notes?.length) h += p('<b>הערות שלי</b>') + table(['ספק', 'תאריך', 'סכום', 'הערה', 'בדיקה'], d.notes.map((r) => [esc(r.name), esc(dmy(r.date)), esc(money(r.amount)), esc(r.note), esc(r.result)]), [2])
   for (const m of d.missingKartesset) h += p(`אשמח לכרטסת ההוצאות של ${mmYyyy(m)}.`)
   h += p('הסיכום המלא מצורף כ-PDF.') + p('תודה,<br>אורן')
   return WRAP(h)

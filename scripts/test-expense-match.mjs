@@ -40,7 +40,36 @@ check('alias beats a closer name-less candidate', st(run([mv({ id: 'a', d: '2026
   check('installments: 2 charges inside 60 days Σ = invoice → both documented, the 3rd missing', ['i1', 'i2', 'i3'].map((k) => st(r)[k][0]), ['documented', 'documented', 'missing'])
   check('installments: how = installments, the reverse list shows the document matched to both', [st(r).i1[2], r.expenses[0].status, r.expenses[0].movementIds], ['installments', 'matched', ['i1', 'i2']])
   const far = run([mv({ id: 'f1', d: '2026-08-01', a: 5000, desc: 'ALLJOBS' }), mv({ id: 'f2', d: '2026-10-05', a: 5000, desc: 'ALLJOBS' })], [ex({ id: 'x', d: '2026-08-01', a: 10000, s: 'AllJobs' })])
-  check('installments beyond 60 days are not combined', far.movements.map((x) => x.status), ['missing', 'missing'])
+  // Repair 72: beyond 60 days they are never combined AUTOMATICALLY — they become an "התאמה מוצעת" (series up to 12 months)
+  check('installments beyond 60 days are not documented automatically (Repair 72: suggested as a series)', far.movements.map((x) => [x.status, x.how]), [['suggested', 'series'], ['suggested', 'series']])
+}
+// Repair 72 — consolidated invoice: links, the supplier rule, exhaustion, the 12-month suggestion
+{
+  const SH = (id, d) => mv({ id, d, a: 324972, desc: 'שקנאי נט בע"מ דרושים', mn: 'שקנאי נט בע"מ דרושים', cat: 'לוחות דרושים ומערכות גיוס' })
+  const doc = ex({ id: 'x9340', d: '2026-09-14', a: 1624860, s: 'שקנאי נט בעמ', no: '9340' })
+  const five = [SH('s1', '2026-01-07'), SH('s2', '2026-02-17'), SH('s3', '2026-09-16'), SH('s4', '2026-10-18'), SH('s5', '2026-11-18')]
+  const base = M.reconcileExpenses({ movements: five, expenses: [doc], decisions: [], aliases: [] })
+  check('שקנאי today (no note): 5 × 3,249.72 over 10 months are only a SUGGESTION of 9340 (never automatic)', base.movements.map((x) => [x.status, x.how, x.expenseIds[0]]), five.map(() => ['suggested', 'series', 'x9340']))
+  const links = five.map((m) => ({ movement_id: m.id, paperless_expense_id: 'x9340' }))
+  const applied = M.reconcileExpenses({ movements: five, expenses: [doc], decisions: [], aliases: [], links })
+  check('after "אשר והחל": all 5 documented, how covered_series, covered link', applied.movements.map((x) => [x.status, x.how, x.covered]), five.map(() => ['documented', 'covered_series', 'link']))
+  check('after "אשר והחל": document 9340 matched to the 5 payments; month header counts them documented, VAT at risk 0', [applied.expenses[0].status, applied.expenses[0].movementIds.length, M.reconMonth(applied, '2026-11').documented, M.reconMonth(applied, '2026-11').vatAtRisk], ['matched', 5, 324972, 0])
+  check('a revoked link is ignored', M.reconcileExpenses({ movements: five, expenses: [doc], decisions: [], aliases: [], links: links.map((l, i) => (i === 0 ? { ...l, revoked_at: '2026-12-12T10:00:00Z' } : l)) }).movements[0].status !== 'documented' || false, true)
+  // rule: doc of 4 payments, 2 linked → the next 2 are covered automatically, the 5th is exhausted
+  const doc4 = ex({ id: 'x4', d: '2026-06-01', a: 4 * 324972, s: 'שקנאי נט בעמ', no: '9400' })
+  const p = [SH('r1', '2026-06-02'), SH('r2', '2026-07-02'), SH('r3', '2026-08-02'), SH('r4', '2026-09-02'), SH('r5', '2026-10-02')]
+  const rule = { id: 'rule1', paperless_expense_id: 'x4', merchant_norms: ['שקנאי נט בע"מ דרושים'], payment_amount: 324972 }
+  const rr = M.reconcileExpenses({ movements: p, expenses: [doc4], decisions: [], aliases: [], links: [{ movement_id: 'r1', paperless_expense_id: 'x4' }, { movement_id: 'r2', paperless_expense_id: 'x4' }], seriesRules: [rule] })
+  check('rule: later payments of the same amount are covered while the balance lasts (r3, r4 → rule)', rr.movements.map((x) => [x.status, x.covered ?? null]), [['documented', 'link'], ['documented', 'link'], ['documented', 'rule'], ['documented', 'rule'], ['missing', null]])
+  check('rule: the series is exhausted → the next payment is missing with "התשלומים עברו את סכום חשבונית 9400"', rr.movements[4].seriesNote, 'התשלומים עברו את סכום חשבונית 9400')
+  const rr2 = M.reconcileExpenses({ movements: [...p, mv({ id: 'other', d: '2026-08-03', a: 500000, desc: 'שקנאי נט בע"מ דרושים', mn: 'שקנאי נט בע"מ דרושים' })], expenses: [doc4], decisions: [], aliases: [], links: [{ movement_id: 'r1', paperless_expense_id: 'x4' }], seriesRules: [rule] })
+  check('rule: a payment of another amount is not taken by the rule', rr2.movements.find((x) => x.m.id === 'other').covered ?? null, null)
+  check('rule: a revoked rule does nothing', M.reconcileExpenses({ movements: p, expenses: [doc4], decisions: [], aliases: [], links: [{ movement_id: 'r1', paperless_expense_id: 'x4' }], seriesRules: [{ ...rule, revoked_at: '2026-12-12T10:00:00Z' }] }).movements[2].covered ?? null, null)
+  check('rule: a decided "פרטי" payment stays private (Oren wins)', M.reconcileExpenses({ movements: p, expenses: [doc4], decisions: [dec({ m: 'r3', k: 'private' })], aliases: [], links: [{ movement_id: 'r1', paperless_expense_id: 'x4' }], seriesRules: [rule] }).movements[2].status, 'private')
+  // the 12-month window
+  const far12 = M.reconcileExpenses({ movements: [SH('y1', '2025-08-01'), SH('y2', '2026-09-01')], expenses: [ex({ id: 'y', d: '2026-03-01', a: 649944, s: 'שקנאי נט בעמ', no: '1' })], decisions: [], aliases: [] })
+  check('series spanning > 12 months is not suggested', far12.movements.map((x) => x.status), ['missing', 'missing'])
+  check('no links / rules given → exactly the Repair 69 result (additive)', JSON.stringify(M.reconcileExpenses({ movements: five, expenses: [doc], decisions: [], aliases: [], links: [], seriesRules: [] })) === JSON.stringify(base), true)
 }
 // exclusions
 {

@@ -10,7 +10,7 @@
 // Cron (shared secret, no user): tick = dispatch the queue + advance the monthly run (E): sync → search → notify.
 // Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
 // code against a MOCK Microsoft. No environment flag swaps the mock in production. One attempt per send; no automatic retry.
-import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement } from './lib/expenseMatch.ts'
+import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement, type ReconLink, type ReconSeriesRule } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import {
   buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
@@ -62,7 +62,7 @@ async function page(admin: Sb, table: string, cols: string) {
   }
 }
 export async function loadRecon(admin: Sb): Promise<Recon> {
-  const [movs, cats, exps, decs, aliases, syncs, settings, fps] = await Promise.all([
+  const [movs, cats, exps, decs, aliases, syncs, settings, fps, links, rules] = await Promise.all([
     page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency, reference'),
     admin.from('finance_categories').select('id, name').then(must),
     page(admin, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
@@ -71,6 +71,8 @@ export async function loadRecon(admin: Sb): Promise<Recon> {
     admin.from('paperless_expense_syncs').select('status, window_from, window_to').then(must),
     admin.from('cashflow_settings').select('vat_rate_bp').limit(1).then(must),
     page(admin, 'private_credit_fingerprints', 'id, txn_date, amount, reference'), // Repair 71
+    admin.from('movement_document_links').select('movement_id, paperless_expense_id, revoked_at').is('revoked_at', null).then(must), // Repair 72
+    admin.from('recon_series_rules').select('id, paperless_expense_id, merchant_norms, payment_amount, revoked_at').is('revoked_at', null).then(must), // Repair 72
   ])
   const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
   const movements = movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[]
@@ -81,6 +83,8 @@ export async function loadRecon(admin: Sb): Promise<Recon> {
     decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
     coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
     ownerTransferIds: new Set(owner.keys()),
+    links: links as ReconLink[],
+    seriesRules: (rules as Record<string, unknown>[]).map((r) => ({ ...r, payment_amount: dec(r.payment_amount) })) as unknown as ReconSeriesRule[],
   })
   const aliasNames = new Map<string, string[]>()
   for (const a of aliases as { merchant_norm: string; supplier_name: string | null; supplier_key: string }[]) aliasNames.set(a.merchant_norm, [...(aliasNames.get(a.merchant_norm) ?? []), a.supplier_name ?? a.supplier_key])
@@ -207,6 +211,42 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
     searchedGroups++
   }
   return { st: await monthState(deps.admin, month, st.r), error: null, expired: false, partial, searchedGroups }
+}
+
+// ── Repair 72: ONE charge, a fresh mailbox search (READ-ONLY) for the note check ("החשבונית במייל") ──
+export async function searchOne(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const id = String(body.movement_id ?? '')
+  if (!UUID.test(id)) return fail('bad_request', 'שורה לא תקינה')
+  const hint = typeof body.hint === 'string' ? body.hint.slice(0, 80) : ''
+  const { data: m } = await deps.admin.from('finance_movements').select('id, source, account_ref, txn_date, description, merchant_norm, amount, kind, original_amount, original_currency').eq('id', id).maybeSingle()
+  if (!m) return fail('not_found', 'השורה לא נמצאה')
+  const { data: al } = await deps.admin.from('supplier_aliases').select('supplier_name, supplier_key').eq('merchant_norm', m.merchant_norm)
+  const item: MailItem = { id: m.id, txn_date: m.txn_date, description: m.description, merchant_norm: m.merchant_norm, amount: dec(m.amount), source: m.source,
+    account_ref: m.account_ref, category: null, original_amount: m.original_amount == null ? null : dec(m.original_amount), original_currency: m.original_currency ?? null }
+  const terms = termsFor(item, [...((al ?? []) as { supplier_name: string | null; supplier_key: string }[]).map((a) => a.supplier_name ?? a.supplier_key), ...(hint ? [hint] : [])])
+  const w = searchWindow(item.txn_date)
+  const kql = buildKql(terms, w.from, w.to, [item.amount])
+  if (!kql) return ok({ status: 'not_found', searched: false })
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  let msgs: MailMessage[] = []
+  try { msgs = await searchMessages(deps.f, a.token, kql) } catch (e) {
+    if (e instanceof GraphError && e.code === 'graph_forbidden') return fail('needs_consent', MSG.consent)
+    if (e instanceof GraphError && e.code === 'throttled') return fail('busy', MSG.busy)
+    return fail('ms_unavailable', 'החיפוש במייל נכשל — נסה שוב בעוד רגע')
+  }
+  const pre = msgs.map((msg) => ({ msg, s: scoreMessage(item, terms, msg, 1800).score })).filter((x) => x.s >= 40).sort((x, y) => y.s - x.s).slice(0, 4)
+  for (const x of pre) x.msg.attachmentNames = await attachmentNames(deps.f, a.token, x.msg.id)
+  const fwd = msgs.length ? new Set((must(await deps.admin.from('invoice_forwards').select('message_id').eq('graph_status', 'sent').in('message_id', msgs.map((x) => x.id))) as { message_id: string }[]).map((x) => x.message_id)) : new Set<string>()
+  const pick = pickBest([item], terms, msgs.filter((x) => !fwd.has(x.id)), 1800)[0]
+  const at = deps.now().toISOString()
+  const found = !!pick?.msg && pick.score >= FOUND_SCORE
+  const row = found
+    ? { movement_id: id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: pick.msg!.id, sender: pick.msg!.fromAddress, sender_name: pick.msg!.fromName, subject: pick.msg!.subject.slice(0, 500), received_at: pick.msg!.receivedAt || null, attachment_names: pick.msg!.attachmentNames.slice(0, 10), web_link: pick.msg!.webLink ?? null, searched_at: at }
+    : null
+  // a found message is stored like the monthly search (references only); a not-found result never overwrites an earlier "found"
+  if (row) must(await deps.admin.from('invoice_candidates').upsert(row, { onConflict: 'movement_id' }))
+  return ok({ status: found ? 'found' : 'not_found', searched: true, subject: row?.subject ?? null, sender: row?.sender ?? null, received_at: row?.received_at ?? null, web_link: row?.web_link ?? null, attachment_names: row?.attachment_names ?? [] })
 }
 
 // ── D: the message to Oren (sent now inside Sun–Thu 09:00–17:00, otherwise queued) ──
@@ -364,6 +404,7 @@ async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<Han
     noPayment: st.mo.noPayment.map((x) => ({ date: x.e.doc_date, name: x.e.supplier, amount: x.e.amount_total })),
     stillMissing: st.missing.length - st.forwarded.length,
     missingKartesset,
+    notes: await monthNotes(deps.admin, month), // Repair 72
   })
   const subject = iditSubject(month)
   let r: { ok: boolean; status: number; id: string | null; webLink: string | null }
@@ -377,6 +418,18 @@ async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<Han
   })
   if (!r.ok) return fail('draft_failed', 'יצירת הטיוטה נכשלה — לא נוצרה טיוטה. נסה שוב בעוד רגע')
   return ok({ drafted: true, web_link: r.webLink, missing_kartesset: missingKartesset })
+}
+
+/** Repair 72: Oren's notes on charges of the month + their check result ("הערות שלי") */
+export async function monthNotes(admin: Sb, month: string): Promise<{ date: string; name: string; amount: number; note: string; result: string }[]> {
+  const from = `${month}-01`
+  const [y, m] = month.split('-').map(Number)
+  const to = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
+  const { data } = await admin.from('recon_notes').select('text, status, last_check_result, created_at, finance_movements!inner(txn_date, description, amount)')
+    .gte('finance_movements.txn_date', from).lt('finance_movements.txn_date', to).order('created_at')
+  return ((data ?? []) as { text: string; status: string; last_check_result: { answer?: string } | null; finance_movements: { txn_date: string; description: string; amount: unknown } }[])
+    .map((n) => ({ date: n.finance_movements.txn_date, name: n.finance_movements.description.trim(), amount: dec(n.finance_movements.amount), note: n.text,
+      result: n.status === 'applied' ? `הוחל · ${n.last_check_result?.answer ?? ''}`.trim() : n.last_check_result?.answer ?? 'טרם נבדק' }))
 }
 
 // ── E: the cron tick ──
@@ -479,6 +532,7 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
       await deps.admin.from('invoice_mail_runs').update({ status: s.partial ? 'partial' : 'ok', summary: s.st.summary, finished_at: deps.now().toISOString() }).eq('id', run.id)
       return ok({ partial: s.partial, summary: s.st.summary })
     }
+    case 'search_one': return await searchOne(deps, body) // Repair 72
     case 'forward': return await forward(deps, body)
     case 'find_idit': return await findIdit(deps)
     case 'set_idit': return await setIdit(deps, body)

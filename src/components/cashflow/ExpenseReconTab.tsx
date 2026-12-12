@@ -8,6 +8,9 @@
 // Repair 71 (additive): every row opens a details panel (all we know about the movement: dates, אסמכתא, balance, card, type,
 // provider note, original currency…) + "למי?" evidence lines (movementEvidence.ts, each labelled with its source) + Oren's own
 // "מי זה?" label + "זה זה" on a Paperless candidate. Owner withdrawals (B1) and salaries (B6) become "לא דורש חשבונית" automatically.
+// Repair 72 (additive): "הערה שלי" + "בדוק" in the row panel (ReconNotes → recon-note-check: Claude routes the note, noteChecks.ts
+// verifies it against our sources) + "אשר והחל" (Oren's click only): "מכוסה בחשבונית מרוכזת N" links + the supplier rule;
+// a note icon on rows with notes, filter "עם הערה / בדיקה נכשלה", and "הערות שלי" in the PDF.
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -25,8 +28,11 @@ import {
 } from '@/lib/expenseMatch'
 import {
   RECON_INVALIDATE, addAlias, addDecision, closeMonth, coveredMonths, reconErrorText, revokeDecision, saveMovementLabel, syncPaperlessExpenses, useReconData,
-  type PaperlessExpenseView,
+  addNote, applyNotePlan, checkReconNote, revokeLink, revokeRule, updateNoteText,
+  type PaperlessExpenseView, type ReconNote,
 } from '@/lib/expenseReconData'
+import ReconNotes, { NoteIcon, noteFailed } from '@/components/cashflow/ReconNotes'
+import { resultLine } from '@/lib/noteChecks'
 import { downloadReconPdf, type ReconPdfData, type ReconPdfRow } from '@/lib/expenseReconPdf'
 import InvoiceMailPanel, { useMailRowStates } from '@/components/cashflow/InvoiceMailPanel'
 import { cn } from '@/lib/utils'
@@ -54,6 +60,7 @@ const CHIP: Record<string, string> = {
 const FLAG_LABEL: Record<string, string> = { invoice_requested: 'נשלחה בקשה לספק', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא' }
 const HOW_LABEL: Record<string, string> = {
   confirmed: 'אושר ידנית', amount_date_name: 'סכום + תאריך + שם', alias: 'לפי כינוי ספק', unique_amount_date: 'סכום + תאריך (יחיד)', installments: 'כמה חיובים ↔ מסמך אחד', suggested: 'מוצע',
+  covered_series: 'חשבונית מס מרוכזת', series: 'סדרת תשלומים ↔ מסמך אחד (עד 12 חודשים)', // Repair 72
 }
 
 export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp: number }) {
@@ -71,6 +78,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const [manualFor, setManualFor] = useState<PaperlessExpenseView | null>(null)
   const [closeOpen, setCloseOpen] = useState(false)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [noteFilter, setNoteFilter] = useState<'all' | 'with' | 'failed'>('all') // Repair 72
 
   const cats = useMemo(() => new Map((data.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [data.categoriesQ.data])
   const expensesById = useMemo(() => new Map((data.expensesQ.data ?? []).map((e) => [e.id, e])), [data.expensesQ.data])
@@ -85,8 +93,19 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       movements: data.movementsQ.data.map((m) => ({ ...m, category: m.category_id ? cats.get(m.category_id) ?? null : null })),
       expenses: data.expensesQ.data, decisions: data.decisionsQ.data, aliases: data.aliasesQ.data, coveredMonths: covered,
       ownerTransferIds: new Set(owner.keys()),
+      links: data.linksQ.data ?? [], seriesRules: data.rulesQ.data ?? [], // Repair 72
     })
-  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered, owner])
+  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered, owner, data.linksQ.data, data.rulesQ.data])
+  // Repair 72: a row's notes = its own + the supplier-wide notes of the same merchant (newest first)
+  const notesOf = useMemo(() => {
+    const byRow = new Map<string, ReconNote[]>(), bySup = new Map<string, ReconNote[]>()
+    for (const n of data.notesQ.data ?? []) {
+      if (n.scope === 'supplier' && n.supplier_key) bySup.set(n.supplier_key, [...(bySup.get(n.supplier_key) ?? []), n])
+      else if (n.movement_id) byRow.set(n.movement_id, [...(byRow.get(n.movement_id) ?? []), n])
+    }
+    return (m: Pick<ReconMovement, 'id' | 'merchant_norm'>) => [...(byRow.get(m.id) ?? []), ...(bySup.get(m.merchant_norm) ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at))
+  }, [data.notesQ.data])
+  const ruleOfExpense = useMemo(() => new Map((data.rulesQ.data ?? []).map((r) => [r.paperless_expense_id, r])), [data.rulesQ.data])
   const evCtx = useMemo<EvidenceCtx | null>(() => {
     if (!result || !data.movementsQ.data || !data.expensesQ.data) return null
     const taken = new Set(result.movements.filter((x) => x.status === 'documented').flatMap((x) => x.expenseIds))
@@ -139,6 +158,22 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     await addAlias(m.merchant_norm, supplierKey(e), e.supplier)
   })
   const saveLabel = (m: ReconMovement, label: string) => act(`l:${m.id}`, () => saveMovementLabel(m.id, label))
+  // Repair 72 — notes
+  const noteAdd = async (m: ReconMovement, text: string, scope: 'row' | 'supplier'): Promise<string | null> => {
+    let id: string | null = null
+    await act('note-add', async () => { id = await addNote({ movement_id: m.id, merchant_norm: m.merchant_norm, scope, text }) })
+    return id
+  }
+  const noteEdit = (id: string, text: string) => act(`note-edit:${id}`, () => updateNoteText(id, text))
+  const noteCheck = (id: string) => act(`note-check:${id}`, async () => {
+    const r = await checkReconNote(id)
+    if (!r.ok) throw new Error(r.error ?? 'הבדיקה נכשלה')
+  })
+  const noteApply = (n: ReconNote, m: ReconMovement, pickExpenseId?: string) => act(`note-apply:${n.id}`, async () => {
+    const plan = n.last_check_result?.apply
+    if (!plan) throw new Error('אין מה להחיל')
+    await applyNotePlan(n, plan, { pickExpenseId, merchantNorm: m.merchant_norm })
+  })
   const confirmedDecisionOf = (x: MovementResult) => (data.decisionsQ.data ?? []).find((d) => !d.revoked_at && d.decision === 'confirm_match' && d.movement_id === x.m.id)?.id ?? null
   const sync = async () => {
     setBusy('sync'); setSyncMsg(null)
@@ -149,7 +184,9 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   }
 
   const filt = (rows: MovementResult[]) => {
-    const f = card === 'all' ? rows : rows.filter((x) => (x.m.source === 'bank' ? 'bank' : ckey(x.m)) === card)
+    const f0 = card === 'all' ? rows : rows.filter((x) => (x.m.source === 'bank' ? 'bank' : ckey(x.m)) === card)
+    // Repair 72: "עם הערה" / "בדיקה נכשלה"
+    const f = noteFilter === 'all' ? f0 : f0.filter((x) => { const ns = notesOf(x.m); return noteFilter === 'with' ? ns.length > 0 : ns.some(noteFailed) })
     const k = sort.key
     return [...f].sort((a, b) => sort.dir * (k === 'amount' ? a.m.amount - b.m.amount : k === 'date' ? a.m.txn_date.localeCompare(b.m.txn_date) : a.m.description.localeCompare(b.m.description, 'he')))
   }
@@ -165,6 +202,11 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       missing: pdfRows([...mo.rows.missing, ...mo.rows.pending_source].sort(byDate)),
       privates: pdfRows([...mo.rows.private].sort(byDate)),
       noPayment: mo.noPayment.map((x) => ({ date: dmy(x.e.doc_date), name: x.e.supplier, source: `פייפרלס ${x.e.doc_number ?? ''}`.trim(), amount: x.e.amount_total, note: x.e.account_name })),
+      // Repair 72: הערות שלי — the notes written on charges of this month (row notes; a supplier note on the row it was written on)
+      notes: (data.notesQ.data ?? []).filter((n) => n.movement_id && movById.get(n.movement_id)?.txn_date.slice(0, 7) === ym).reverse().map((n) => {
+        const m = movById.get(n.movement_id!)!
+        return { date: dmy(m.txn_date), name: m.description.trim(), amount: m.amount, note: n.text, result: n.status === 'applied' ? `הוחל · ${resultLine(n.last_check_result)}` : resultLine(n.last_check_result) }
+      }),
     }
   }
   const downloadPdf = () => act('pdf', async () => {
@@ -212,7 +254,10 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                       <Button size="xs" onClick={() => void confirm(x)} disabled={busy != null} data-testid="recon-confirm"><Check className="size-3" /> אשר</Button>
                       <Button size="xs" variant="outline" onClick={() => void reject(x)} disabled={busy != null} data-testid="recon-reject">לא זה</Button>
                     </>}
-                    {x.status === 'documented' && (confirmedDecisionOf(x)
+                    {x.status === 'documented' && x.how === 'covered_series' && (x.covered === 'link'
+                      ? <Button size="xs" variant="ghost" onClick={() => void act(`ul:${x.m.id}`, () => revokeLink(x.m.id))} disabled={busy != null} data-testid="recon-undo-cover"><Undo2 className="size-3" /> בטל כיסוי</Button>
+                      : ruleOfExpense.get(x.expenseIds[0]) && <Button size="xs" variant="ghost" onClick={() => void act(`ur:${x.m.id}`, () => revokeRule(ruleOfExpense.get(x.expenseIds[0])!.id))} disabled={busy != null} data-testid="recon-undo-rule"><Undo2 className="size-3" /> בטל כלל הספק</Button>)}
+                    {x.status === 'documented' && x.how !== 'covered_series' && (confirmedDecisionOf(x)
                       ? <Button size="xs" variant="ghost" onClick={() => void revoke(confirmedDecisionOf(x)!)} disabled={busy != null} data-testid="recon-undo-confirm"><Undo2 className="size-3" /> בטל אישור</Button>
                       : <Button size="xs" variant="ghost" onClick={() => void reject(x)} disabled={busy != null} data-testid="recon-reject">לא זה</Button>)}
                     {(x.status === 'missing' || x.status === 'pending_source') && <>
@@ -246,8 +291,9 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                 <td className="px-2 py-1.5">
                   <button type="button" className="flex w-full cursor-pointer items-start gap-1 text-right" onClick={() => setExpanded((o) => ({ ...o, [x.m.id]: !isOpen }))} aria-expanded={isOpen} title="כל הפרטים" data-testid="recon-row-expand">
                     {isOpen ? <ChevronDown className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" /> : <ChevronLeft className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />}
-                    <span className="block" title={x.m.description}>{x.m.description.trim()}</span>
+                    <span className="block" title={x.m.description}>{x.m.description.trim()}<NoteIcon count={notesOf(x.m).length} failed={notesOf(x.m).some(noteFailed)} /></span>
                   </button>
+                  {x.seriesNote && <span className="mt-0.5 block text-[11px] font-medium text-amber-800" data-testid="recon-series-exhausted">{x.seriesNote}</span>}
                   {ev?.who && <span className="block text-xs font-medium text-indigo-800" data-testid="recon-who">למי: {ev.who}</span>}
                   {!ev?.who && ev?.suggestedLabel && <span className="block text-[11px] text-indigo-700/80" data-testid="recon-who-suggest">בעבר סימנת: {ev.suggestedLabel}</span>}
                   {(x.status === 'documented' || x.status === 'suggested') && x.expenseIds.map((id) => <span key={id}>{docLine(id)}</span>)}
@@ -269,8 +315,9 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                 <td className="px-2 py-1.5 tabular-nums" dir="ltr" style={{ textAlign: 'right' }}>{money(x.m.amount)}{fx && <span className="block text-[11px] text-muted-foreground">מט״ח</span>}</td>
                 <td className="px-2 py-1.5 text-xs text-muted-foreground">{x.m.category ?? '—'}{x.why && x.why !== x.m.category && <span className="block">{x.why}</span>}</td>
                 <td className="px-2 py-1.5">
-                  <span className={cn('inline-block rounded px-1.5 py-0.5 text-xs', CHIP[x.status])} data-testid="recon-chip">{x.status === 'pending_source' ? 'ממתין לנתוני פייפרלס' : STATUS_LABEL[x.status]}</span>
-                  {x.how && x.status === 'documented' && <span className="block text-[11px] text-muted-foreground">{HOW_LABEL[x.how]}</span>}
+                  <span className={cn('inline-block rounded px-1.5 py-0.5 text-xs', CHIP[x.status])} data-testid="recon-chip">{x.status === 'pending_source' ? 'ממתין לנתוני פייפרלס' : x.how === 'covered_series' && x.status === 'documented' ? `✅ מכוסה בחשבונית מרוכזת ${expensesById.get(x.expenseIds[0])?.doc_number ?? ''}`.trim() : STATUS_LABEL[x.status]}</span>
+                  {x.how && x.status === 'documented' && <span className="block text-[11px] text-muted-foreground">{HOW_LABEL[x.how]}{x.covered === 'rule' ? ' · לפי כלל הספק' : ''}</span>}
+                  {x.how === 'series' && x.status === 'suggested' && <span className="block text-[11px] text-muted-foreground" data-testid="recon-how-series">{HOW_LABEL.series}</span>}
                   {x.auto && <span className="block text-[11px] text-muted-foreground" data-testid="recon-auto">אוטומטי · {x.auto === 'owner' ? 'דף החשבון הפרטי' : 'תשלום משכורות'}</span>}
                 </td>
                 <td className="px-2 py-1.5">
@@ -282,7 +329,9 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                   <td colSpan={7} className="px-3 pb-3 pt-1">
                     <RowDetails key={labels.get(x.m.id) ?? ''} m={movById.get(x.m.id) ?? null} x={x} ev={ev} category={x.m.category} busy={busy != null} expensesById={expensesById}
                       onThisIsIt={(eid) => void thisIsIt(x.m, eid)} onSaveLabel={(t) => void saveLabel(x.m, t)} label={labels.get(x.m.id) ?? ''}
-                      actions={actionsEl(x)} />
+                      actions={actionsEl(x)}
+                      notes={<ReconNotes notes={notesOf(x.m)} supplierLabel={`"${x.m.description.trim()}"`} busy={busy}
+                        onAdd={(t, sc) => noteAdd(x.m, t, sc)} onEdit={noteEdit} onCheck={noteCheck} onApply={(n, pick) => noteApply(n, x.m, pick)} />} />
                   </td>
                 </tr>
               )}
@@ -325,6 +374,11 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
             <select value={card} onChange={(e) => setCard(e.target.value)} data-testid="recon-card" aria-label="כרטיס" className="h-8 rounded-md border bg-background px-2 text-sm">
               <option value="all">כל הכרטיסים והבנק</option>
               {cardsInMonth.map((c) => <option key={c} value={c}>{c === 'bank' ? 'בנק' : cardLabel(c)}</option>)}
+            </select>
+            <select value={noteFilter} onChange={(e) => setNoteFilter(e.target.value as 'all' | 'with' | 'failed')} data-testid="recon-note-filter" aria-label="הערות" className="h-8 rounded-md border bg-background px-2 text-sm">
+              <option value="all">כל השורות</option>
+              <option value="with">עם הערה</option>
+              <option value="failed">בדיקה נכשלה</option>
             </select>
             <div className="ms-auto flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={() => setCloseOpen(true)} disabled={busy != null} data-testid="recon-close"><Lock className="size-4" /> סגור חודש</Button>
@@ -508,9 +562,11 @@ function ManualMatchDialog({ e, onClose, onPick, result, busy }: { e: PaperlessE
 
 /** Repair 71 — the row panel: everything we know about the movement (A), the "למי?" evidence with its sources (B),
  *  Oren's "מי זה?" label (B7) and the decision buttons (C, the same actions as the row + "זה זה"). */
-function RowDetails({ m, x, ev, category, busy, expensesById, onThisIsIt, onSaveLabel, label, actions }: {
+function RowDetails({ m, x, ev, category, busy, expensesById, onThisIsIt, onSaveLabel, label, actions, notes }: {
   m: FinMov | null; x: MovementResult; ev: ReturnType<typeof evidenceFor>; category: string | null; busy: boolean
   expensesById: Map<string, PaperlessExpenseView>; onThisIsIt: (expenseId: string) => void; onSaveLabel: (t: string) => void; label: string; actions: React.ReactNode
+  /** Repair 72: "הערה שלי" + the check result — between the evidence and the actions */
+  notes?: React.ReactNode
 }) {
   const [text, setText] = useState(label)
   const [copied, setCopied] = useState(false)
@@ -567,6 +623,7 @@ function RowDetails({ m, x, ev, category, busy, expensesById, onThisIsIt, onSave
           <Button size="xs" variant="ghost" disabled={busy} onClick={() => setText(ev.suggestedLabel!)} data-testid="recon-label-suggest">השתמש: {ev.suggestedLabel}</Button>
         )}
       </div>
+      {notes}
       <div className="flex flex-wrap items-center gap-2 border-t pt-2">
         <span className="text-xs text-muted-foreground">החלטה:</span>
         {actions}

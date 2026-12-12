@@ -16,7 +16,10 @@ export type ReconPdfData = {
   missing: ReconPdfRow[]
   privates: ReconPdfRow[]
   noPayment: ReconPdfRow[]
+  /** Repair 72: "הערות שלי" — Oren's notes on charges of the month + the console's check result (omitted when empty) */
+  notes?: ReconPdfNote[]
 }
+export type ReconPdfNote = { date: string; name: string; amount: number; note: string; result: string }
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
 export const fmtAgorot = (ag: number) => ILS.format(ag / 100)
@@ -115,6 +118,25 @@ export function buildReconPdf(data: ReconPdfData, fonts: PdfFonts): jsPDF {
   section('חסרה חשבונית', data.missing, 'אין חיובים בלי חשבונית בחודש הזה')
   section('הוצאות פרטיות בכרטיסים העסקיים', data.privates, 'אין הוצאות פרטיות בחודש הזה')
   section('הוצאות בפייפרלס בלי תשלום שנמצא', data.noPayment, 'כל ההוצאות בפייפרלס נמצאו בחיובים')
+  // Repair 72: הערות שלי
+  if (data.notes?.length) {
+    need(16)
+    doc.setFont(FONT, 'bold'); doc.setFontSize(11); doc.setTextColor(...TITLE)
+    textR(doc, `הערות שלי (${data.notes.length})`, RIGHT, y); y += 5.5
+    const wrap = (label: string, text: string, color: [number, number, number]) => {
+      doc.setFont(FONT, 'normal'); doc.setFontSize(8.3); doc.setTextColor(...color)
+      const parts = doc.splitTextToSize(`${label}: ${text}`, RIGHT - LEFT - 6) as string[]
+      for (const part of parts) { need(4.6); textR(doc, part, RIGHT - 4, y); y += 4.2 }
+    }
+    for (const n of data.notes) {
+      need(14)
+      doc.setFont(FONT, 'bold'); doc.setFontSize(8.6); doc.setTextColor(...INK)
+      textR(doc, `${n.date} · ${fit(doc, n.name, 90)} · ${fmtAgorot(n.amount)}`, RIGHT, y); y += 4.4
+      wrap('הערה', n.note, INK)
+      wrap('בדיקה', n.result, MUTED)
+      y += 2
+    }
+  }
   // footer on every page
   const pages = doc.getNumberOfPages()
   for (let p = 1; p <= pages; p++) {

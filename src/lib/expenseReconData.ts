@@ -2,7 +2,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { CF_KEYS, useFinanceCategories, useFinanceMovements } from '@/lib/cashflowData'
-import type { ReconAlias, ReconDecision, ReconExpense } from '@/lib/expenseMatch'
+import { supplierKey, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconSeriesRule } from '@/lib/expenseMatch'
+import type { CheckApply, CheckResult } from '@/lib/noteChecks'
 import type { Fingerprint, MovementLabel } from '@/lib/movementEvidence'
 
 export const RECON_KEYS = {
@@ -13,6 +14,9 @@ export const RECON_KEYS = {
   months: ['recon', 'months'] as const,
   fingerprints: ['recon', 'private-fingerprints'] as const, // Repair 71
   labels: ['recon', 'movement-labels'] as const, // Repair 71
+  notes: ['recon', 'notes'] as const, // Repair 72
+  links: ['recon', 'document-links'] as const, // Repair 72
+  rules: ['recon', 'series-rules'] as const, // Repair 72
 }
 const must = <T,>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data }
 /** "1234.56" → 123456 agorot without floating point */
@@ -53,15 +57,80 @@ export function useReconData() {
   // Repair 71: private-account credit fingerprints (date, amount, אסמכתא — used only to recognise owner withdrawals) + Oren's labels
   const fingerprintsQ = useQuery({ queryKey: RECON_KEYS.fingerprints, queryFn: fetchFingerprints })
   const labelsQ = useQuery({ queryKey: RECON_KEYS.labels, queryFn: async () => must(await supabase.from('movement_labels').select('movement_id, label')) as MovementLabel[] })
-  const all = [movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ]
+  // Repair 72: Oren's notes (+ check results) and the consolidated-invoice links / supplier rules
+  const notesQ = useQuery({ queryKey: RECON_KEYS.notes, queryFn: async () => must(await supabase.from('recon_notes').select('*').order('created_at', { ascending: false })) as ReconNote[] })
+  const linksQ = useQuery({ queryKey: RECON_KEYS.links, queryFn: async () => must(await supabase.from('movement_document_links').select('id, movement_id, paperless_expense_id, note_id, revoked_at').is('revoked_at', null)) as (ReconLink & { id: string; note_id: string | null })[] })
+  const rulesQ = useQuery({ queryKey: RECON_KEYS.rules, queryFn: async () => (must(await supabase.from('recon_series_rules').select('id, paperless_expense_id, merchant_norms, payment_amount, supplier_key, note_id, revoked_at').is('revoked_at', null)) as (Omit<ReconSeriesRule, 'payment_amount'> & { payment_amount: string; supplier_key: string; note_id: string | null })[]).map((r) => ({ ...r, payment_amount: decToAg(r.payment_amount) })) })
+  const all = [movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ, notesQ, linksQ, rulesQ]
   return {
-    movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ,
+    movementsQ, categoriesQ, expensesQ, decisionsQ, aliasesQ, syncsQ, monthsQ, fingerprintsQ, labelsQ, notesQ, linksQ, rulesQ,
     loading: all.some((q) => q.isLoading),
     error: (all.find((q) => q.error)?.error as Error | undefined) ?? null,
     refetchAll: () => Promise.all(all.map((q) => q.refetch())),
   }
 }
-export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements, RECON_KEYS.labels, RECON_KEYS.fingerprints]
+export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements, RECON_KEYS.labels, RECON_KEYS.fingerprints, RECON_KEYS.notes, RECON_KEYS.links, RECON_KEYS.rules]
+
+// ── Repair 72: "הערה שלי" + "בדוק" + "אשר והחל" ──
+export type ReconNote = {
+  id: string; movement_id: string | null; supplier_key: string | null; scope: 'row' | 'supplier'; text: string
+  status: 'new' | 'checking' | 'confirmed' | 'refuted' | 'unclear' | 'unknown' | 'error' | 'applied'
+  intent: string | null; last_check_result: (CheckResult & { params?: unknown }) | null; checked_at: string | null; applied_at: string | null
+  author: string | null; created_at: string; updated_at: string
+}
+export async function addNote(row: { movement_id: string; merchant_norm: string; scope: 'row' | 'supplier'; text: string }): Promise<string> {
+  const r = await supabase.from('recon_notes').insert({ movement_id: row.movement_id, supplier_key: row.merchant_norm, scope: row.scope, text: row.text.trim().slice(0, 1000) }).select('id').single()
+  if (r.error) throw new Error(r.error.message)
+  return (r.data as { id: string }).id
+}
+/** editing the text resets the check (DB trigger) */
+export async function updateNoteText(id: string, text: string) {
+  const r = await supabase.from('recon_notes').update({ text: text.trim().slice(0, 1000) }).eq('id', id).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
+/** ONE call to recon-note-check (interpret + verify). Never throws. */
+export async function checkReconNote(noteId: string): Promise<{ ok: boolean; error?: string; result?: CheckResult }> {
+  try {
+    const { data, error } = await supabase.functions.invoke('recon-note-check', { body: { action: 'check', note_id: noteId } })
+    if (error) return { ok: false, error: 'הבדיקה לא זמינה כרגע — נסה שוב בעוד רגע' }
+    return data as { ok: boolean; error?: string; result?: CheckResult }
+  } catch {
+    return { ok: false, error: 'הבדיקה לא זמינה כרגע — נסה שוב בעוד רגע' }
+  }
+}
+const agToDec = (ag: number) => `${Math.floor(ag / 100)}.${String(ag % 100).padStart(2, '0')}`
+/** "אשר והחל" — executes the verified plan of the note's last check, under Oren's own session (RLS + audit). */
+export async function applyNotePlan(note: ReconNote, plan: CheckApply, opts: { pickExpenseId?: string; merchantNorm?: string } = {}) {
+  if (plan.kind === 'cover') {
+    const existing = must(await supabase.from('movement_document_links').select('movement_id').in('movement_id', plan.movementIds).is('revoked_at', null)) as { movement_id: string }[]
+    const have = new Set(existing.map((x) => x.movement_id))
+    const rows = plan.movementIds.filter((id) => !have.has(id)).map((movement_id) => ({ movement_id, paperless_expense_id: plan.expenseId, note_id: note.id }))
+    if (rows.length) { const r = await supabase.from('movement_document_links').insert(rows).select('id'); if (r.error) throw new Error(r.error.message) }
+    const rule = must(await supabase.from('recon_series_rules').select('id').eq('paperless_expense_id', plan.expenseId).is('revoked_at', null)) as { id: string }[]
+    if (!rule.length) {
+      const r = await supabase.from('recon_series_rules').insert({ supplier_key: plan.supplierKey.slice(0, 200) || 'ספק', merchant_norms: plan.merchantNorms, paperless_expense_id: plan.expenseId, payment_amount: agToDec(plan.paymentAmount), note_id: note.id }).select('id')
+      if (r.error) throw new Error(r.error.message)
+    }
+  } else if (plan.kind === 'decision') {
+    for (const movement_id of plan.movementIds) await addDecision({ movement_id, decision: plan.decision, reason: plan.decision === 'no_invoice' ? (plan.reason || 'לפי הערה') : null })
+  } else {
+    const c = plan.candidates.find((x) => x.expenseId === (opts.pickExpenseId ?? plan.candidates[0]?.expenseId))
+    if (!c) throw new Error('לא נבחר מסמך')
+    await addDecision({ movement_id: plan.movementId, paperless_expense_id: c.expenseId, decision: 'confirm_match' })
+    if (opts.merchantNorm) await addAlias(opts.merchantNorm, supplierKey({ supplier: c.supplier }), c.supplier)
+  }
+  const r = await supabase.from('recon_notes').update({ status: 'applied', applied_at: new Date().toISOString() }).eq('id', note.id).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
+/** undo a consolidated-invoice link ("בטל כיסוי") / a supplier rule ("בטל כלל") */
+export async function revokeLink(movementId: string) {
+  const r = await supabase.from('movement_document_links').update({ revoked_at: new Date().toISOString() }).eq('movement_id', movementId).is('revoked_at', null).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
+export async function revokeRule(id: string) {
+  const r = await supabase.from('recon_series_rules').update({ revoked_at: new Date().toISOString() }).eq('id', id).is('revoked_at', null).select('id')
+  if (r.error) throw new Error(r.error.message)
+}
 
 /** Repair 71 — fingerprints only (no description exists in the table). Paged. */
 export async function fetchFingerprints(): Promise<Fingerprint[]> {
