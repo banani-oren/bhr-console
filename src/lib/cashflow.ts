@@ -28,6 +28,9 @@
 //    A settlement already imported (charge date after today) enters as ONE line with its actual total, and every card
 //    expense occurrence that is already inside it (same card + charge date, merchant pattern + amount ± tolerance) is
 //    not counted again. Input VAT keeps the purchase date. Without `cards` the output is byte-identical to Repair 67.
+//  • Repair 69.0: `settings.tax_card_ref` moves the computed VAT / מקדמות (amount > 0; a refund stays on the bank) to that
+//    card's settlement date the same way; a tax line that falls on an imported settlement carrying a tax row is inside its
+//    actual total (never twice). Without `tax_card_ref` the output is byte-identical to Repair 68.
 import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
 import { isFallenDeal, isOpenRecruitment, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
 import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
@@ -90,6 +93,11 @@ export type CfSettings = {
   salary_payment_day: number
   include_overdue_in_current_month: boolean
   include_planned_not_invoiced: boolean
+  /**
+   * Repair 69.0 (Oren 12/12/2026, "רק שכירות יורדת מהחשבון ישירות"): the card the computed מע"מ + מקדמות מס הכנסה are
+   * paid with ('cal:7002' …). With `cards` given they leave the bank on that card's settlement date. NULL/absent → bank.
+   */
+  tax_card_ref?: string | null
 }
 export const DEFAULT_SETTINGS: CfSettings = {
   vat_rate_bp: 1800, advance_tax_rate_bp: 1100, tax_payment_day: 15, salary_payment_day: 9,
@@ -403,6 +411,9 @@ export function nextSettlementDate(s: Pick<CfCardSchedule, 'day' | 'lagDays'>, p
   }
   return dateIn(ym, s.day)
 }
+/** Repair 69.0: a card row that is a VAT / income-tax payment (שע"מ / נציבות מס הכנסה descriptions). */
+export const TAX_VAT_RE = /מע"?מ/
+export const TAX_ADVANCE_RE = /מס הכנסה/
 /** Repair 68: does a settlement row carry this expense occurrence? merchant pattern + amount within max(₪5, 30%). */
 export const cardRowMatches = (row: { description: string; amount: number }, pattern: string, amount: number) =>
   row.description.toLowerCase().includes(pattern.toLowerCase()) && Math.abs(row.amount - amount) <= Math.max(500, Math.round(amount * 0.3))
@@ -540,10 +551,10 @@ export function buildCashflow(input: CfInput): CfResult {
   const inputVatOf = (ym: string) => vatLines.filter((l) => inMonth(l, ym) && l.vatIncluded).reduce((s, l) => s + vatInside(l.amount, vat), 0)
 
   // ── Repair 68: card-paid expenses leave the bank on the card's settlement date; known settlements = actual totals ──
+  const sched = new Map((input.cards?.schedules ?? []).map((c) => [c.card, c]))
+  const knownAt = new Map((input.cards?.settlements ?? []).filter((st) => st.charge_date > today && st.charge_date.slice(0, 7) <= lastYm)
+    .map((st) => [`${st.card}|${st.charge_date}`, { st, used: new Set<number>() }]))
   if (input.cards) {
-    const sched = new Map(input.cards.schedules.map((c) => [c.card, c]))
-    const known = input.cards.settlements.filter((st) => st.charge_date > today && st.charge_date.slice(0, 7) <= lastYm)
-    const knownAt = new Map(known.map((st) => [`${st.card}|${st.charge_date}`, { st, used: new Set<number>() }]))
     const byId = new Map(exps.map((e) => [e.id, e]))
     const moved: CfLine[] = []
     for (const l of expLines) {
@@ -556,6 +567,9 @@ export function buildCashflow(input: CfInput): CfResult {
         const idx = k.st.rows.findIndex((r, i) => !k.used.has(i) && cardRowMatches(r, e.match_pattern!, l.amount))
         if (idx >= 0) { k.used.add(idx); continue } // already inside the imported settlement total — never both
       }
+      // Repair 69.0: a card without a merchant pattern is a guess ("כרטיס משוער") — the imported settlement is the
+      // complete truth for that card + date, so an occurrence that falls on it is never added on top of its total
+      if (k && !e.match_pattern) continue
       if (bankDate.slice(0, 7) > lastYm) continue
       moved.push({ ...l, id: `${l.id}:card`, date: bankDate, card: sc.card, boughtOn: l.date,
         desc: [l.desc, `באשראי ${sc.label} · נרכש ${dmy(l.date)} · יורד מהבנק ${dmy(bankDate)}`].filter(Boolean).join(' · ') })
@@ -621,6 +635,26 @@ export function buildCashflow(input: CfInput): CfResult {
     })
   }
   items.push({ category: 'taxes', itemKey: 'vat', label: 'מע"מ' }, { category: 'taxes', itemKey: 'advance', label: 'מקדמות מס הכנסה' })
+  // ── Repair 69.0: VAT / מקדמות paid by card → leave the bank on the card's settlement date ──
+  const taxSc = input.cards && settings.tax_card_ref ? sched.get(settings.tax_card_ref) : undefined
+  if (taxSc) {
+    const moved: CfLine[] = []
+    for (const l of taxLines) {
+      if (l.amount <= 0) { moved.push(l); continue }
+      const bankDate = nextSettlementDate(taxSc, l.date)
+      const k = knownAt.get(`${taxSc.card}|${bankDate}`)
+      if (k) {
+        const re = l.kind === 'vat' ? TAX_VAT_RE : TAX_ADVANCE_RE
+        const idx = k.st.rows.findIndex((r, i) => !k.used.has(i) && re.test(r.description))
+        if (idx >= 0) { k.used.add(idx); continue } // the actual payment is inside the imported settlement total
+      }
+      if (bankDate.slice(0, 7) > lastYm) continue
+      moved.push({ ...l, id: `${l.id}:card`, date: bankDate, card: taxSc.card, boughtOn: l.date,
+        desc: [l.desc, `באשראי ${taxSc.label} · משולם ${dmy(l.date)} · יורד מהבנק ${dmy(bankDate)}`].filter(Boolean).join(' · ') })
+    }
+    taxLines.length = 0
+    taxLines.push(...moved)
+  }
 
   const allOut = [...expLines, ...bonusLines, ...taxLines]
 

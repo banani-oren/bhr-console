@@ -653,6 +653,31 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   check('R68 cardSchedules: day = most frequent charge day, lag = median cut-off', C.cardSchedules(hist, today).map((x) => [x.card, x.day, x.lagDays, x.label]), [['max:9001', 15, 2, 'מקס 9001']])
   check('R68 upcomingSettlements: charge after today, every row incl. balance rows, never a bank row', C.upcomingSettlements(hist, today).map((x) => [x.card, x.charge_date, x.total, x.rows.length]), [['max:9001', '2026-12-15', 7000, 2]])
 }
+// ── Repair 69.0: VAT / מקדמות paid by card (settings.tax_card_ref) · a guessed card never adds on top of an imported settlement ──
+{
+  const today = '2026-12-12'
+  const MAX = { card: 'max:9001', label: 'מקס 9001', day: 15, lagDays: 3 }, CAL = { card: 'cal:9002', label: 'כאל 9002', day: 10, lagDays: 2 }
+  const ev = [{ id: 'e1', transaction_id: 't1', amount: 10000, status: 'paid', description: null, invoice_number: '1', invoice_date: '2026-11-05', due_date: '2026-11-20', billing_date: '2026-11-05', payment_date: '2026-11-20', invoice_sent: true, invoice_send_date: null }]
+  const inp = base({ today, balances: [{ id: 'b', as_of: today, amount_agorot: 0, note: null }], expenses: [], horizon: 3, events: ev })
+  const taxOf = (r) => r.months.flatMap((m) => m.out).filter((l) => l.kind === 'vat' || l.kind === 'advance').map((l) => [l.kind, l.forMonth, l.date, l.card ?? null])
+  const plain = C.buildCashflow({ ...inp, cards: { schedules: [MAX, CAL], settlements: [] } })
+  const onCard = C.buildCashflow({ ...inp, settings: { ...inp.settings, tax_card_ref: 'cal:9002' }, cards: { schedules: [MAX, CAL], settlements: [] } })
+  check('R69.0 without tax_card_ref VAT / מקדמות of November leave the bank on 15/12 (Repair 68 behaviour)', taxOf(plain).filter((t) => t[1] === '2026-11'), [['vat', '2026-11', '2026-12-15', null], ['advance', '2026-11', '2026-12-15', null]])
+  check('R69.0 with tax_card_ref = Cal: paid 15/12 → leave the bank 10/01 on the card', taxOf(onCard).filter((t) => t[1] === '2026-11'), [['vat', '2026-11', '2027-01-10', 'cal:9002'], ['advance', '2026-11', '2027-01-10', 'cal:9002']])
+  check('R69.0 tax amounts unchanged by the card (only the date moves)', onCard.months.flatMap((m) => m.out).filter((l) => l.forMonth === '2026-11' && (l.kind === 'vat' || l.kind === 'advance')).map((l) => l.amount), plain.months.flatMap((m) => m.out).filter((l) => l.forMonth === '2026-11' && (l.kind === 'vat' || l.kind === 'advance')).map((l) => l.amount))
+  const noCards = C.buildCashflow({ ...inp, settings: { ...inp.settings, tax_card_ref: 'cal:9002' } })
+  check('R69.0 tax_card_ref without `cards` = no move (byte-identical to no setting)', JSON.stringify(noCards), JSON.stringify(C.buildCashflow(inp)))
+  // a tax line that lands on an imported settlement carrying a tax row is inside its total
+  const st = { card: 'cal:9002', label: 'כאל 9002', charge_date: '2027-01-10', total: 99999, rows: [{ description: 'גביית מעמ אינטרנט שע"מ', amount: 50000 }, { description: 'נציבות מס הכנסה ומיסים', amount: 49999 }] }
+  const known = C.buildCashflow({ ...inp, settings: { ...inp.settings, tax_card_ref: 'cal:9002' }, cards: { schedules: [MAX, CAL], settlements: [st] } })
+  check('R69.0 VAT + מקדמות inside an imported Cal settlement are not added again', [taxOf(known).filter((t) => t[1] === '2026-11').length, known.months[1].out.filter((l) => l.category === 'cards').map((l) => l.amount)], [0, [99999]])
+  // a card expense without a pattern (guessed card) never adds on top of an imported settlement; with a pattern it still does
+  const guess = { ...exp({ id: 'g', name: '[TEST-R69] guess', amount: 36000, day: 1, start: '2026-12-01', end: '2026-12-01' }), payment_method: 'card', card_ref: 'max:9001', match_pattern: null }
+  const pat = { ...exp({ id: 'p', name: '[TEST-R69] pat', amount: 4000, day: 2, start: '2026-12-01', end: '2026-12-01' }), payment_method: 'card', card_ref: 'max:9001', match_pattern: 'zzz' }
+  const stM = { card: 'max:9001', label: 'מקס 9001', charge_date: '2026-12-15', total: 50000, rows: [{ description: 'משהו', amount: 50000 }] }
+  const g = C.buildCashflow({ ...inp, events: [], expenses: [guess, pat], cards: { schedules: [MAX], settlements: [stM] } })
+  check('R69.0 guessed card (no pattern) on an imported settlement → absorbed; patterned unmatched → added', g.months[0].out.filter((l) => l.kind === 'expense').map((l) => [l.itemKey, l.amount]).sort(), [['card:max:9001', 50000], ['p', 4000]])
+}
 // ── Repair 68 D: "לאן הלך הכסף החודש" ──
 {
   const cats = [{ id: 'r', name: 'מסעדות וכיבוד', savable: true, sort: 1, hint: null }, { id: 't', name: 'מסים ורשויות', savable: false, sort: 20, hint: null }, { id: 'u', name: 'לא משויך', savable: false, sort: 99, hint: null }, { id: 's', name: 'חיסכון/קרן כספית', savable: true, sort: 9, hint: null }]

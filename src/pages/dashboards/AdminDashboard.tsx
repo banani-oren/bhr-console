@@ -26,11 +26,10 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DateCell, DueDateCell } from '@/components/ui/date-cell'
-import { groupPaidEvents, jerusalemYearMonth, paidEventsInRange, sumEventIncome, sumEventInvoice, toAgorot, yearBounds } from '@/lib/finance'
+import { groupPaidEvents, jerusalemYearMonth, paidEventsInRange, sumEventIncome, toAgorot, yearBounds } from '@/lib/finance'
 import { normalizeLead } from '@/lib/bonus'
 import { YtdKpiRow, ServiceTypeBreakdown } from './YtdFinance'
 import StatusPicture from './StatusPicture'
-import { billableRemainderAgorot, fromAgorot } from '@/lib/finance'
 import {
   BarChart,
   Bar,
@@ -42,10 +41,6 @@ import {
   Cell,
 } from 'recharts'
 import {
-  FileText,
-  Clock,
-  CheckCircle2,
-  TrendingUp,
   Check,
   Pencil,
   Loader2,
@@ -55,7 +50,6 @@ import {
 
 const CHART_COLORS = ['#7c3aed', '#a855f7', '#c084fc', '#e9d5ff', '#8b5cf6']
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
-const NUM = new Intl.NumberFormat('he-IL')
 
 const HE_MONTHS = [
   'ינו', 'פבר', 'מרץ', 'אפר', 'מאי', 'יוני',
@@ -492,56 +486,6 @@ export default function AdminDashboard() {
     },
   })
 
-  // Repair 49 — "טרם חויב" must equal דוחות חיוב's: events not yet invoiced PLUS the contracted money that has no billing
-  // event yet (net_invoice_amount − Σ non-cancelled events, the virtual remainder row there; fallen deals never — Repair 47).
-  // Before this the card counted only existing pending/to_bill events and showed ₪0 next to דוחות חיוב's ₪71,352.
-  const { data: dealRows, isError: dealsError } = useQuery({
-    queryKey: ['admin-dashboard-deal-remainders'],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from('transactions')
-        // Repair 66: + the isOpenRecruitment fields — an unfilled position's remainder is not "טרם חויב"
-        .select('id, net_invoice_amount, placement_status, service_type, service_type_id, close_date, candidate_name, work_start_date, service_types(name), billing_events(amount, status)')
-      if (error) throw error
-      return (data ?? []) as unknown as {
-        id: string; net_invoice_amount: number | string | null; placement_status: string | null
-        service_type: string | null; service_type_id: string | null; close_date: string | null; candidate_name: string | null; work_start_date: string | null
-        service_types: { name: string } | null; billing_events: { amount: number | string; status: string }[]
-      }[]
-    },
-  })
-  const remainder = useMemo(() => {
-    let agorot = 0, count = 0
-    for (const d of dealRows ?? []) {
-      const a = billableRemainderAgorot(d, d.billing_events ?? [], d.service_types?.name ?? null)
-      if (a > 0) { agorot += a; count += 1 }
-    }
-    return { sum: fromAgorot(agorot), count }
-  }, [dealRows])
-
-  const stats = useMemo(() => {
-    const { year: curYear, month: curMonth } = jerusalemYearMonth()
-    const curMonthKey = `${curYear}-${String(curMonth).padStart(2, '0')}`
-
-    // Repair 17: vocabulary aligned with the collection model / דוח צפי גבייה —
-    // טרם חויב = pending + to_bill (not yet invoiced); ממתין לתשלום = billed
-    // only (invoiced, awaiting payment). This deliberately reverses the
-    // Repair 11 choice (billed + to_bill under "לגבייה") per Oren, so the
-    // dashboard and the report never disagree.
-    const notBilled = billingEvents.filter((ev) => ev.status === 'pending' || ev.status === 'to_bill')
-    const awaiting = billingEvents.filter((ev) => ev.status === 'billed')
-    const notBilledCount = notBilled.length + remainder.count
-    const notBilledSum = (toAgorot(sumEventInvoice(notBilled)) + toAgorot(remainder.sum)) / 100
-    const awaitingPaymentSum = sumEventInvoice(awaiting)
-    const awaitingPaymentCount = awaiting.length
-    // Receipts = money actually received = paid events only, by payment_date
-    // (never due_date — that only feeds the forecast widget above).
-    // תקבולים = סכום חשבונית of paid events by payment_date (via finance.ts).
-    const collectedYTD = sumEventInvoice(paidEventsInRange(billingEvents, `${curYear}-01-01`, `${curYear}-12-31`))
-    const collectedThisMonth = sumEventInvoice(paidEventsInRange(billingEvents, `${curMonthKey}-01`, `${curMonthKey}-31`))
-    return { notBilledCount, notBilledSum, awaitingPaymentSum, awaitingPaymentCount, collectedThisMonth, collectedYTD }
-  }, [billingEvents, remainder])
-
   const monthlyRevenue = useMemo(() => buildMonthlyRevenue(billingEvents), [billingEvents])
   // Repair 54: an inactive lead keeps her bar, labelled "(לא פעיל)".
   const inactiveNames = useInactiveNames()
@@ -567,40 +511,6 @@ export default function AdminDashboard() {
       .slice(0, 5)
   }, [billingEvents])
 
-  const kpiCards = [
-    {
-      title: 'טרם חויב',
-      value: NUM.format(stats.notBilledCount),
-      icon: <FileText size={20} className="text-amber-600" />,
-      iconBg: 'bg-amber-50',
-      sub: ILS.format(stats.notBilledSum) + (dealsError ? ' (חלקי — טעינת היתרות נכשלה)' : ''),
-    },
-    {
-      title: 'ממתין לתשלום',
-      value: ILS.format(stats.awaitingPaymentSum),
-      icon: <Clock size={20} className="text-purple-600" />,
-      iconBg: 'bg-purple-50',
-      sub: `${NUM.format(stats.awaitingPaymentCount)} חיובים`,
-      // No money disappears from view: the still-unbilled figure stays
-      // visible as a smaller line under this card (Repair 17, §3.6).
-      sub2: `טרם חויב: ${ILS.format(stats.notBilledSum)}`,
-    },
-    {
-      title: 'תקבולים החודש',
-      value: ILS.format(stats.collectedThisMonth),
-      icon: <CheckCircle2 size={20} className="text-green-600" />,
-      iconBg: 'bg-green-50',
-      sub: 'תקבולים שנכנסו החודש',
-    },
-    {
-      title: 'תקבולים YTD',
-      value: ILS.format(stats.collectedYTD),
-      icon: <TrendingUp size={20} className="text-purple-600" />,
-      iconBg: 'bg-purple-50',
-      sub: 'מתחילת השנה',
-    },
-  ]
-
   if (isLoading) {
     return (
       <div className="p-6 flex items-center justify-center min-h-[40vh]">
@@ -617,25 +527,7 @@ export default function AdminDashboard() {
 
       <PendingApprovalsCard />
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {kpiCards.map((card) => (
-          <Card key={card.title}>
-            <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{card.title}</CardTitle>
-                <span className={`flex h-8 w-8 items-center justify-center rounded-lg ${card.iconBg}`}>{card.icon}</span>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <p className="text-2xl font-bold text-foreground leading-none">{card.value}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{card.sub}</p>
-              {'sub2' in card && card.sub2 && (
-                <p className="mt-0.5 text-[11px] text-muted-foreground/80">{card.sub2}</p>
-              )}
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+      {/* Repair 69.0 (Oren, asked twice — Repair 67 G): the four-card row טרם חויב · ממתין לתשלום · תקבולים החודש · תקבולים YTD was removed. */}
 
       <YtdKpiRow />
 
