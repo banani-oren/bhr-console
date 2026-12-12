@@ -125,7 +125,8 @@ export function buildReconPdf(data: ReconPdfData, fonts: PdfFonts): jsPDF {
     textR(doc, `הערות שלי (${data.notes.length})`, RIGHT, y); y += 5.5
     const wrap = (label: string, text: string, color: [number, number, number]) => {
       doc.setFont(FONT, 'normal'); doc.setFontSize(8.3); doc.setTextColor(...color)
-      const parts = doc.splitTextToSize(`${label}: ${text}`, RIGHT - LEFT - 6) as string[]
+      const clean = text.replace(/[\u2705\u274C\u26A0\uFE0F]/g, '').replace(/\s{2,}/g, ' ').trim() // the PDF font has no emoji glyphs
+      const parts = doc.splitTextToSize(`${label}: ${clean}`, RIGHT - LEFT - 6) as string[]
       for (const part of parts) { need(4.6); textR(doc, part, RIGHT - 4, y); y += 4.2 }
     }
     for (const n of data.notes) {
