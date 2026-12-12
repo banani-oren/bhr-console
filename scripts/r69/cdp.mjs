@@ -23,9 +23,21 @@ const GUARD = `(() => {
   const ls = (k) => { try { return localStorage.getItem(k) } catch (e) { return null } }
   const st = window.__r62 = { blocked: [], writes: [], failTable: ls('r66_fail'), emptyTable: ls('r66_empty'), delay: Number(ls('r66_delay') || 0), inject: (() => { try { return JSON.parse(ls('r66_inject') || 'null') } catch (e) { return null } })() }
   const resp = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } })
+  // Repair 69: keep the last downloaded blob + file name (the "סיכום לעידית" PDF) for the QA to read
+  const oc = URL.createObjectURL.bind(URL)
+  URL.createObjectURL = (b) => { st.lastBlob = b; return oc(b) }
+  const ac = HTMLAnchorElement.prototype.click
+  HTMLAnchorElement.prototype.click = function () { if (this.download) { st.lastDownload = this.download; return } return ac.call(this) }
   window.fetch = function (u, o) {
     const url = String((u && u.url) || u)
     const method = String((o && o.method) || (u && u.method) || 'GET').toUpperCase()
+    // Repair 69: paperless-expenses is NEVER reached — r69_sync = 'busy' | 'ok' returns a mocked answer (default: blocked)
+    if (url.includes('/functions/v1/paperless-expenses')) {
+      st.blocked.push({ url, method }); const mode = ls('r69_sync')
+      if (mode === 'busy') return Promise.resolve(resp({ ok: false, code: 'busy', error: 'פייפרלס עמוסה כרגע — נסה שוב בעוד כמה דקות' }))
+      if (mode === 'ok') return Promise.resolve(resp({ ok: true, status: 'ok', fetched: 4, inserted: 0, updated: 4, removed: 0 }))
+      return Promise.resolve(resp({ ok: false, error: 'QA: blocked' }, 403))
+    }
     if (url.includes('/functions/v1/') && !url.includes('/functions/v1/finance-sync')) { st.blocked.push({ url, method }); return Promise.resolve(resp({ ok: false, error: 'QA: blocked' }, 403)) }
     const m = /\\/rest\\/v1\\/(rpc\\/)?([a-z_]+)/.exec(url)
     const rest = m && [m[0], m[2]] // rpc/<fn> is judged by the function name (cashflow_apply_scenario passes)

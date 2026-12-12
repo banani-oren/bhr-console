@@ -38,6 +38,7 @@ import {
 } from '@/lib/cashflowData'
 import { cardLabel, cardSchedules, upcomingSettlements } from '@/lib/financeMoney'
 import WhereMoneyWent from '@/components/cashflow/WhereMoneyWent'
+import ExpenseReconTab from '@/components/cashflow/ExpenseReconTab'
 import {
   applyScenario, breakEvenRevenue, currentMonthTarget, historicalAverages, placementAverage, planColumns, planSummary, recoverByMonth,
   requiredRevenuePlan, savingsInsights, type InsightLine,
@@ -87,8 +88,9 @@ export default function Cashflow() {
   const qc = useQueryClient()
   const today = jerusalemYearMonth().today
   const [params, setParams] = useSearchParams()
-  const tab = params.get('tab') === 'expenses' ? 'expenses' : 'forecast'
-  const setTab = (t: 'forecast' | 'expenses') => setParams((p) => { const n = new URLSearchParams(p); if (t === 'forecast') n.delete('tab'); else n.set('tab', t); return n }, { replace: true })
+  // Repair 69: + 'recon' = "התאמת הוצאות"
+  const tab = params.get('tab') === 'expenses' ? 'expenses' : params.get('tab') === 'recon' ? 'recon' : 'forecast'
+  const setTab = (t: 'forecast' | 'expenses' | 'recon') => setParams((p) => { const n = new URLSearchParams(p); if (t === 'forecast') n.delete('tab'); else n.set('tab', t); return n }, { replace: true })
   // Repair 63: the scenario switch in the URL (Repair 64: view / goal / target params removed — the target is recover_months)
   const setParam = (k: string, v: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (v == null) n.delete(k); else n.set(k, v); return n }, { replace: true })
   const showScn = params.get('scn') === '1'
@@ -377,11 +379,16 @@ export default function Cashflow() {
             className={cn('rounded-md px-3 py-1 text-sm cursor-pointer', tab === 'forecast' ? 'bg-purple-600 text-white' : 'hover:bg-muted')}>תחזית 12 חודשים</button>
           <button type="button" role="tab" aria-selected={tab === 'expenses'} onClick={() => setTab('expenses')} data-testid="cf-tab-expenses"
             className={cn('rounded-md px-3 py-1 text-sm cursor-pointer', tab === 'expenses' ? 'bg-purple-600 text-white' : 'hover:bg-muted')}>הוצאות קבועות</button>
+          <button type="button" role="tab" aria-selected={tab === 'recon'} onClick={() => setTab('recon')} data-testid="cf-tab-recon"
+            className={cn('rounded-md px-3 py-1 text-sm cursor-pointer', tab === 'recon' ? 'bg-purple-600 text-white' : 'hover:bg-muted')}>התאמת הוצאות</button>
         </div>
       </div>
 
-      {pageLoading && <Card><CardContent className="py-12 text-center text-muted-foreground" data-testid="cf-loading">טוען תזרים…</CardContent></Card>}
-      {!pageLoading && pageError && (
+      {/* Repair 69: the recon tab has its own data, loading and error states — it never waits for the forecast */}
+      {tab === 'recon' && <ExpenseReconTab today={today} vatBp={vatBp} />}
+
+      {tab !== 'recon' && pageLoading && <Card><CardContent className="py-12 text-center text-muted-foreground" data-testid="cf-loading">טוען תזרים…</CardContent></Card>}
+      {tab !== 'recon' && !pageLoading && pageError && (
         <Card><CardContent className="space-y-3 py-10 text-center" data-testid="cf-error">
           <p className="text-destructive">לא ניתן לטעון את נתוני התזרים: {cfErrorText(pageError)}</p>
           <Button variant="outline" onClick={refreshAll}><RefreshCw className="size-4" /> נסה שוב</Button>

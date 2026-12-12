@@ -17,7 +17,8 @@
     "check:contrast": "node scripts/check-bonus-contrast.mjs",
     "test:attendance-month": "node scripts/test-attendance-month.mjs",
     "test:cashflow": "node scripts/test-cashflow.mjs",
-    "test:finance-import": "node scripts/test-finance-import.mjs"
+    "test:finance-import": "node scripts/test-finance-import.mjs",
+    "test:expense-match": "node scripts/test-expense-match.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

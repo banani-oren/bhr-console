@@ -1,0 +1,437 @@
+// Repair 69 — tab "התאמת הוצאות" of /cashflow (?tab=recon, desktop only, admin only by route + RLS).
+// Once a month: every business payment out of the bank / a business card should have an expense document in Paperless,
+// and every Paperless expense should have a real payment. Statuses are computed by expenseMatch.ts; Oren's decisions are
+// rows in expense_recon_decisions (audited, reversible). Paperless is only READ (paperless-expenses edge fn, one call
+// per click). "סיכום לעידית" = a Hebrew PDF downloaded in the browser — nothing is e-mailed.
+import { useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Copy, FileDown, Loader2, Lock, RefreshCw, Undo2, X } from 'lucide-react'
+import { Card, CardContent } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { HE_MONTHS } from '@/lib/cashflow'
+import { cardLabel } from '@/lib/financeMoney'
+import {
+  invoiceRequestText, reconcileExpenses, reconMonth, supplierKey, EXPENSE_STATUS_LABEL, STATUS_LABEL,
+  type ExpenseResult, type MovementResult, type ReconMovement,
+} from '@/lib/expenseMatch'
+import {
+  RECON_INVALIDATE, addAlias, addDecision, closeMonth, coveredMonths, reconErrorText, revokeDecision, syncPaperlessExpenses, useReconData,
+  type PaperlessExpenseView,
+} from '@/lib/expenseReconData'
+import { downloadReconPdf, type ReconPdfRow } from '@/lib/expenseReconPdf'
+import { cn } from '@/lib/utils'
+
+const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
+const money = (ag: number) => ILS.format(ag / 100)
+const money0 = (ag: number) => ILS0.format(Math.round(ag / 100))
+const dmy = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`
+const ymLabel = (ym: string) => `${HE_MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`
+const stamp = (ts: string) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(ts)).map((x) => [x.type, x.value]))
+  return `${p.day}/${p.month}/${p.year} ${p.hour}:${p.minute}`
+}
+const prevMonth = (today: string) => { const y = Number(today.slice(0, 4)), m = Number(today.slice(5, 7)); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}` }
+
+const ckey = (m: Pick<ReconMovement, 'source' | 'account_ref'>) => `${m.source}:${m.account_ref}`
+/** where the money left from: "בנק" or "מקס 8425" … */
+const payer = (m: Pick<ReconMovement, 'source' | 'account_ref'>) => (m.source === 'bank' ? 'בנק' : cardLabel(ckey(m)))
+type SortKey = 'date' | 'amount' | 'merchant'
+const CHIP: Record<string, string> = {
+  documented: 'bg-green-100 text-green-800', suggested: 'bg-amber-100 text-amber-800', missing: 'bg-red-100 text-red-800',
+  pending_source: 'bg-slate-100 text-slate-700 border border-dashed border-slate-400', not_required: 'bg-slate-100 text-slate-700', private: 'bg-violet-100 text-violet-800',
+}
+const FLAG_LABEL: Record<string, string> = { invoice_requested: 'נשלחה בקשה לספק', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא' }
+const HOW_LABEL: Record<string, string> = {
+  confirmed: 'אושר ידנית', amount_date_name: 'סכום + תאריך + שם', alias: 'לפי כינוי ספק', unique_amount_date: 'סכום + תאריך (יחיד)', installments: 'כמה חיובים ↔ מסמך אחד', suggested: 'מוצע',
+}
+
+export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp: number }) {
+  const qc = useQueryClient()
+  const [params, setParams] = useSearchParams()
+  const data = useReconData()
+  const [card, setCard] = useState('all')
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'amount', dir: -1 })
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+  const [busy, setBusy] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [reasonFor, setReasonFor] = useState<ReconMovement | null>(null)
+  const [requestFor, setRequestFor] = useState<ReconMovement | null>(null)
+  const [manualFor, setManualFor] = useState<PaperlessExpenseView | null>(null)
+  const [closeOpen, setCloseOpen] = useState(false)
+
+  const cats = useMemo(() => new Map((data.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [data.categoriesQ.data])
+  const expensesById = useMemo(() => new Map((data.expensesQ.data ?? []).map((e) => [e.id, e])), [data.expensesQ.data])
+  const covered = useMemo(() => coveredMonths(data.syncsQ.data ?? []), [data.syncsQ.data])
+  const result = useMemo(() => {
+    if (!data.movementsQ.data || !data.expensesQ.data || !data.decisionsQ.data || !data.aliasesQ.data || !data.categoriesQ.data) return null
+    return reconcileExpenses({
+      movements: data.movementsQ.data.map((m) => ({ ...m, category: m.category_id ? cats.get(m.category_id) ?? null : null })),
+      expenses: data.expensesQ.data, decisions: data.decisionsQ.data, aliases: data.aliasesQ.data, coveredMonths: covered,
+    })
+  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered])
+
+  const months = useMemo(() => {
+    const s = new Set<string>()
+    for (const m of data.movementsQ.data ?? []) if (m.kind === 'spend' && m.amount > 0) s.add(m.txn_date.slice(0, 7))
+    return [...s].filter((m) => m <= today.slice(0, 7)).sort().reverse()
+  }, [data.movementsQ.data, today])
+  const ym = params.get('rm') && /^\d{4}-\d{2}$/.test(params.get('rm')!) ? params.get('rm')! : (months.includes(prevMonth(today)) ? prevMonth(today) : months[0] ?? prevMonth(today))
+  const setYm = (v: string) => setParams((p) => { const n = new URLSearchParams(p); n.set('rm', v); return n }, { replace: true })
+  const mo = useMemo(() => (result ? reconMonth(result, ym, vatBp) : null), [result, ym, vatBp])
+  const closed = (data.monthsQ.data ?? []).find((x) => x.month === ym) ?? null
+  const lastOk = (data.syncsQ.data ?? []).find((s) => s.status === 'ok') ?? null
+  const cardsInMonth = useMemo(() => {
+    const s = new Set<string>()
+    if (mo) for (const k of Object.values(mo.rows)) for (const x of k) s.add(x.m.source === 'bank' ? 'bank' : ckey(x.m))
+    return [...s].sort()
+  }, [mo])
+
+  const refresh = () => { for (const k of RECON_INVALIDATE) void qc.invalidateQueries({ queryKey: k }) }
+  const act = async (key: string, fn: () => Promise<void>) => {
+    setBusy(key); setErr(null)
+    try { await fn(); refresh() } catch (e) { setErr(reconErrorText(e)) } finally { setBusy(null) }
+  }
+  const confirm = (x: MovementResult) => act(`c:${x.m.id}`, async () => {
+    const e = expensesById.get(x.expenseIds[0])
+    if (!e) return
+    await addDecision({ movement_id: x.m.id, paperless_expense_id: e.id, decision: 'confirm_match' })
+    await addAlias(x.m.merchant_norm, supplierKey(e), e.supplier)
+  })
+  const reject = (x: MovementResult) => act(`r:${x.m.id}`, () => addDecision({ movement_id: x.m.id, paperless_expense_id: x.expenseIds[0], decision: 'reject_match' }))
+  const decide = (m: ReconMovement, decision: 'private' | 'invoice_requested' | 'uploaded') => act(`${decision}:${m.id}`, () => addDecision({ movement_id: m.id, decision }))
+  const revoke = (id: string) => act(`v:${id}`, () => revokeDecision(id))
+  const confirmedDecisionOf = (x: MovementResult) => (data.decisionsQ.data ?? []).find((d) => !d.revoked_at && d.decision === 'confirm_match' && d.movement_id === x.m.id)?.id ?? null
+  const sync = async () => {
+    setBusy('sync'); setSyncMsg(null)
+    const r = await syncPaperlessExpenses()
+    setBusy(null)
+    setSyncMsg(r.ok ? { ok: true, text: `עודכן מפייפרלס: ${r.fetched ?? 0} מסמכים${r.inserted ? ` · ${r.inserted} חדשים` : ''}${r.removed ? ` · ${r.removed} נמחקו בפייפרלס` : ''}` } : { ok: false, text: r.error ?? 'שגיאה' })
+    refresh()
+  }
+
+  const filt = (rows: MovementResult[]) => {
+    const f = card === 'all' ? rows : rows.filter((x) => (x.m.source === 'bank' ? 'bank' : ckey(x.m)) === card)
+    const k = sort.key
+    return [...f].sort((a, b) => sort.dir * (k === 'amount' ? a.m.amount - b.m.amount : k === 'date' ? a.m.txn_date.localeCompare(b.m.txn_date) : a.m.description.localeCompare(b.m.description, 'he')))
+  }
+  const pdfRows = (rows: MovementResult[]): ReconPdfRow[] => rows.map((x) => ({ date: dmy(x.m.txn_date), name: x.m.description.trim(), source: payer(x.m), amount: x.m.amount,
+    note: x.flags.filter((f) => FLAG_LABEL[f.decision]).map((f) => FLAG_LABEL[f.decision]).join(' · ') || null }))
+  const downloadPdf = () => act('pdf', async () => {
+    if (!mo) return
+    const byDate = (a: MovementResult, b: MovementResult) => a.m.txn_date.localeCompare(b.m.txn_date)
+    await downloadReconPdf({
+      monthLabel: ymLabel(ym), generatedAt: stamp(new Date().toISOString()),
+      totals: { business: mo.business, documented: mo.documented, pct: mo.pct, missing: mo.missing, vatAtRisk: mo.vatAtRisk, suggested: mo.suggested, pending: mo.pending },
+      closedLine: closed ? `החודש נסגר ב-${stamp(closed.closed_at)}` : null,
+      missing: pdfRows([...mo.rows.missing, ...mo.rows.pending_source].sort(byDate)),
+      privates: pdfRows([...mo.rows.private].sort(byDate)),
+      noPayment: mo.noPayment.map((x) => ({ date: dmy(x.e.doc_date), name: x.e.supplier, source: `פייפרלס ${x.e.doc_number ?? ''}`.trim(), amount: x.e.amount_total, note: x.e.account_name })),
+    }, `התאמת הוצאות ${ym.slice(5, 7)}-${ym.slice(0, 4)} - סיכום לעידית.pdf`)
+  })
+  const doClose = () => act('close', async () => {
+    if (!mo) return
+    await closeMonth(ym, {
+      business: mo.business, documented: mo.documented, pct: mo.pct, suggested: mo.suggested, missing: mo.missing, pending: mo.pending, vatAtRisk: mo.vatAtRisk,
+      notRequired: mo.notRequired, private: mo.privateSum,
+      counts: Object.fromEntries(Object.entries(mo.rows).map(([k, v]) => [k, v.length])),
+      open: [...mo.rows.missing, ...mo.rows.suggested, ...mo.rows.pending_source].map((x) => ({ id: x.m.id, date: x.m.txn_date, desc: x.m.description.trim(), amount: x.m.amount, status: x.status })),
+      noPayment: mo.noPayment.map((x) => ({ id: x.e.id, date: x.e.doc_date, supplier: x.e.supplier, amount: x.e.amount_total })),
+    })
+    setCloseOpen(false)
+  })
+
+  if (data.loading) return <Card><CardContent className="py-12 text-center text-muted-foreground" data-testid="recon-loading">טוען התאמת הוצאות…</CardContent></Card>
+  if (data.error) return (
+    <Card><CardContent className="space-y-3 py-10 text-center" data-testid="recon-error">
+      <p className="text-destructive">לא ניתן לטעון את התאמת ההוצאות: {reconErrorText(data.error)}</p>
+      <Button variant="outline" onClick={() => void data.refetchAll()}><RefreshCw className="size-4" /> נסה שוב</Button>
+    </CardContent></Card>
+  )
+  if (!mo || !result) return null
+
+  const headEl = ({ k, children, className }: { k?: SortKey; children: React.ReactNode; className?: string }) => (
+    <th className={cn('px-2 py-1.5 text-right font-medium', className)}>
+      {k ? (
+        <button type="button" className="inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground" onClick={() => setSort((s) => ({ key: k, dir: s.key === k ? (s.dir === 1 ? -1 : 1) : k === 'amount' ? -1 : 1 }))} data-testid={`recon-sort-${k}`}>
+          {children}{sort.key === k && (sort.dir === 1 ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />)}
+        </button>
+      ) : children}
+    </th>
+  )
+  const docLine = (eid: string | undefined) => {
+    const e = eid ? expensesById.get(eid) : undefined
+    if (!e) return null
+    return <span className="block text-xs text-muted-foreground" data-testid="recon-doc">↔ {e.supplier} · {dmy(e.doc_date)} · {money(e.amount_total)}{e.doc_number ? ` · מס׳ ${e.doc_number}` : ''}</span>
+  }
+  const rowsEl = ({ rows, kind }: { rows: MovementResult[]; kind: string }) => (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm" data-testid={`recon-table-${kind}`}>
+        <thead className="bg-muted/50 text-xs text-muted-foreground">
+          <tr>{headEl({ k: 'date', className: 'w-24', children: 'תאריך' })}{headEl({ k: 'merchant', children: 'בית עסק' })}{headEl({ className: 'w-28', children: 'כרטיס / בנק' })}{headEl({ k: 'amount', className: 'w-28', children: 'סכום' })}{headEl({ className: 'w-40', children: 'קטגוריה' })}{headEl({ className: 'w-36', children: 'סטטוס' })}{headEl({ className: 'w-[17rem]', children: 'פעולות' })}</tr>
+        </thead>
+        <tbody>
+          {filt(rows).map((x) => {
+            const fx = x.m.original_currency && x.m.original_currency !== 'ILS'
+            return (
+              <tr key={x.m.id} className="border-t align-top hover:bg-muted/30" data-testid="recon-row" data-status={x.status} data-id={x.m.id}>
+                <td className="px-2 py-1.5 tabular-nums">{dmy(x.m.txn_date)}</td>
+                <td className="px-2 py-1.5">
+                  <span className="block" title={x.m.description}>{x.m.description.trim()}</span>
+                  {(x.status === 'documented' || x.status === 'suggested') && x.expenseIds.map((id) => <span key={id}>{docLine(id)}</span>)}
+                  {x.flags.filter((f) => FLAG_LABEL[f.decision]).map((f) => (
+                    <span key={f.id} className="me-1 mt-0.5 inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 text-[11px] text-sky-800" data-testid={`recon-flag-${f.decision}`}>
+                      {FLAG_LABEL[f.decision]}
+                      <button type="button" aria-label="בטל" title="בטל" className="cursor-pointer" disabled={busy != null} onClick={() => void revoke(f.id)}><X className="size-3" /></button>
+                    </span>
+                  ))}
+                </td>
+                <td className="px-2 py-1.5 text-xs">{payer(x.m)}</td>
+                <td className="px-2 py-1.5 tabular-nums" dir="ltr" style={{ textAlign: 'right' }}>{money(x.m.amount)}{fx && <span className="block text-[11px] text-muted-foreground">מט״ח</span>}</td>
+                <td className="px-2 py-1.5 text-xs text-muted-foreground">{x.m.category ?? '—'}{x.why && x.why !== x.m.category && <span className="block">{x.why}</span>}</td>
+                <td className="px-2 py-1.5">
+                  <span className={cn('inline-block rounded px-1.5 py-0.5 text-xs', CHIP[x.status])} data-testid="recon-chip">{x.status === 'pending_source' ? 'ממתין לנתוני פייפרלס' : STATUS_LABEL[x.status]}</span>
+                  {x.how && x.status === 'documented' && <span className="block text-[11px] text-muted-foreground">{HOW_LABEL[x.how]}</span>}
+                </td>
+                <td className="px-2 py-1.5">
+                  <div className="flex flex-wrap gap-1">
+                    {x.status === 'suggested' && <>
+                      <Button size="xs" onClick={() => void confirm(x)} disabled={busy != null} data-testid="recon-confirm"><Check className="size-3" /> אשר</Button>
+                      <Button size="xs" variant="outline" onClick={() => void reject(x)} disabled={busy != null} data-testid="recon-reject">לא זה</Button>
+                    </>}
+                    {x.status === 'documented' && (confirmedDecisionOf(x)
+                      ? <Button size="xs" variant="ghost" onClick={() => void revoke(confirmedDecisionOf(x)!)} disabled={busy != null} data-testid="recon-undo-confirm"><Undo2 className="size-3" /> בטל אישור</Button>
+                      : <Button size="xs" variant="ghost" onClick={() => void reject(x)} disabled={busy != null} data-testid="recon-reject">לא זה</Button>)}
+                    {(x.status === 'missing' || x.status === 'pending_source') && <>
+                      <Button size="xs" variant="outline" onClick={() => void decide(x.m, 'private')} disabled={busy != null} data-testid="recon-private">פרטי</Button>
+                      <Button size="xs" variant="outline" onClick={() => setReasonFor(x.m)} disabled={busy != null} data-testid="recon-no-invoice">לא דורש חשבונית</Button>
+                      <Button size="xs" variant="outline" onClick={() => setRequestFor(x.m)} disabled={busy != null} data-testid="recon-request">בקש חשבונית מהספק</Button>
+                      {!x.flags.some((f) => f.decision === 'uploaded') && <Button size="xs" variant="outline" onClick={() => void decide(x.m, 'uploaded')} disabled={busy != null} data-testid="recon-uploaded">הועלה לפייפרלס</Button>}
+                    </>}
+                    {(x.status === 'private' || x.status === 'not_required') && (() => {
+                      const d = [...x.flags].reverse().find((f) => f.decision === (x.status === 'private' ? 'private' : 'no_invoice'))
+                      return d ? <Button size="xs" variant="ghost" onClick={() => void revoke(d.id)} disabled={busy != null} data-testid="recon-undo"><Undo2 className="size-3" /> בטל</Button>
+                        : <span className="text-[11px] text-muted-foreground">לפי הקטגוריה</span>
+                    })()}
+                  </div>
+                </td>
+              </tr>
+            )
+          })}
+          {filt(rows).length === 0 && <tr><td colSpan={7} className="px-2 py-4 text-center text-sm text-muted-foreground" data-testid={`recon-empty-${kind}`}>אין תנועות</td></tr>}
+        </tbody>
+      </table>
+    </div>
+  )
+  const sectionEl = ({ id, title, rows, sum, collapsed, tone, children }: { id: string; title: string; rows: number; sum: number; collapsed?: boolean; tone?: string; children: React.ReactNode }) => {
+    const isOpen = open[id] ?? !collapsed
+    return (
+      <Card data-testid={`recon-section-${id}`}>
+        <CardContent className="space-y-2 py-3">
+          <button type="button" className="flex w-full cursor-pointer items-center gap-2 text-right" onClick={() => setOpen((o) => ({ ...o, [id]: !isOpen }))} aria-expanded={isOpen} data-testid={`recon-toggle-${id}`}>
+            {isOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />}
+            <span className={cn('font-semibold', tone)}>{title}</span>
+            <span className="text-sm text-muted-foreground">· {rows} · <span className="tabular-nums">{money(sum)}</span></span>
+          </button>
+          {isOpen && children}
+        </CardContent>
+      </Card>
+    )
+  }
+  const missingRows = [...mo.rows.missing, ...mo.rows.pending_source]
+
+  return (
+    <div className="space-y-3" data-testid="recon-tab" dir="rtl">
+      {/* ── header ── */}
+      <Card>
+        <CardContent className="space-y-3 py-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg font-semibold">התאמת הוצאות</h2>
+            <select value={ym} onChange={(e) => setYm(e.target.value)} data-testid="recon-month" aria-label="חודש" className="h-8 rounded-md border bg-background px-2 text-sm">
+              {!months.includes(ym) && <option value={ym}>{ymLabel(ym)}</option>}
+              {months.map((m) => <option key={m} value={m}>{ymLabel(m)}</option>)}
+            </select>
+            <select value={card} onChange={(e) => setCard(e.target.value)} data-testid="recon-card" aria-label="כרטיס" className="h-8 rounded-md border bg-background px-2 text-sm">
+              <option value="all">כל הכרטיסים והבנק</option>
+              {cardsInMonth.map((c) => <option key={c} value={c}>{c === 'bank' ? 'בנק' : cardLabel(c)}</option>)}
+            </select>
+            <div className="ms-auto flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => setCloseOpen(true)} disabled={busy != null} data-testid="recon-close"><Lock className="size-4" /> סגור חודש</Button>
+              <Button size="sm" variant="outline" onClick={() => void downloadPdf()} disabled={busy != null} data-testid="recon-pdf">
+                {busy === 'pdf' ? <Loader2 className="size-4 animate-spin" /> : <FileDown className="size-4" />} סיכום לעידית
+              </Button>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="recon-numbers">
+            <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">חיובים עסקיים</p><p className="text-xl font-bold tabular-nums" data-testid="recon-business">{money0(mo.business)}</p></div>
+            <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">מתועדים</p><p className="text-xl font-bold tabular-nums text-green-800" data-testid="recon-documented">{money0(mo.documented)} <span className="text-sm font-medium">({mo.pct}%)</span></p></div>
+            <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">חסרה חשבונית</p><p className="text-xl font-bold tabular-nums text-red-700" data-testid="recon-missing">{money0(mo.missing)}</p>
+              {mo.suggested > 0 && <p className="text-[11px] text-muted-foreground">+ {money0(mo.suggested)} בהתאמה מוצעת</p>}</div>
+            <div className="rounded-lg border-2 border-red-300 bg-red-50 p-3"><p className="text-xs font-medium text-red-800">מע״מ תשומות בסיכון</p><p className="text-2xl font-bold tabular-nums text-red-700" data-testid="recon-vat-risk">{money0(mo.vatAtRisk)}</p>
+              <p className="text-[11px] text-red-800/80">18/118 מהחסר</p></div>
+          </div>
+          <p className="text-xs text-muted-foreground" data-testid="recon-rhythm">סגירה מומלצת עד ה-10 בחודש העוקב (לפני דיווח המע״מ ב-15)</p>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="recon-sync">
+            <span>הוצאות מפייפרלס: {lastOk?.finished_at ? `עודכן לאחרונה ${stamp(lastOk.finished_at)}` : 'טרם סונכרן'}</span>
+            <Button size="xs" variant="ghost" onClick={() => void sync()} disabled={busy != null} data-testid="recon-sync-btn">
+              {busy === 'sync' ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />} סנכרן מפייפרלס
+            </Button>
+            {syncMsg && <span className={syncMsg.ok ? 'text-green-700' : 'text-red-700'} role="status" data-testid="recon-sync-msg">{syncMsg.text}</span>}
+          </div>
+          {closed && <p className="rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-700" data-testid="recon-closed-banner">
+            <Lock className="me-1 inline size-3.5" />החודש נסגר ב-{stamp(closed.closed_at)} · אפשר עדיין לעדכן — כל שינוי נרשם ביומן השינויים</p>}
+          {mo.awaitingSource && <p className="rounded-md border border-dashed border-slate-400 bg-slate-50 px-3 py-1.5 text-sm text-slate-700" data-testid="recon-awaiting">
+            ממתין לנתוני פייפרלס לחודש הזה — {missingRows.filter((x) => x.status === 'pending_source').length} חיובים מוצגים כ"ממתין" ואינם נספרים במע״מ בסיכון עד הסנכרון</p>}
+          {err && <p className="text-sm text-red-700" role="alert" data-testid="recon-error-msg">{err}</p>}
+        </CardContent>
+      </Card>
+
+      {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: rowsEl({ rows: missingRows, kind: 'missing' }) })}
+      {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}
+      {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
+          onRevoke={(id) => void revoke(id)} onManual={(e) => setManualFor(expensesById.get(e.id) ?? null)} /></> })}
+      {sectionEl({ id: 'documented', title: 'מתועד', rows: mo.rows.documented.length, sum: mo.documented, tone: 'text-green-800', collapsed: true, children: rowsEl({ rows: mo.rows.documented, kind: 'documented' }) })}
+      {sectionEl({ id: 'not_required', title: 'לא דורש חשבונית', rows: mo.rows.not_required.length, sum: mo.notRequired, collapsed: true, children: rowsEl({ rows: mo.rows.not_required, kind: 'not_required' }) })}
+      {sectionEl({ id: 'private', title: 'פרטי', rows: mo.rows.private.length, sum: mo.privateSum, tone: 'text-violet-800', collapsed: true, children: rowsEl({ rows: mo.rows.private, kind: 'private' }) })}
+
+      <ReasonDialog m={reasonFor} onClose={() => setReasonFor(null)} busy={busy != null}
+        onSave={(m, reason) => void act(`n:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'no_invoice', reason }); setReasonFor(null) })} />
+      <RequestDialog m={requestFor} onClose={() => setRequestFor(null)} busy={busy != null}
+        onMark={(m) => void act(`q:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'invoice_requested' }); setRequestFor(null) })} />
+      <ManualMatchDialog e={manualFor} onClose={() => setManualFor(null)} result={result} busy={busy != null}
+        onPick={(e, m) => void act(`m:${e.id}`, async () => { await addDecision({ movement_id: m.id, paperless_expense_id: e.id, decision: 'confirm_match' }); await addAlias(m.merchant_norm, supplierKey(e), e.supplier); setManualFor(null) })} />
+      <Dialog open={closeOpen} onOpenChange={(o) => { if (!o) setCloseOpen(false) }}>
+        <DialogContent dir="rtl" className="sm:max-w-md" data-testid="recon-close-dialog">
+          <DialogHeader>
+            <DialogTitle>סגירת {ymLabel(ym)}</DialogTitle>
+            <DialogDescription>נשמרת תמונת מצב של החודש (סכומים, מספרים והפריטים הפתוחים). אפשר להמשיך לעדכן אחרי הסגירה — כל שינוי נרשם ביומן השינויים.{closed ? ' החודש כבר נסגר — הסגירה תעדכן את תמונת המצב.' : ''}</DialogDescription>
+          </DialogHeader>
+          <ul className="space-y-0.5 text-sm">
+            <li>חיובים עסקיים: {money(mo.business)}</li><li>מתועדים: {money(mo.documented)} ({mo.pct}%)</li>
+            <li>חסרה חשבונית: {money(mo.missing)} · פתוחים: {missingRows.length + mo.rows.suggested.length}</li><li className="font-semibold text-red-700">מע״מ תשומות בסיכון: {money(mo.vatAtRisk)}</li>
+          </ul>
+          <div className="flex justify-start gap-2">
+            <Button onClick={() => void doClose()} disabled={busy != null} data-testid="recon-close-confirm">{busy === 'close' && <Loader2 className="size-4 animate-spin" />} סגור חודש</Button>
+            <Button variant="outline" onClick={() => setCloseOpen(false)}>ביטול</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
+function ExpenseRows({ rows, resolved, busy, onDecide, onRevoke, onManual }: {
+  rows: ExpenseResult[]; resolved: ExpenseResult[]; busy: string | null
+  onDecide: (e: ExpenseResult['e'], d: 'paid_private' | 'cash' | 'duplicate') => void; onRevoke: (id: string) => void; onManual: (e: ExpenseResult['e']) => void
+}) {
+  const all = [...rows, ...resolved].sort((a, b) => b.e.amount_total - a.e.amount_total)
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm" data-testid="recon-table-nopay">
+        <thead className="bg-muted/50 text-xs text-muted-foreground">
+          <tr><th className="w-24 px-2 py-1.5 text-right font-medium">תאריך</th><th className="px-2 py-1.5 text-right font-medium">ספק</th><th className="w-28 px-2 py-1.5 text-right font-medium">מסמך</th><th className="w-28 px-2 py-1.5 text-right font-medium">סכום</th><th className="w-40 px-2 py-1.5 text-right font-medium">סעיף</th><th className="w-36 px-2 py-1.5 text-right font-medium">סטטוס</th><th className="w-[17rem] px-2 py-1.5 text-right font-medium">פעולות</th></tr>
+        </thead>
+        <tbody>
+          {all.map((x) => (
+            <tr key={x.e.id} className="border-t align-top hover:bg-muted/30" data-testid="recon-exp-row" data-status={x.status} data-id={x.e.id}>
+              <td className="px-2 py-1.5 tabular-nums">{dmy(x.e.doc_date)}</td>
+              <td className="px-2 py-1.5">{x.e.supplier}</td>
+              <td className="px-2 py-1.5 text-xs">{x.e.doc_number ?? '—'}</td>
+              <td className="px-2 py-1.5 tabular-nums" dir="ltr" style={{ textAlign: 'right' }}>{money(x.e.amount_total)}</td>
+              <td className="px-2 py-1.5 text-xs text-muted-foreground">{x.e.account_name ?? '—'}</td>
+              <td className="px-2 py-1.5"><span className={cn('inline-block rounded px-1.5 py-0.5 text-xs', x.status === 'no_payment' ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-700')} data-testid="recon-exp-chip">{EXPENSE_STATUS_LABEL[x.status]}</span></td>
+              <td className="px-2 py-1.5">
+                <div className="flex flex-wrap gap-1">
+                  {x.status === 'no_payment' ? <>
+                    <Button size="xs" variant="outline" disabled={busy != null} onClick={() => onDecide(x.e, 'paid_private')} data-testid="recon-exp-private">שולם מהחשבון הפרטי</Button>
+                    <Button size="xs" variant="outline" disabled={busy != null} onClick={() => onDecide(x.e, 'cash')} data-testid="recon-exp-cash">מזומן</Button>
+                    <Button size="xs" variant="outline" disabled={busy != null} onClick={() => onDecide(x.e, 'duplicate')} data-testid="recon-exp-duplicate">כפילות — לבדוק בפייפרלס</Button>
+                    <Button size="xs" variant="outline" disabled={busy != null} onClick={() => onManual(x.e)} data-testid="recon-exp-manual">התאמה ידנית</Button>
+                  </> : x.decisionId && <Button size="xs" variant="ghost" disabled={busy != null} onClick={() => onRevoke(x.decisionId!)} data-testid="recon-exp-undo"><Undo2 className="size-3" /> בטל</Button>}
+                </div>
+              </td>
+            </tr>
+          ))}
+          {all.length === 0 && <tr><td colSpan={7} className="px-2 py-4 text-center text-sm text-muted-foreground" data-testid="recon-empty-nopay">כל ההוצאות בפייפרלס נמצאו בחיובים</td></tr>}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function ReasonDialog({ m, onClose, onSave, busy }: { m: ReconMovement | null; onClose: () => void; onSave: (m: ReconMovement, reason: string) => void; busy: boolean }) {
+  const [reason, setReason] = useState('')
+  const presets = ['תרומה', 'קנס / אגרה', 'העברה בין חשבונות', 'החזר הוצאה לעובד', 'ביטוח']
+  return (
+    <Dialog open={!!m} onOpenChange={(o) => { if (!o) { onClose(); setReason('') } }}>
+      <DialogContent dir="rtl" className="sm:max-w-md" data-testid="recon-reason-dialog">
+        <DialogHeader>
+          <DialogTitle>לא דורש חשבונית</DialogTitle>
+          <DialogDescription>{m ? `${m.description.trim()} · ${dmy(m.txn_date)} · ${money(m.amount)}` : ''}</DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap gap-1">{presets.map((p) => <Button key={p} size="xs" variant={reason === p ? 'default' : 'outline'} onClick={() => setReason(p)}>{p}</Button>)}</div>
+        <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={300} placeholder="סיבה (חובה)" aria-label="סיבה" data-testid="recon-reason-input" className="h-9 w-full rounded-md border bg-background px-2 text-sm" />
+        <div className="flex justify-start gap-2">
+          <Button disabled={busy || !reason.trim()} onClick={() => m && onSave(m, reason.trim())} data-testid="recon-reason-save">שמור</Button>
+          <Button variant="outline" onClick={() => { onClose(); setReason('') }}>ביטול</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function RequestDialog({ m, onClose, onMark, busy }: { m: ReconMovement | null; onClose: () => void; onMark: (m: ReconMovement) => void; busy: boolean }) {
+  const [copied, setCopied] = useState(false)
+  const text = m ? invoiceRequestText(m) : ''
+  return (
+    <Dialog open={!!m} onOpenChange={(o) => { if (!o) { onClose(); setCopied(false) } }}>
+      <DialogContent dir="rtl" className="sm:max-w-lg" data-testid="recon-request-dialog">
+        <DialogHeader>
+          <DialogTitle>בקשת חשבונית מהספק</DialogTitle>
+          <DialogDescription>הנוסח להעתקה — שום דבר לא נשלח מהקונסול.</DialogDescription>
+        </DialogHeader>
+        <textarea readOnly value={text} rows={7} className="w-full rounded-md border bg-muted/30 p-2 text-sm" data-testid="recon-request-text" />
+        <div className="flex flex-wrap justify-start gap-2">
+          <Button variant="outline" onClick={() => { void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => setCopied(false)) }} data-testid="recon-request-copy"><Copy className="size-4" /> {copied ? 'הועתק ✓' : 'העתק'}</Button>
+          <Button disabled={busy} onClick={() => m && onMark(m)} data-testid="recon-request-mark">סמן כנשלחה בקשה</Button>
+          <Button variant="ghost" onClick={() => { onClose(); setCopied(false) }}>סגור</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ManualMatchDialog({ e, onClose, onPick, result, busy }: { e: PaperlessExpenseView | null; onClose: () => void; onPick: (e: PaperlessExpenseView, m: ReconMovement) => void; result: ReturnType<typeof reconcileExpenses>; busy: boolean }) {
+  const cands = useMemo(() => {
+    if (!e) return []
+    const d0 = Date.parse(e.doc_date)
+    return result.movements.filter((x) => (x.status === 'missing' || x.status === 'pending_source' || x.status === 'suggested')
+      && Math.abs(Date.parse(x.m.txn_date) - d0) <= 60 * 86400000)
+      .sort((a, b) => Math.abs(a.m.amount - e.amount_total) - Math.abs(b.m.amount - e.amount_total)).slice(0, 30)
+  }, [e, result])
+  return (
+    <Dialog open={!!e} onOpenChange={(o) => { if (!o) onClose() }}>
+      <DialogContent dir="rtl" className="sm:max-w-2xl" data-testid="recon-manual-dialog">
+        <DialogHeader>
+          <DialogTitle>התאמה ידנית</DialogTitle>
+          <DialogDescription>{e ? `${e.supplier} · ${dmy(e.doc_date)} · ${money(e.amount_total)} — בחר את החיוב ששילם את המסמך (±60 יום, הקרובים בסכום קודם)` : ''}</DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[55vh] space-y-1 overflow-y-auto">
+          {cands.length === 0 && <p className="py-4 text-center text-sm text-muted-foreground" data-testid="recon-manual-empty">אין חיובים פתוחים בטווח</p>}
+          {cands.map((x) => (
+            <div key={x.m.id} className="flex items-center gap-2 rounded border px-2 py-1.5 text-sm" data-testid="recon-manual-row">
+              <span className="w-20 shrink-0 tabular-nums">{dmy(x.m.txn_date)}</span>
+              <span className="min-w-0 flex-1 truncate" title={x.m.description}>{x.m.description.trim()}</span>
+              <span className="w-24 shrink-0 text-xs">{payer(x.m)}</span>
+              <span dir="ltr" className="w-24 shrink-0 text-left tabular-nums">{money(x.m.amount)}</span>
+              <Button size="xs" disabled={busy} onClick={() => e && onPick(e, x.m)} data-testid="recon-manual-pick">זה החיוב</Button>
+            </div>
+          ))}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

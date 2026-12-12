@@ -27,6 +27,8 @@ const targets = {
   'attendance-fill': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'attendance', 'attendanceMonth', 'bonus', 'bonusMonth'],
   // Repair 68: the bank / card import runs the SAME parser as the local import
   'finance-sync': ['financeImport'],
+  // Repair 69
+  'paperless-expenses': ['paperlessExpenses'],
 }
 
 const rewrite = (src) =>
@@ -61,6 +63,8 @@ const sharedTargets = {
   'send-payment-reminder': ['tokenCrypto', 'msGraph'],
   // Repair 68
   'finance-sync': ['tokenCrypto', 'msGraph'],
+  // Repair 69
+  'paperless-expenses': ['paperless'],
 }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')
