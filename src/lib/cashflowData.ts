@@ -20,7 +20,11 @@ export const CF_KEYS = {
 }
 
 /** Repair 64: + recover_months (THE plan decision, 1–24) and its server-stamped recover_months_set_at */
-export type CfSettingsRow = CfSettings & { id: string; recover_months?: number | null; recover_months_set_at?: string | null }
+export type CfSettingsRow = CfSettings & {
+  id: string; recover_months?: number | null; recover_months_set_at?: string | null
+  /** Repair 66: the business account's credit line (agorot, null = not set) — the "מסגרת" line in Block 1 */
+  credit_limit_agorot?: number | string | null
+}
 
 const must = <T,>(r: { data: T | null; error: { message: string } | null }): T => {
   if (r.error) throw new Error(r.error.message)

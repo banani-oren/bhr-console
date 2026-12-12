@@ -278,7 +278,7 @@ export type InsightLine = {
   detail?: string
 }
 export type InsightGroup = { key: 'savings' | 'largest' | 'overlap' | 'taxes' | 'collections'; title: string; note?: string; lines: InsightLine[] }
-export const TAG_LABEL: Record<string, string> = { ai: 'כלי AI', video: 'וידאו', office: 'אופיס', telecom: 'תקשורת', job_board: 'לוחות דרושים' }
+export const TAG_LABEL: Record<string, string> = { ai: 'כלי AI', video: 'וידאו', office: 'אופיס', telecom: 'תקשורת', job_board: 'לוחות דרושים', loan: 'הלוואה' }
 
 export function savingsInsights(a: {
   expenses: CfExpense[]
@@ -489,4 +489,17 @@ export function planColumns(base: CfResult, plan: CfPlan, target: MonthTarget, c
       closingPlan: last.p.closing,
     }
   })
+}
+
+// ── Repair 66 (Oren 2026-12-12): the credit line (מסגרת) of the business account ──
+/**
+ * The overdraft line under "יתרה בבנק היום": remaining = limit + balance (agorot; the balance is negative in overdraft).
+ * `low` (red) when remaining < 10% of the limit. null when no limit is set.
+ */
+export function creditLine(limitAgorot: number | string | null | undefined, balanceAgorot: number): { limit: number; remaining: number; low: boolean } | null {
+  if (limitAgorot == null || limitAgorot === '') return null
+  const limit = Math.round(Number(limitAgorot))
+  if (!Number.isFinite(limit) || limit <= 0) return null
+  const remaining = limit + balanceAgorot
+  return { limit, remaining, low: remaining * 10 < limit }
 }

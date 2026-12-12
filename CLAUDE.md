@@ -841,6 +841,41 @@ Oren after using the live pages: *"התזרים צריך להיות מודולר
 
 **QA tooling:** `scripts/r65/` — `parity.mjs` (59), `report.mjs`, `unplaced.mjs`, `shape.mjs` / `inspect.mjs` (read-only deal shapes), `noflash.mjs` (warm persistent profiles, desktop `/` + mobile `/m/dashboard`; per document: fromServiceWorker, bundle, build, first paint; screencast frames → `out/noflash-<label>-<surface>/`), `qa-ui.mjs` (live 1440 + 1024 + 375 + states + roles), `cdp.mjs` (+ `opts.profile` / `noLogin`, CDP events), `checksums.mjs`, `seed.mjs` ([TEST-R65] users). Unit: `npm run test:cashflow` 149.
 
+## תזרים — real bank balance, advances are receivables, the ₪30,000 loan, the credit line (Repair 66, Oren 2026-12-12)
+
+**Bank accounts (Oren 2026-12-12):** the business cash position is the Mizrahi business account ending **…769** ONLY. The account ending **…390 is PRIVATE** — it is never part of the business cash position and **must never be added** to `cashflow_bank_balances` (also by the Repair 67 bank/credit import). Money that arrived in the private account (e.g. ₪5,900 on 31/07/2026) is not business cash.
+- **Balance:** `cashflow_bank_balances` row −₪87,269.62 as of 10/12/2026 (Mizrahi statement of 12/12/2026, after that day's card debits: Cal ₪28,783.05 + Amex ₪4,225.15 + pension …). The old −₪47,500 row (same date) stays as history; `latestBalance` takes the newest `as_of`, then the newest `created_at` → the statement row (verified + unit-tested).
+- **Credit line:** `cashflow_settings.credit_limit_agorot` bigint NULL, CHECK ≥ 0 (migration `20261212_repair66_credit_limit.sql`; deviation: the prompt said `credit_limit numeric` — agorot keeps the cash-flow tables' integer-money rule) = 9,000,000 (₪90,000). /cashflow Block 1, under "יתרה בבנק היום": ONE quiet line "מסגרת: ₪90,000 · נותרו ₪X" (`cf-now-credit`, `creditLine()` in `cashflowPlan.ts`: remaining = limit + balance today; red when remaining < 10% of the limit; no line when the limit is NULL). No editor in the UI (set by script; Oren asks to change it). Nothing else changed in Block 1.
+- **No rolling credit (אשראי מתגלגל) liability:** the MAX card rolling balance (₪39,504.85 on 15/09/2026) was cleared in the 15/10/2026 debit (₪55,114.73); no rolling line exists after it. Do not model one.
+
+**Advances are independent receivables (business rule, Oren 2026-12-12):** *"מקדמה היא חלק בעסקה שאינה תלויה בהשלמת העסקה הגדולה. כשהעסקה הגדולה תושלם, נקזז את סכום המקדמה."*
+- An advance billing event that is billed and unpaid is an ordinary receivable: due in the future → **בפירעון**, past due → **באיחור**; planned → the forecast like any planned event. It is NEVER "בתהליך גיוס" and `isOpenRecruitment` never excludes it.
+- "בתהליך גיוס" = only the **remainder** of an unfilled position = deal total − Σ non-cancelled events (i.e. − the advance; it is offset when the position is filled). No double count, nothing dropped.
+- **Verified 2026-12-12: the Repair 65 engine already did exactly this** (advances go through the billed/planned event path; `isOpenRecruitment` only routes `ungeneratedRemainderAgorot` to `pipeline`) — no engine change was needed; now locked by unit tests (`npm run test:cashflow`, "R66 …"). Real deals (incl. VAT): contguard VP Operations & Support — total ₪54,000, advance ₪5,000 billed (10181) due 30/11/2026 → **באיחור ₪5,900**, remainder ₪49,000 → בתהליך גיוס ₪57,820; גרואו פיימנטס QA — total ₪14,000, advance ₪4,200 billed (10177) due 14/01/2027 → **בפירעון (January) ₪4,956**, remainder ₪9,800 → בתהליך גיוס ₪11,564. The prompt's premise that the advances sat inside "בתהליך גיוס" (₪69,384) was a misreading: ₪69,384 = the two remainders only.
+- ⚠️ The dashboard "באיחור ₪5,900" is **contguard's advance**, not דיבור מדיה (whose only deal is a 2025 row, net NULL, one paid ₪4,500 event, nothing open). Part C of the Repair 66 prompt (a standalone ₪5,900 collected deal for דיבור מדיה + removing an open ₪5,900 event) was **NOT applied** — its premise does not match the data; waiting for Oren's decision. דיבור מדיה still appears in תמונת מצב row 6 "פתוחות" (no candidate, no start date — Repair 65 rule), with no money attached.
+
+**The ₪30,000 loan:** received 18/11/2026 into the business account (already inside the bank balance). Repayment = `cashflow_expenses` row "החזר הלוואה ₪30,000 (התקבלה 18/11/2026)" — the AllJobs installments pattern: `installments` × 3 of ₪3,000,000 total from 2027-01, day 18, no VAT, no interest, category עסקי קבוע, tag `loan` (TAG_LABEL "הלוואה"), `review_note` "מועד משוער — יעודכן מקליטת דף הבנק" (→ "לבדיקה"). Occurrences 18/01, 18/02, 18/03/2027 ₪10,000 each — in Block 3 and the advanced tools.
+
+**Effect (real data, 2026-12-12, N = 6, incl. VAT):**
+
+| | before | after |
+|---|---|---|
+| Balance (entered) | −₪47,500 | −₪87,269.62 |
+| Balance today (carried) | −₪47,540 | −₪87,309.62 |
+| יעד החודש | ₪116,653.73 | ₪123,281.99 |
+| נכנס | ₪66,861.16 | ₪66,861.16 |
+| בפירעון | ₪11,894.40 | ₪11,894.40 |
+| באיחור | ₪5,900 | ₪5,900 |
+| חסר | ₪31,998.17 | ₪38,626.43 |
+| בתהליך גיוס | ₪69,384 (2) | ₪69,384 (2) |
+| Average needed / month | ₪117,645 | ₪132,543 |
+
+target = נכנס + בפירעון + באיחור + חסר **exactly, to the agora** (0.00 before and after — the "₪34 gap" of Repair 65 was display rounding of whole-shekel numbers, not math). Credit line remaining ≈ ₪2,690 → red.
+
+**Parity:** no engine math changed — buildCashflow × 8 toggle combos × horizons 12/13/24 + requiredRevenuePlan / currentMonthTarget × N 1/3/6/12/24 byte-identical to commit 542eeee on the same real inputs (`scripts/r66/parity.mjs`, 34/34).
+
+**QA tooling:** `scripts/r66/` — `inspect.mjs` / `overdue.mjs` (read-only), `report.mjs <label>` (the before/after numbers), `parity.mjs`, `apply-migration.mjs`, `apply-data.mjs` (A + D, idempotent, before/after snapshot + audit rows; the balance note is taken from `R66_BALANCE_NOTE` or defaults to "דף חשבון מזרחי 12/12/2026"). Output `scripts/r66/out/` (gitignored — real data). Unit: `npm run test:cashflow` 165.
+
 ## Billing Events — Business Logic
 
 ### Collection model — confirmed by Oren 2026-10-03 (Repair 17)

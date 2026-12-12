@@ -373,6 +373,7 @@ export default function Cashflow() {
                   onBalance={() => setBalanceOpen(true)} onCell={openCell} onUnplaced={() => setDrill('unplaced')}
                   inRestIncludesOverdue={settings?.include_overdue_in_current_month ?? true}
                   pipeline={{ count: basisPipeline.length, total: basisPipeline.reduce((s, l) => s + l.amount, 0) }} onPipeline={() => setDrill('pipeline')}
+                  creditLimit={settings?.credit_limit_agorot ?? null}
                 />
               )}
               {/* ── Block 2: התוכנית שלי ── */}

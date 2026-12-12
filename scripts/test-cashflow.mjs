@@ -459,5 +459,56 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   check('drill rows incl. VAT sum to the headline (grossItems)', C.grossItems(pic.row2.items, 1800).reduce((s, i) => s + i.amount, 0), due.upcoming)
 }
 
+// ── Repair 66 (Oren 2026-12-12): an advance is an independent receivable; the credit line; the latest balance ──
+{
+  // "מקדמה היא חלק בעסקה שאינה תלויה בהשלמת העסקה הגדולה. כשהעסקה הגדולה תושלם, נקזז את סכום המקדמה."
+  const today = '2026-12-12'
+  const g = (id, o) => deal(id, { service_type: 'גיוס', close_date: '2026-11-28', candidate_name: null, work_start_date: null, ...o })
+  const deals = [
+    g('fut', { client_name: 'עתידית', net_invoice_amount: 14000, position_name: 'QA' }),
+    g('late', { client_name: 'באיחור', net_invoice_amount: 54000, position_name: 'VP' }),
+    g('plan', { client_name: 'מתוכננת', net_invoice_amount: 20000, position_name: 'Dev' }),
+  ]
+  const events = [
+    { ...ev('a1', { tx: 'fut', amount: 4200, status: 'billed', inv: '10177', due: '2027-01-14', billing: '2026-11-18' }), description: 'מקדמה' },
+    { ...ev('a2', { tx: 'late', amount: 5000, status: 'billed', inv: '10181', due: '2026-11-30', billing: '2026-11-28' }), description: 'גיוס · מקדמה' },
+    { ...ev('a3', { tx: 'plan', amount: 6000, status: 'to_bill', billing: '2026-12-20' }), description: 'מקדמה' },
+  ]
+  const r = C.buildCashflow(base({ today, events, deals, clients }))
+  const ids = (ls) => ls.map((l) => l.id).sort()
+  const allInflow = r.months.flatMap((m) => [...m.invoiced, ...m.overdue, ...m.planned])
+  check('R66 advance billed, due in the future → בפירעון (invoiced, its due month)', r.months.find((m) => m.key === '2027-01').invoiced.map((l) => l.id), ['invoiced:a1'])
+  check('R66 advance billed, past due → באיחור (overdueAll + the current month)', [ids(r.overdueAll), ids(r.months[0].overdue)], [['overdue:a2'], ['overdue:a2']])
+  check('R66 planned advance of an open position → forecast (planned), never pipeline', allInflow.some((l) => l.id === 'planned:a3'), true)
+  check('R66 no advance is ever a pipeline line', r.pipeline.every((l) => l.kind === 'pipeline' && l.id.startsWith('pipe:')), true)
+  check('R66 בתהליך גיוס = deal total − advance (net), never the advance',
+    Object.fromEntries(r.pipeline.map((l) => [l.dealId, l.net])), { fut: 980000, late: 4900000, plan: 1400000 })
+  check('R66 no double count, nothing dropped: Σ(advance lines + pipeline) net = Σ deal totals',
+    allInflow.filter((l) => ['a1', 'a2', 'a3'].some((x) => l.id.endsWith(':' + x))).reduce((s, l) => s + l.net, 0) + r.pipeline.reduce((s, l) => s + l.net, 0), 8800000)
+  check('R66 the advance is in "כסף שכבר מגיע לך" (overdue), the pipeline is not', r.unplaced.length, 0)
+  // the dashboard reads the same money: open positions do not hide their advances from בפירעון / באיחור
+  const evFull = events.map((e, i) => ({ ...e, event_index: i + 1, supplier_amount: 0, receipt_number: null, advance_applied: 0, cancelled_reason: null }))
+  const pic = C.buildPicture({ events: evFull, deals: deals.map((d) => ({ ...d, service_type_id: null, entry_date: '2026-11-18' })), hours: [], clients: [], today, serviceNameById: new Map() })
+  const due = C.dueIncVat(pic, 1800)
+  check('R66 dashboard באיחור includes the overdue advance of an open position (₪5,000 → ₪5,900)', due.late, 590000)
+  check('R66 dashboard row 6 still lists the open positions', pic.row6.open.map((i) => i.dealId).sort(), ['fut', 'late', 'plan'])
+}
+{
+  check('R66 credit line: ₪90,000 + (−₪87,269.62) = ₪2,730.38 remaining, low (< 10%)', C.creditLine(9000000, -8726962), { limit: 9000000, remaining: 273038, low: true })
+  check('R66 credit line: remaining exactly 10% is not low; above is not low', [C.creditLine(9000000, -8100000).low, C.creditLine(9000000, 100000).low], [false, false])
+  check('R66 credit line: no / zero / blank limit → null', [C.creditLine(null, -1), C.creditLine(0, -1), C.creditLine('', -1)], [null, null, null])
+  check('R66 credit line: bigint string from PostgREST', C.creditLine('9000000', -9500000), { limit: 9000000, remaining: -500000, low: true })
+  const bal = [
+    { id: 'old', as_of: '2026-12-10', amount_agorot: -4750000, note: null, created_at: '2026-12-10T10:20:24Z' },
+    { id: 'new', as_of: '2026-12-10', amount_agorot: -8726962, note: 'דף חשבון מזרחי', created_at: '2026-12-12T14:02:08Z' },
+    { id: 'older', as_of: '2026-12-01', amount_agorot: 0, note: null, created_at: '2026-12-13T00:00:00Z' },
+  ]
+  check('R66 latest balance = newest as_of, then newest created_at (the old row stays as history)', C.latestBalance(bal).id, 'new')
+  // the loan: installments ×3 from January on the 18th, no VAT
+  const loan = { id: 'loan', name: 'החזר הלוואה', category: 'business_fixed', amount_agorot: 3000000, includes_vat: false, frequency: 'installments', day_of_month: 18, start_month: '2027-01-01', end_month: null, installments_count: 3, review_note: 'מועד משוער', active: true, tag: 'loan' }
+  check('R66 loan ₪30,000 → 3 × ₪10,000 on 18/01, 18/02, 18/03/2027', C.expandExpense(loan, '2026-12', '2027-12').map((o) => [o.date, o.amount]), [['2027-01-18', 1000000], ['2027-02-18', 1000000], ['2027-03-18', 1000000]])
+  check('R66 TAG_LABEL loan = הלוואה', C.TAG_LABEL.loan, 'הלוואה')
+}
+
 console.log(`\n${passes} passed, ${fails} failed`)
 if (fails) process.exit(1)

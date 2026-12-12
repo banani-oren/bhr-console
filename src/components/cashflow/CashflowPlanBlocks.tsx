@@ -10,7 +10,7 @@ import { CartesianGrid, Legend, Line, LineChart, ReferenceLine, ResponsiveContai
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { HE_MONTHS, cfMonthLabel } from '@/lib/cashflow'
-import { RECOVER_CHOICES, RECOVER_MAX, RECOVER_MIN, type PlanColumn, type PlanSummary } from '@/lib/cashflowPlan'
+import { RECOVER_CHOICES, RECOVER_MAX, RECOVER_MIN, creditLine, type PlanColumn, type PlanSummary } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -42,7 +42,7 @@ function Num({ label, value, sub, tone, onClick, testid, children }: {
   )
 }
 
-export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced, inRestIncludesOverdue = true, pipeline, onPipeline }: {
+export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, endOfMonth, unplaced, onBalance, onCell, onUnplaced, inRestIncludesOverdue = true, pipeline, onPipeline, creditLimit }: {
   /** null = no bank balance was ever entered */
   balanceToday: number | null
   balanceAsOf: string | null
@@ -59,7 +59,10 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
   /** Repair 65: "בתהליך גיוס — ייכנס רק באיוש" (open-recruitment remainders, incl. VAT) — information only, never summed */
   pipeline?: { count: number; total: number }
   onPipeline?: () => void
+  /** Repair 66: cashflow_settings.credit_limit_agorot — one quiet line "מסגרת · נותרו" under the balance */
+  creditLimit?: number | string | null
 }) {
+  const credit = balanceToday == null ? null : creditLine(creditLimit, balanceToday)
   return (
     <Card data-testid="cf-block-now">
       <CardHeader className="pb-2"><CardTitle className="flex items-center gap-2 text-base font-semibold"><Landmark className="size-4 text-purple-600" /> איפה אני עומד היום</CardTitle></CardHeader>
@@ -67,6 +70,12 @@ export function NowBlock({ balanceToday, balanceAsOf, carried, inRest, outRest, 
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           <Num label="יתרה בבנק היום" value={balanceToday} testid="cf-now-balance" onClick={balanceToday == null ? undefined : () => onCell('opening')}
             sub={balanceAsOf ? <>לפי היתרה שהוזנה ב-{dmy(balanceAsOf)}{carried ? ' ועוד התנועות מאז' : ''}</> : 'התחזית מתחילה מ-₪0'}>
+            {credit && (
+              <span data-testid="cf-now-credit" data-limit={credit.limit} data-remaining={credit.remaining} data-low={credit.low ? '1' : '0'}
+                className={cn('text-[11px] leading-tight', credit.low ? 'font-medium text-red-600' : 'text-muted-foreground')}>
+                מסגרת: <span dir="ltr" className="tabular-nums">{money(credit.limit)}</span> · נותרו <span dir="ltr" className="tabular-nums">{money(credit.remaining)}</span>
+              </span>
+            )}
             <Button size="sm" variant={balanceToday == null ? 'default' : 'outline'} className="mt-1 h-7 self-start px-2 text-xs" onClick={onBalance} data-testid="cf-balance-btn">עדכן</Button>
           </Num>
           <Num label={inRestIncludesOverdue ? "ייכנס עוד החודש (כולל באיחור)" : "ייכנס עוד החודש (לא כולל באיחור)"} value={inRest} testid="cf-now-in" onClick={() => onCell('inflowRest')}
