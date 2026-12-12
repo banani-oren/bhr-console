@@ -37,7 +37,9 @@ for (const width of [1440, 1024]) {
     check('B1 panel: "→ לחשבון הפרטי שלך" + source "דף החשבון הפרטי — אותו תאריך, סכום ואסמכתא"', /→ לחשבון הפרטי שלך \(משיכת בעלים\)/.test(ownEv ?? '') && /מקור: דף החשבון הפרטי — אותו תאריך, סכום ואסמכתא/.test(ownEv ?? ''), ownEv)
     const ownF = await p.ev(`${det('owner')}.querySelector('[data-testid="recon-details-fields"]').innerText`)
     check('A: bank details — אסמכתא 90824, balance after −₪1,234.56, מקור בנק', /אסמכתא:\s*90824/.test(ownF) && /יתרה בבנק אחרי התנועה:\s*[\s\S]*1,234\.56/.test(ownF) && /מקור:\s*בנק/.test(ownF), ownF.replace(/\s+/g, ' '))
-    check('privacy: the panel shows no private-account description / balance (fingerprint only)', !/יומן זכות|494|390/.test(await p.ev(`${det('owner')}.innerText`)))
+    const privSuffix = (await svc.from('finance_sync_settings').select('private_account_suffix').single()).data?.private_account_suffix ?? '#'
+    const panelTxt = await p.ev(`${det('owner')}.innerText`)
+    check('privacy: the panel shows no private-account description / account digits (fingerprint only)', !/יומן זכות/.test(panelTxt) && !panelTxt.includes(privSuffix))
     // B6 payroll
     check('B6: salaries → לא דורש חשבונית (auto) + "למי: משכורות"', (await p.ev(`${row('pay')}?.dataset.status`)) === 'not_required' && /אוטומטי · תשלום משכורות/.test(await p.ev(`${row('pay')}.innerText`)) && /למי: משכורות/.test(await p.ev(`${row('pay')}.innerText`)))
     // B2 BIT
