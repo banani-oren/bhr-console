@@ -7,7 +7,7 @@
 //
 // Response contains the saved id only — no events, no amounts.
 import { createClient } from 'npm:@supabase/supabase-js@2'
-import { buildDealEvents } from './lib/dealEvents.ts'
+import { buildDealEvents, effectiveDealAdvance } from './lib/dealEvents.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -73,6 +73,12 @@ Deno.serve(async (req) => {
     for (const k of HIDDEN_CUSTOM_KEYS) {
       if (incomingCustom[k] === undefined && storedCustom[k] !== undefined) incomingCustom[k] = storedCustom[k]
     }
+    // Repair 74: the deal's own advance choice is accounting data set by admin / administration — a recruiter's save
+    // always keeps the stored value (never what the request carries).
+    for (const k of ['advance_type', 'advance_amount']) {
+      if (storedCustom[k] !== undefined) incomingCustom[k] = storedCustom[k]
+      else delete incomingCustom[k]
+    }
     payload.custom_fields = incomingCustom
 
     // Billing context (accounting data — read here with the service role, never returned).
@@ -110,8 +116,9 @@ Deno.serve(async (req) => {
       hoursTotal: (payload.hours_total as number | null) ?? null,
       hourlyRate: null,
       paymentSplit: (client?.payment_split_json as never[]) ?? [],
-      advanceType: ((client?.advance_type as 'fixed' | 'percent' | null) ?? '') as 'fixed' | 'percent' | '',
-      advanceAmount: client?.advance_amount != null ? String(client.advance_amount) : '',
+      // Repair 74: the deal's own advance (custom_fields) when saved, else the client's agreement — same as the dialog.
+      advanceType: effectiveDealAdvance(incomingCustom, client as never).type,
+      advanceAmount: effectiveDealAdvance(incomingCustom, client as never).amount,
       existingEvents,
       shouldReconcile: finalSalaryChanged && existingEvents.length > 0,
       warrantyEndDate: (payload.warranty_end_date as string | null) || null,

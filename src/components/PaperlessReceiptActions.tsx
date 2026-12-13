@@ -11,7 +11,7 @@ import { Ban, ExternalLink, FileDown, Link2, SearchCheck, Send } from 'lucide-re
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { allocationMissing, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
+import { allocationMissing, chargeTypeOf, dealItemLine, isStaleIssuing } from '@/lib/paperlessBill'
 import { LINK_RECEIPT_LABEL, RECEIPT_CONTINUATION_TITLE, awaitsReceipt, billNotClosed, linkEligibility, paperlessBillLink } from '@/lib/paperlessReceipt'
 import { callPaperlessReceipt, downloadStoredReceipt, setBillClosedManually } from '@/lib/paperlessReceiptClient'
 import { useReceiptSends, RECEIPT_SENDS_KEY } from '@/hooks/useReceiptSends'
@@ -108,9 +108,7 @@ export default function PaperlessReceiptActions({
     clientPaperlessId: link?.paperless_client_id ?? null, today: jerusalemToday(),
   })
   const cf = deal.custom_fields ?? {}
-  const posNo = String(cf.position_number ?? '').trim()
-  const candNo = String(cf.candidate_number ?? '').trim()
-  const itemLine = posNo && candNo ? buildItemLine(posNo, candNo, chargeType) : ''
+  const itemLine = dealItemLine(cf, chargeType) // Repair 74: an advance needs no candidate
   // Repair 61: the link action is offered on every invoiced row without a receipt (the payment date is optional — the
   // document date fills it); the payment-date trigger is unchanged.
   const showIssue = event.status !== 'cancelled' && !!(event.invoice_number ?? '').trim() && !hasReceipt && !needsCheck && st !== 'issued'

@@ -513,6 +513,10 @@ export async function cancelFutureBillingEvents(
  * → commission ₪7,500 → advance ₪2,250, remaining ₪5,250.
  * Previously this computed `salary × pct/100` (a % of GROSS SALARY), which
  * coincides with the correct value only when commission_percent === 100.
+ *
+ * Repair 74 (Oren 2026-12-13): a FIXED advance is billed when work on the position starts — often before the salary
+ * is known. With no salary (fee unknown) the fixed amount stands as entered (no cap can be computed); once a salary
+ * exists the cap applies as before. A PERCENT advance still needs the fee (no salary → 0).
  */
 export function resolveAdvanceAmount(
   advanceType: string | null | undefined,
@@ -522,7 +526,9 @@ export function resolveAdvanceAmount(
 ): number {
   if (!advanceType || !advanceAmount) return 0
   const totalCommission = Math.round(salary * (commissionPct / 100) * 100) / 100
-  if (totalCommission <= 0) return 0
+  if (totalCommission <= 0) {
+    return advanceType === 'fixed' && Number(advanceAmount) > 0 ? Math.round(Number(advanceAmount) * 100) / 100 : 0
+  }
   const raw =
     advanceType === 'fixed'
       ? advanceAmount

@@ -5,7 +5,7 @@ import { Fragment, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { FileDown, FilePlus, Ban, Send, SearchCheck, BellRing } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { allocationMissing, billEligibility, buildItemLine, chargeTypeOf, isStaleIssuing } from '@/lib/paperlessBill'
+import { allocationMissing, billEligibility, chargeTypeOf, dealItemLine, isStaleIssuing } from '@/lib/paperlessBill'
 import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { toAgorot } from '@/lib/finance'
 import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
@@ -98,9 +98,7 @@ export default function PaperlessEventActions({
   })
   const issueStatus = event.paperless_issue_status ?? null
   const cf = deal.custom_fields ?? {}
-  const posNo = String(cf.position_number ?? '').trim()
-  const candNo = String(cf.candidate_number ?? '').trim()
-  const itemLineText = posNo && candNo ? buildItemLine(posNo, candNo, chargeType) : ''
+  const itemLineText = dealItemLine(cf, chargeType) // Repair 74: an advance needs no candidate
   const stale = isStaleIssuing(issueStatus, event.paperless_issue_started_at)
   const needsCheck = !hasInvoiceNumber && (issueStatus === 'unknown' || stale)
   const pdfMissing = hasInvoiceNumber && issueStatus === 'issued' && !event.paperless_pdf_path

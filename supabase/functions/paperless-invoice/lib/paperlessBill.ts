@@ -40,9 +40,42 @@ const nonEmpty = (v: unknown): string | null => {
   return s === '' ? null : s
 }
 
-/** D3: "גיוס · משרה <position_number> · מועמד <candidate_number> · <type>" — numbers only, never names. */
-export function buildItemLine(positionNumber: string, candidateNumber: string, chargeType: string): string {
-  return `גיוס · משרה ${positionNumber} · מועמד ${candidateNumber} · ${chargeType}`
+/** סוג החיוב of an advance event (chargeTypeOf). */
+export const ADVANCE_CHARGE = 'מקדמה'
+
+/**
+ * D3: "גיוס · משרה <position_number> · מועמד <candidate_number> · <type>" — numbers only, never names.
+ * Repair 74 (Oren 2026-12-13): an ADVANCE is billed when work on the position starts — there is no candidate yet, by
+ * definition — so an advance without a candidate number is "גיוס · משרה <position_number> · מקדמה". A candidate is
+ * never invented.
+ */
+export function buildItemLine(positionNumber: string, candidateNumber: string | null, chargeType: string): string {
+  return candidateNumber
+    ? `גיוס · משרה ${positionNumber} · מועמד ${candidateNumber} · ${chargeType}`
+    : `גיוס · משרה ${positionNumber} · ${chargeType}`
+}
+
+/** Repair 74: the item line the deal's numbers allow ('' when a required number is missing) — for UI previews. */
+export function dealItemLine(cf: Record<string, unknown> | null | undefined, chargeType: string): string {
+  const posNo = String(cf?.position_number ?? '').trim()
+  const candNo = String(cf?.candidate_number ?? '').trim()
+  if (!posNo) return ''
+  if (!candNo && chargeType !== ADVANCE_CHARGE) return ''
+  return buildItemLine(posNo, candNo || null, chargeType)
+}
+
+/**
+ * Repair 74 — THE numbers rule of both eligibilities (חשבון עסקה + חשבונית מס/קבלה): a position number always; a
+ * candidate number unless the event is an advance (מקדמה). Returns the Hebrew reason when blocked.
+ */
+export function missingNumbersReason(cf: Record<string, unknown> | null | undefined, chargeType: string): string | null {
+  const pos = nonEmpty(cf?.position_number)
+  const cand = nonEmpty(cf?.candidate_number)
+  if (chargeType === ADVANCE_CHARGE) return pos ? null : 'חסר מספר משרה בעסקה'
+  if (!pos && !cand) return 'חסר מספר משרה ומספר מועמד בעסקה'
+  if (!pos) return 'חסר מספר משרה בעסקה'
+  if (!cand) return 'חסר מספר מועמד בעסקה'
+  return null
 }
 
 /** VAT in agorot (integer math, one rounding point). */
@@ -71,7 +104,7 @@ export type EligibilityInput = {
 }
 
 export type Eligibility =
-  | { ok: true; positionNumber: string; candidateNumber: string; itemLine: string; amountAgorot: number }
+  | { ok: true; positionNumber: string; candidateNumber: string | null; itemLine: string; amountAgorot: number }
   | { ok: false; code: string; reason: string }
 
 /** True when an 'issuing' claim is old enough to be reconciled like an 'unknown' one. */
@@ -91,11 +124,11 @@ export function billEligibility(i: EligibilityInput): Eligibility {
   if (i.deal.needs_approval && !i.deal.approved_at) return no('unapproved', 'העסקה ממתינה לאישור — לא ניתן להפיק מסמכים')
   if (!nonEmpty(i.clientPaperlessId)) return no('unlinked', 'יש לקשר את הלקוח לפייפרלס (עמוד הלקוחות)')
   const cf = i.deal.custom_fields ?? {}
-  const positionNumber = nonEmpty(cf.position_number)
+  // Repair 74: an advance (מקדמה) needs no candidate — the position number is still required.
+  const missing = missingNumbersReason(cf, i.chargeType)
+  if (missing) return no('missing_numbers', missing)
+  const positionNumber = nonEmpty(cf.position_number)!
   const candidateNumber = nonEmpty(cf.candidate_number)
-  if (!positionNumber && !candidateNumber) return no('missing_numbers', 'חסר מספר משרה ומספר מועמד בעסקה')
-  if (!positionNumber) return no('missing_numbers', 'חסר מספר משרה בעסקה')
-  if (!candidateNumber) return no('missing_numbers', 'חסר מספר מועמד בעסקה')
   const amountAgorot = toAgorot(i.event.amount)
   if (!(amountAgorot > 0)) return no('bad_amount', 'סכום החיוב חייב להיות גדול מאפס')
   if (i.chargeType === DASH) return no('bad_charge_type', 'לא ניתן לקבוע את סוג החיוב (מקדמה / אחוז)')

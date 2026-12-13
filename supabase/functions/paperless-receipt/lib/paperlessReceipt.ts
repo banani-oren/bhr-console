@@ -13,7 +13,7 @@
 // actually received INCLUDING VAT (Paperless derives the VAT itself). Notify flags 1/1 (= do NOT notify), no sCurrency,
 // never sBasedOnDocID (the swagger documents it only for cancelling a previous document — it would ignore items/payments).
 import { fromAgorot, isGiyus, toAgorot } from './finance.ts'
-import { DASH, buildItemLine, cleanTaxConfirm, isStaleIssuing, vatAgorot, type PaperlessIssueStatus } from './paperlessBill.ts'
+import { DASH, buildItemLine, cleanTaxConfirm, isStaleIssuing, missingNumbersReason, vatAgorot, type PaperlessIssueStatus } from './paperlessBill.ts'
 
 type Numish = number | string | null | undefined
 
@@ -156,11 +156,11 @@ export function receiptEligibility(i: ReceiptEligibilityInput): ReceiptEligibili
   if (pd > i.today) return no('future_payment_date', 'תאריך התשלום עתידי — לא ניתן להפיק חשבונית מס/קבלה')
   if (!nonEmpty(i.clientPaperlessId)) return no('unlinked', 'יש לקשר את הלקוח לפייפרלס (עמוד הלקוחות)')
   const cf = i.deal.custom_fields ?? {}
-  const positionNumber = nonEmpty(cf.position_number)
+  // Repair 74: the same numbers rule as the חשבון עסקה — a receipt of an ADVANCE event needs no candidate number.
+  const missing = missingNumbersReason(cf, i.chargeType)
+  if (missing) return no('missing_numbers', missing)
+  const positionNumber = nonEmpty(cf.position_number)!
   const candidateNumber = nonEmpty(cf.candidate_number)
-  if (!positionNumber && !candidateNumber) return no('missing_numbers', 'חסר מספר משרה ומספר מועמד בעסקה')
-  if (!positionNumber) return no('missing_numbers', 'חסר מספר משרה בעסקה')
-  if (!candidateNumber) return no('missing_numbers', 'חסר מספר מועמד בעסקה')
   const amountAgorot = toAgorot(i.event.amount)
   if (!(amountAgorot > 0)) return no('bad_amount', 'סכום החיוב חייב להיות גדול מאפס')
   if (i.chargeType === DASH) return no('bad_charge_type', 'לא ניתן לקבוע את סוג החיוב (מקדמה / אחוז)')

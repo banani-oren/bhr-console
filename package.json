@@ -22,7 +22,8 @@
     "test:invoice-mail": "node scripts/test-invoice-mail.mjs",
     "test:movement-evidence": "node scripts/test-movement-evidence.mjs",
     "test:note-checks": "node scripts/test-note-checks.mjs",
-    "test:paperless-feedback": "node scripts/test-paperless-feedback.mjs"
+    "test:paperless-feedback": "node scripts/test-paperless-feedback.mjs",
+    "test:advance-deal": "node scripts/test-advance-deal.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

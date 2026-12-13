@@ -52,7 +52,7 @@ import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Card } from '@/components/ui/card'
 import { computeHoursInvoiceAmount, isGiyusName, sumEventInvoice, toAgorot } from '@/lib/finance'
-import { buildDealEvents } from '@/lib/dealEvents'
+import { advanceCustomFields, buildDealEvents, dealAdvanceOverride, effectiveDealAdvance, feePreview, previewSaveOutcome, type PreviewRow } from '@/lib/dealEvents'
 import { HOURS_SERVICE_NAME, hoursCloseFields, isHoursServiceName } from '@/lib/hoursService'
 import { Badge } from '@/components/ui/badge'
 import PlacementStatusField from '@/components/PlacementStatus'
@@ -128,6 +128,8 @@ type DialogState = {
 
   advance_type_override: AdvanceType
   advance_amount_override: string
+  /** Repair 74: the advance was chosen for THIS deal (saved in custom_fields.advance_type / advance_amount). */
+  advance_overridden: boolean
 
   supplier_id: string | null
   supplier_percent: number | null
@@ -177,6 +179,7 @@ function emptyState(profileName: string): DialogState {
     warranty_end_date: null,
     advance_type_override: '',
     advance_amount_override: '',
+    advance_overridden: false,
     supplier_id: null,
     supplier_percent: null,
     period_start: null,
@@ -332,8 +335,10 @@ export default function TransactionDialog({
         work_start_date: editing.work_start_date,
         work_end_date: editing.work_end_date,
         warranty_end_date: editing.warranty_end_date,
-        advance_type_override: '',
-        advance_amount_override: '',
+        // Repair 74: the deal's own advance (saved in custom_fields) — before, the override was lost on reopen.
+        advance_type_override: dealAdvanceOverride(custom)?.type ?? '',
+        advance_amount_override: dealAdvanceOverride(custom)?.amount ?? '',
+        advance_overridden: !!dealAdvanceOverride(custom),
         supplier_id: editing.supplier_id ?? null,
         supplier_percent: editing.supplier_percent ?? null,
         period_start: editing.period_start,
@@ -438,17 +443,10 @@ export default function TransactionDialog({
     }))
   }
 
-  // Effective advance source: override (non-empty) or client default
-  const effectiveAdvanceType: AdvanceType =
-    state.advance_type_override !== '' || state.advance_amount_override !== ''
-      ? state.advance_type_override
-      : ((selectedClient?.advance_type ?? '') as AdvanceType)
-  const effectiveAdvanceAmount =
-    state.advance_type_override !== '' || state.advance_amount_override !== ''
-      ? state.advance_amount_override
-      : selectedClient?.advance_amount != null
-      ? String(selectedClient.advance_amount)
-      : ''
+  // Effective advance source: the deal's own choice (Repair 74: persisted, incl. "ללא מקדמה") or the client default
+  const clientAdvance = effectiveDealAdvance(null, selectedClient)
+  const effectiveAdvanceType: AdvanceType = state.advance_overridden ? state.advance_type_override : clientAdvance.type
+  const effectiveAdvanceAmount = state.advance_overridden ? state.advance_amount_override : clientAdvance.amount
 
   const transactionApproved = !!editing?.approved_at || !editing?.needs_approval
 
@@ -486,7 +484,12 @@ export default function TransactionDialog({
         if (state.custom[k] !== undefined) mirrored[k] = state.custom[k]
       }
       // Keep legacy custom.sign_date in sync with close_date column.
-      const customWithDates = { ...state.custom, sign_date: state.close_date }
+      // Repair 74: an advance chosen for this deal is saved with it (custom_fields.advance_type / advance_amount).
+      const customWithDates = {
+        ...state.custom,
+        sign_date: state.close_date,
+        ...(state.advance_overridden && !isRecruiterView ? advanceCustomFields(effectiveAdvanceType, effectiveAdvanceAmount) : {}),
+      }
 
       const isRecruiter = profile?.role === 'recruiter'
       const nowIso = new Date().toISOString()
@@ -702,6 +705,48 @@ export default function TransactionDialog({
 
   const isGiyus = isGiyusName(state.service_type_name)
   const isHadracha = state.service_type_name === 'הדרכה'
+
+  // Repair 74 (D4) — live amounts: the fee and the billing events a save WOULD produce, recomputed on every change of
+  // salary / commission / advance / dates, before save. Same engine + inputs as handleSave (buildDealEvents); the
+  // outcome mirrors the save RPC (previewSaveOutcome). Admin / administration, גיוס only.
+  const fee = !isRecruiterView && isGiyus
+    ? feePreview({
+        salary: Number(state.custom.salary) || 0,
+        finalSalary: Number(state.custom.final_salary) || 0,
+        commissionPct: Number(state.custom.commission_percent) || 0,
+        isGiyus,
+        advanceType: effectiveAdvanceType,
+        advanceAmount: effectiveAdvanceAmount,
+      })
+    : null
+  let previewRows: PreviewRow[] | null = null
+  if (fee && state.kind === 'service' && placement.status !== 'not_completed') {
+    const finalNow = Number(state.custom.final_salary) || 0
+    // eslint-disable-next-line react-hooks/refs -- the loaded final salary; read-only, same value handleSave reads
+    const reconcileNow = finalNow !== originalFinalSalaryRef.current && !!editing && txnBillingEvents.length > 0
+    const draft = buildDealEvents({
+      editingId: editing?.id ?? 'preview',
+      kind: state.kind,
+      serviceTypeName: state.service_type_name,
+      entryDate: state.entry_date,
+      workStartDate: state.work_start_date || null,
+      custom: state.custom,
+      supplierPercent: state.supplier_percent ?? null,
+      clientName: state.client_name,
+      periodStart: state.period_start,
+      periodEnd: state.period_end,
+      hoursTotal: state.hours_total,
+      hourlyRate: state.hourly_rate_used,
+      paymentSplit: selectedClient?.payment_split_json ?? [],
+      advanceType: effectiveAdvanceType,
+      advanceAmount: effectiveAdvanceAmount,
+      existingEvents: txnBillingEvents,
+      shouldReconcile: reconcileNow,
+      warrantyEndDate: state.warranty_end_date,
+      newId: () => 'preview',
+    })
+    if (draft.shouldGenerateEvents) previewRows = previewSaveOutcome(editing ? txnBillingEvents : [], draft.events)
+  }
 
   // הדרכה pricing: מחיר (custom.price) × number of execution dates + travel.
   const executionDates = (state.custom.execution_dates as ExecutionDate[] | undefined) ?? []
@@ -972,6 +1017,19 @@ export default function TransactionDialog({
             {!isTimePeriod && !selectedServiceType && (
               <p className="text-sm text-muted-foreground mt-3">בחר סוג שירות להצגת שדות.</p>
             )}
+            {fee && !isTimePeriod && (
+              <div className="mt-4 rounded-lg bg-purple-50 p-3 text-sm" data-testid="fee-preview">
+                <p className="font-semibold text-purple-900">
+                  עמלה כוללת: <span data-testid="fee-preview-total">{fee.fee != null ? fmt(fee.fee) : 'יחושב לאחר הזנת שכר משוער'}</span>
+                  {fee.advance > 0 && <> · מקדמה: <span data-testid="fee-preview-advance">{fmt(fee.advance)}</span></>}
+                  {fee.advance > 0 && fee.remainder != null && <> · יתרה לאחר המקדמה: <span data-testid="fee-preview-remainder">{fmt(fee.remainder)}</span></>}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  מתעדכן בזמן אמת · נשמר בלחיצה על שמור
+                  {fee.advance > 0 && !state.work_start_date ? ' · המקדמה מחויבת מתאריך הפתיחה; היתרה תחויב לאחר איוש (תאריך התחלת עבודה)' : ''}
+                </p>
+              </div>
+            )}
 
             {isHadracha && (
               <div className="space-y-4 mt-4">
@@ -1099,9 +1157,15 @@ export default function TransactionDialog({
                     <Label>תאריך התחלת עבודה</Label>
                     <DateInput
                       value={state.work_start_date ?? ''}
-                      onChange={(e) => setState((s) => ({ ...s, work_start_date: e.target.value || null }))}
+                      onChange={(e) => setState((s) => ({
+                        ...s,
+                        work_start_date: e.target.value || null,
+                        // Repair 74 (D3): no candidate start → no warranty (the warranty runs from the start date).
+                        warranty_end_date: e.target.value ? s.warranty_end_date : null,
+                      }))}
                     />
                     {!isRecruiterView && <p className="text-[11px] text-muted-foreground">בעת שמירה — נוצרים אירועי חיוב לפי פיצול התשלום של הלקוח.</p>}
+                    {isGiyus && <p className="text-[11px] text-muted-foreground" data-testid="start-date-hint">תאריך שבו המועמד מתחיל לעבוד — לעסקת מקדמה לפני איוש השאירו ריק; תחילת העבודה על המשרה = תאריך פתיחה</p>}
                   </div>
                   <div className="space-y-1.5">
                     <Label>תאריך סיום עבודה</Label>
@@ -1165,7 +1229,7 @@ export default function TransactionDialog({
           </div>
 
           {/* Section 3 — מקדמה (only for service when client has advance configured OR override set) */}
-          {!isRecruiterView && !isTimePeriod && (selectedClient?.advance_type || state.advance_type_override) && (
+          {!isRecruiterView && !isTimePeriod && (selectedClient?.advance_type || state.advance_type_override || state.advance_overridden) && (
             <>
               <Separator />
               <div>
@@ -1176,8 +1240,19 @@ export default function TransactionDialog({
                 <AdvanceEditor
                   advanceType={effectiveAdvanceType}
                   advanceAmount={effectiveAdvanceAmount}
-                  onTypeChange={(t) => setState((s) => ({ ...s, advance_type_override: t }))}
-                  onAmountChange={(v) => setState((s) => ({ ...s, advance_amount_override: v }))}
+                  onTypeChange={(t) => setState((s) => ({
+                    ...s,
+                    advance_overridden: true,
+                    advance_type_override: t,
+                    // switching kind keeps the amount shown only when it stays meaningful (fixed ↔ fixed)
+                    advance_amount_override: s.advance_overridden ? s.advance_amount_override : (t === clientAdvance.type ? clientAdvance.amount : ''),
+                  }))}
+                  onAmountChange={(v) => setState((s) => ({
+                    ...s,
+                    advance_overridden: true,
+                    advance_type_override: s.advance_overridden ? s.advance_type_override : effectiveAdvanceType,
+                    advance_amount_override: v,
+                  }))}
                 />
               </div>
             </>
@@ -1249,6 +1324,7 @@ export default function TransactionDialog({
                 selectedClient={selectedClient}
                 placementDate={placement.status === 'not_completed' ? placement.date : null}
                 serviceName={selectedServiceType?.name ?? null}
+                preview={previewRows}
               />
             </>
           )}
@@ -1258,6 +1334,7 @@ export default function TransactionDialog({
               פרטי החיוב יחושבו לאחר שמירת העסקה
             </p>
           )}
+          {!editing && !isRecruiterView && previewRows && <PreviewAddedRows rows={previewRows} />}
         </div>
 
         <DialogFooter className="flex flex-col gap-2">
@@ -1295,6 +1372,7 @@ function BillingEventsPanel({
   selectedClient,
   placementDate,
   serviceName,
+  preview = null,
 }: {
   events: BillingEvent[]
   approved: boolean
@@ -1305,6 +1383,8 @@ function BillingEventsPanel({
   placementDate: string | null
   /** Repair 46: resolved service type name (for the Paperless eligibility rule). */
   serviceName: string | null
+  /** Repair 74 (D4): what the next save does to each row (live, before save); null = the save leaves events alone. */
+  preview?: PreviewRow[] | null
 }) {
   const { profile } = useAuth()
   // Billing-event management is the back-office function: both admin and
@@ -1331,6 +1411,7 @@ function BillingEventsPanel({
       {events.length === 0 ? (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">אין אירועי חיוב לעסקה זו.</p>
+          {preview && <PreviewAddedRows rows={preview} />}
           {transaction.kind === 'service' && transaction.work_start_date && (
             <GenerateBillingEventsButton
               transaction={transaction}
@@ -1361,8 +1442,10 @@ function BillingEventsPanel({
                 siblings: events,
                 serviceName,
               }}
+              previewRow={preview?.find((r) => r.event_index === e.event_index) ?? null}
             />
           ))}
+          {preview && <PreviewAddedRows rows={preview} />}
         </div>
       )}
       {canManageBillingEvents && (
@@ -1375,6 +1458,24 @@ function BillingEventsPanel({
           />
         </div>
       )}
+    </div>
+  )
+}
+
+/** Repair 74 (D4): events the next save will ADD (live, before save). */
+function PreviewAddedRows({ rows }: { rows: PreviewRow[] }) {
+  const added = rows.filter((r) => r.kind === 'add')
+  if (added.length === 0) return null
+  return (
+    <div className="rounded-md border border-dashed border-purple-300 bg-purple-50/40 p-2 text-xs space-y-1" data-testid="billing-preview-added">
+      <p className="font-semibold text-purple-800">ייווצר בשמירה:</p>
+      {added.map((r) => (
+        <p key={r.event_index} className="text-purple-900" data-testid={`billing-preview-add-${r.event_index}`}>
+          {r.description || (r.advance ? 'מקדמה' : 'חיוב')} · {fmt(r.amount)}
+          {r.billing_date && <> · <DateCell value={r.billing_date} /></>}
+          {r.advance ? ' · לחיוב מיידי' : ''}
+        </p>
+      ))}
     </div>
   )
 }
@@ -1525,12 +1626,12 @@ function GenerateBillingEventsButton({
       const paymentSplit = selectedClient?.payment_split_json ?? []
       const candidateName = String(cf.candidate_name ?? transaction.candidate_name ?? '')
       const serviceType = transaction.service_type ?? ''
-      // A legacy transaction has no dialog-level override state, so the effective
-      // advance is simply the client's own configuration — same fallback handleSave
-      // uses when advance_type_override/advance_amount_override are empty.
+      // The deal's own advance (Repair 74: saved in custom_fields) or, when none was chosen, the client's
+      // configuration — the same rule handleSave uses.
+      const dealAdv = effectiveDealAdvance(cf, selectedClient)
       const advance = resolveAdvanceAmount(
-        selectedClient?.advance_type ?? null,
-        selectedClient?.advance_amount ?? null,
+        dealAdv.type || null,
+        dealAdv.amount ? Number(dealAdv.amount) : null,
         salary,
         commissionPct,
       )
@@ -1618,6 +1719,7 @@ function BillingEventRow({
   onSaved,
   onDeleted,
   paperless,
+  previewRow = null,
 }: {
   event: BillingEvent
   paymentTermsSpec: PaymentTermSpec | null
@@ -1635,6 +1737,8 @@ function BillingEventRow({
     siblings: BillingEvent[]
     serviceName: string | null
   }
+  /** Repair 74 (D4): what the next save does to this row. */
+  previewRow?: PreviewRow | null
 }) {
   // Repair 50: read-only "תזכורות תשלום: n · אחרונה dd/MM/yyyy" (admin only; shown when n > 0)
   const { data: reminderStats } = useReminderStats(paperless.isAdmin)
@@ -1811,6 +1915,16 @@ function BillingEventRow({
       </div>
 
       {rowError && <p className="text-xs text-destructive text-right" dir="rtl">{rowError}</p>}
+      {previewRow?.kind === 'update' && toAgorot(previewRow.amount) !== toAgorot(event.amount) && (
+        <p className="text-xs text-purple-700" data-testid={`event-preview-${event.event_index}`}>
+          בשמירה הסכום יתעדכן ל־{ILS.format(previewRow.amount)}
+        </p>
+      )}
+      {previewRow?.kind === 'remove' && (
+        <p className="text-xs text-amber-700" data-testid={`event-preview-${event.event_index}`}>
+          השורה תוסר בשמירה
+        </p>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="space-y-2 border border-blue-100 rounded-lg p-3 bg-blue-50/30">

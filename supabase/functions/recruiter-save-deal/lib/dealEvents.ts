@@ -19,6 +19,44 @@ import type { BillingEvent, PaymentSplit } from './types.ts'
 
 export type AdvanceKind = 'fixed' | 'percent' | ''
 
+/**
+ * Repair 74 — the deal's OWN advance choice, persisted in custom_fields (before Repair 74 the dialog's override lived
+ * only in component state, so reopening a deal and saving silently went back to the client's agreement):
+ *   custom_fields.advance_type   = 'fixed' | 'percent' | 'none'   ('none' = "ללא מקדמה" chosen for this deal)
+ *   custom_fields.advance_amount = number | null
+ * Absent → the client's agreement (advance_type / advance_amount) is the default.
+ */
+export type DealAdvance = { type: AdvanceKind; amount: string; overridden: boolean }
+
+export function dealAdvanceOverride(custom: Record<string, unknown> | null | undefined): DealAdvance | null {
+  const t = custom?.advance_type
+  if (t !== 'fixed' && t !== 'percent' && t !== 'none') return null
+  const a = custom?.advance_amount
+  return { type: t === 'none' ? '' : t, amount: t === 'none' || a == null || a === '' ? '' : String(a), overridden: true }
+}
+
+/** The effective advance of a deal: its own choice when saved, otherwise the client's agreement. */
+export function effectiveDealAdvance(
+  custom: Record<string, unknown> | null | undefined,
+  client: { advance_type?: string | null; advance_amount?: number | string | null } | null | undefined,
+): DealAdvance {
+  const own = dealAdvanceOverride(custom)
+  if (own) return own
+  const t = client?.advance_type
+  return {
+    type: t === 'fixed' || t === 'percent' ? t : '',
+    amount: client?.advance_amount != null && client.advance_amount !== '' ? String(client.advance_amount) : '',
+    overridden: false,
+  }
+}
+
+/** custom_fields keys written when the deal's advance was chosen in the dialog. */
+export function advanceCustomFields(type: AdvanceKind, amount: string): { advance_type: 'fixed' | 'percent' | 'none'; advance_amount: number | null } {
+  const n = amount.trim() === '' ? null : Number(amount)
+  if (!type) return { advance_type: 'none', advance_amount: null }
+  return { advance_type: type, advance_amount: n != null && Number.isFinite(n) ? n : null }
+}
+
 export type DealEventsInput = {
   /** Existing transaction id; a placeholder is used for a not-yet-inserted deal (the RPC resolves the real id). */
   editingId: string | null
@@ -214,4 +252,51 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
   }
 
   return { events, reconcileWarning, shouldGenerateEvents }
+}
+
+// ── Repair 74 — live preview of what a save will do to the billing events (D4) ──────────────────────────────────────
+// Mirrors save_transaction_with_events: every pending / to_bill row without a Paperless issue on record is deleted and
+// the drafts are inserted at the indices no surviving row occupies. Pure — the dialog shows it BEFORE save.
+export type PreviewRow = {
+  event_index: number
+  kind: 'keep' | 'update' | 'remove' | 'add'
+  amount: number
+  oldAmount: number | null
+  description: string | null
+  billing_date: string | null
+  advance: boolean
+}
+
+const survivesSave = (e: Pick<BillingEvent, 'status' | 'paperless_issue_status'>) =>
+  !(e.status === 'pending' || e.status === 'to_bill') ||
+  ['issuing', 'unknown', 'issued'].includes(String(e.paperless_issue_status ?? ''))
+
+export function previewSaveOutcome(existing: BillingEvent[], drafts: BillingEventDraft[]): PreviewRow[] {
+  const occupied = new Set(existing.filter(survivesSave).map((e) => e.event_index))
+  const byIndex = new Map(drafts.filter((d) => !occupied.has(d.event_index)).map((d) => [d.event_index, d]))
+  const rows: PreviewRow[] = []
+  for (const e of existing) {
+    const d = byIndex.get(e.event_index)
+    if (survivesSave(e)) {
+      rows.push({ event_index: e.event_index, kind: 'keep', amount: Number(e.amount), oldAmount: Number(e.amount), description: e.description, billing_date: e.billing_date, advance: Number(e.advance_applied) > 0 })
+    } else if (d) {
+      rows.push({ event_index: e.event_index, kind: 'update', amount: Number(d.amount), oldAmount: Number(e.amount), description: d.description, billing_date: d.billing_date, advance: Number(d.advance_applied) > 0 })
+      byIndex.delete(e.event_index)
+    } else {
+      rows.push({ event_index: e.event_index, kind: 'remove', amount: 0, oldAmount: Number(e.amount), description: e.description, billing_date: e.billing_date, advance: Number(e.advance_applied) > 0 })
+    }
+  }
+  for (const d of byIndex.values()) {
+    rows.push({ event_index: d.event_index, kind: 'add', amount: Number(d.amount), oldAmount: null, description: d.description, billing_date: d.billing_date, advance: Number(d.advance_applied) > 0 })
+  }
+  return rows.sort((a, b) => a.event_index - b.event_index)
+}
+
+/** Repair 74 — the deal's fee as the dialog shows it live: total fee, the advance, and the remainder after it (₪, 2 dp). */
+export function feePreview(p: { salary: number; finalSalary: number; commissionPct: number; isGiyus: boolean; advanceType: AdvanceKind; advanceAmount: string }) {
+  const effSalary = p.isGiyus && p.finalSalary > 0 ? p.finalSalary : p.salary
+  const fee = effSalary > 0 && p.commissionPct > 0 ? Math.round(effSalary * (p.commissionPct / 100) * 100) / 100 : null
+  const advance = resolveAdvanceAmount(p.advanceType || null, p.advanceAmount ? Number(p.advanceAmount) : null, p.salary, p.commissionPct)
+  const remainder = fee != null ? Math.round(Math.max(fee - advance, 0) * 100) / 100 : null
+  return { fee, advance, remainder }
 }
