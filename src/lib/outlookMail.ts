@@ -48,13 +48,16 @@ export type ReleaseResult = { released: true; old_invoice_number: string | null;
 export const releasePaperlessIssue = (eventId: string) =>
   callFn<ReleaseResult>('release-paperless-issue', { event_id: eventId, confirmed: true }, 30000)
 
-export type SendResult = { sent: true; marked: boolean; send_date?: string; warning?: string; to: string[] }
+export type SendResult = { sent: true; marked: boolean; send_date?: string; warning?: string; to: string[]; saved_to_client?: string[]; save_warning?: string | null }
 export const sendBillingEmail = (body: {
   event_id: string
   to: string[]
   body: string
   upsell_key: string | null
   report_pdf_b64: string
+  /** Repair 75: ticked new recipients to append to clients.email after a successful send (server re-validates) */
+  save_to_client?: string[]
+  save_client_id?: string | null
 }) => callFn<SendResult>('send-billing-email', body, 120000)
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -78,13 +81,16 @@ export const OUTLOOK_ERROR_TEXT: Record<string, string> = {
 }
 
 // Repair 50 — one payment reminder per client (admin only; the server re-validates everything and builds subject + attachments).
-export type ReminderSendResult = { sent: true; logged: boolean; count: number; attached: number; to: string[] }
+export type ReminderSendResult = { sent: true; logged: boolean; count: number; attached: number; to: string[]; saved_to_client?: string[]; save_warning?: string | null }
 export const sendPaymentReminder = (body: {
   client_id: string
   event_ids: string[]
   to: string[]
   body: string
   level: 1 | 2
+  /** Repair 75: see sendBillingEmail */
+  save_to_client?: string[]
+  save_client_id?: string | null
 }) => callFn<ReminderSendResult>('send-payment-reminder', body, 120000)
 
 /** Repair 68: syncs the bank + card exports from the SharePoint FINANCE folder (finance-sync; read-only on Microsoft). */

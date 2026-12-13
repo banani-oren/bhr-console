@@ -21,9 +21,10 @@ import { jerusalemYearMonth } from '@/lib/finance'
 import { sendPaymentReminder } from '@/lib/outlookMail'
 import { REMINDER_STATS_KEY } from '@/hooks/useReminderStats'
 import { ConnectOutlookButton, useMailConnection } from '@/components/OutlookConnectionSection'
+import { NewChipMark, SaveRecipientsLine, SavedOnCard, useNewRecipients } from '@/components/NewRecipientsSave'
 
 type Inv = ReminderInvoice & { daysLate: number; stat: ReminderStat | undefined }
-type Loaded = { clientName: string; contact: string | null; recipients: string[]; invoices: Inv[] }
+type Loaded = { clientName: string; contact: string | null; recipients: string[]; invoices: Inv[]; /** Repair 75 */ cardEmail: string | null }
 
 const dayNum = (iso: string) => Math.floor(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)) / 86400000)
 
@@ -60,6 +61,7 @@ async function loadContext(clientId: string): Promise<Loaded> {
     contact: (client.contact_name as string | null) ?? null,
     recipients: dedupeEmails([...splitEmails(client.email as string | null), ...splitEmails(paperlessEmail)]),
     invoices,
+    cardEmail: (client.email as string | null) ?? null,
   }
 }
 
@@ -86,15 +88,16 @@ export default function SendReminderDialog({
   const [dirty, setDirty] = useState(false)
   const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle')
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<{ count: number; attached: number; warning?: string } | null>(null)
+  const [result, setResult] = useState<{ count: number; attached: number; warning?: string; saved?: string[]; saveWarning?: string | null } | null>(null)
   const startedFor = useRef<string | null>(null)
+  const fresh = useNewRecipients(recipients, ctx?.cardEmail, !!ctx)
 
   useEffect(() => {
     if (!open) { startedFor.current = null; return }
     const key = `${clientId}|${preselectEventId ?? ''}`
     if (startedFor.current === key) return
     startedFor.current = key
-    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setResult(null); setDirty(false); setManualLevel(null); setAddText(''); setAddError(null)
+    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setResult(null); setDirty(false); setManualLevel(null); setAddText(''); setAddError(null); fresh.reset()
     void loadContext(clientId).then((c) => {
       setCtx(c)
       setRecipients(c.recipients)
@@ -130,10 +133,15 @@ export default function SendReminderDialog({
       list = dedupeEmails([...recipients, ...splitEmails(addText)])
     }
     setPhase('sending'); setError(null)
-    const r = await sendPaymentReminder({ client_id: clientId, event_ids: selected.map((i) => i.id), to: list, body, level })
+    const save = fresh.toSave(list)
+    const r = await sendPaymentReminder({
+      client_id: clientId, event_ids: selected.map((i) => i.id), to: list, body, level,
+      ...(save.length > 0 ? { save_to_client: save, save_client_id: clientId } : {}),
+    })
     if (!r.ok) { setError(r.error); setPhase('idle'); return }
-    setResult({ count: r.data.count, attached: r.data.attached, warning: r.data.logged ? undefined : 'התזכורת נשלחה, אך לא נשמרה ברישום — "תזכורת אחרונה" לא תתעדכן' })
+    setResult({ count: r.data.count, attached: r.data.attached, warning: r.data.logged ? undefined : 'התזכורת נשלחה, אך לא נשמרה ברישום — "תזכורת אחרונה" לא תתעדכן', saved: r.data.saved_to_client, saveWarning: r.data.save_warning })
     setPhase('done')
+    if (r.data.saved_to_client?.length) await qc.invalidateQueries({ queryKey: ['clients'] })
     await qc.invalidateQueries({ queryKey: REMINDER_STATS_KEY })
     await onSent?.()
   }
@@ -152,6 +160,7 @@ export default function SendReminderDialog({
           <div className="space-y-2 text-sm" data-testid="reminder-done">
             <div className="rounded border border-emerald-200 bg-emerald-50 p-3 font-medium text-emerald-900">נשלחה תזכורת על {result.count} {result.count === 1 ? 'חשבון' : 'חשבונות'}</div>
             {result.warning && <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-amber-900" role="alert">{result.warning}</div>}
+            <SavedOnCard saved={result.saved} warning={result.saveWarning} testIdPrefix="reminder" />
           </div>
         ) : (
           <div className="space-y-4 text-sm">
@@ -200,6 +209,7 @@ export default function SendReminderDialog({
                     {recipients.map((r) => (
                       <span key={r} dir="ltr" className="inline-flex items-center gap-1 rounded-full border bg-muted/40 py-0.5 ps-2.5 pe-1 text-xs" data-testid="reminder-chip">
                         {r}
+                        {fresh.isNew(r) && <NewChipMark testId="reminder-chip-new" />}
                         <button type="button" aria-label={`הסר ${r}`} onClick={() => setRecipients((l) => l.filter((x) => x !== r))} className="rounded-full p-0.5 hover:bg-red-100"><X className="h-3 w-3" /></button>
                       </span>
                     ))}
@@ -214,6 +224,7 @@ export default function SendReminderDialog({
                     <Button type="button" size="sm" variant="outline" onClick={() => addRecipients(addText)}>הוסף</Button>
                   </div>
                   {addError && <p className="text-xs text-red-700" role="alert">{addError}</p>}
+                  <SaveRecipientsLine savable={fresh.savable} isTicked={fresh.isTicked} onToggle={fresh.toggle} testIdPrefix="reminder" />
                 </div>
 
                 <div className="grid gap-1 rounded border bg-muted/30 p-2.5 text-xs">

@@ -18,11 +18,11 @@ const targets = {
   'paperless-invoice': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill'],
   // Repair 46: the send flow marks the row with the same patch builder and shares the e-mail rules.
   // Repair 56: the send flow also sends the thank-you e-mail with the חשבונית מס/קבלה (receiptEmail).
-  'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'receiptEmail'],
+  'send-billing-email': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'receiptEmail', 'clientRecipients'], // Repair 75: save a new recipient on the client card
   // Repair 56: חשבונית מס/קבלה — the same bill rules (item line, charge type) + the receipt rules.
   'paperless-receipt': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'paperlessBill', 'paperlessReceipt'],
   // Repair 50: payment reminders — the eligibility rule (isOverduePayment + 3 working days) and the fixed texts.
-  'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail'],
+  'send-payment-reminder': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'billingEmail', 'reminderEmail', 'clientRecipients'], // Repair 75
   // Repair 55: the public fill link builds the SAME month model (attendanceMonth) and the SAME month bonus (bonusMonth).
   'attendance-fill': ['types', 'finance', 'workHours', 'ilCalendar', 'billingEvents', 'attendance', 'attendanceMonth', 'bonus', 'bonusMonth'],
   // Repair 68: the bank / card import runs the SAME parser as the local import

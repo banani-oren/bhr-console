@@ -4,6 +4,7 @@
 // and the attachment name and re-validates everything; it never touches invoice_sent. Texts: src/lib/receiptEmail.ts.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -18,12 +19,16 @@ import { fetchLastReceiptSend, fetchLastUpsell, jerusalemDmy } from '@/lib/email
 import { AllocationAck, AllocationRefreshControls, type AllocationRefresh } from '@/components/AllocationNumber'
 import { msgAllocationSaved } from '@/lib/paperlessBill'
 import { MSG_NO_ALLOCATION } from '@/lib/paperlessBill'
+import { NewChipMark, SaveRecipientsLine, SavedOnCard, useNewRecipients } from '@/components/NewRecipientsSave'
 
 export type ReceiptSendEvent = { id: string; transaction_id: string; event_index: number; advance_applied: number | string | null; receipt_number: string | null }
 
 type Loaded = {
   line: string | null
   recipients: string[]
+  /** Repair 75 */
+  clientId: string | null
+  cardEmail: string | null
   lastSentAt: string | null
   lastUpsell: { key: UpsellKey; sentAt: string } | null
 }
@@ -55,6 +60,8 @@ async function loadContext(ev: ReceiptSendEvent): Promise<Loaded> {
   return {
     line,
     recipients: dedupeEmails([...splitEmails(client?.email), ...splitEmails(paperlessEmail)]),
+    clientId: deal.client_id ?? null,
+    cardEmail: client?.email ?? null,
     lastSentAt,
     lastUpsell: deal.client_id ? await fetchLastUpsell(supabase, deal.client_id) : null,
   }
@@ -86,14 +93,17 @@ export default function SendReceiptEmailDialog({
   const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle')
   const [error, setError] = useState<string | null>(null)
   const [allocAck, setAllocAck] = useState(false)
+  const [saved, setSaved] = useState<{ saved?: string[]; warning?: string | null } | null>(null)
   const startedFor = useRef<string | null>(null)
+  const qc = useQueryClient()
+  const fresh = useNewRecipients(recipients, ctx?.cardEmail, !!ctx?.clientId)
   const number = event.receipt_number ?? ''
 
   useEffect(() => {
     if (!open) { startedFor.current = null; return }
     if (startedFor.current === event.id) return
     startedFor.current = event.id
-    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setDirty(false); setAddText(''); setAddError(null)
+    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setDirty(false); setAddText(''); setAddError(null); setSaved(null); fresh.reset()
     void loadContext(event).then((c) => {
       setCtx(c)
       setRecipients(c.recipients)
@@ -128,9 +138,15 @@ export default function SendReceiptEmailDialog({
       list = dedupeEmails([...recipients, ...splitEmails(addText)])
     }
     setPhase('sending'); setError(null)
-    const r = await sendReceiptEmail({ event_id: event.id, to: list, body, upsell_key: upsellOn ? upsellKey : null })
+    const save = fresh.toSave(list)
+    const r = await sendReceiptEmail({
+      event_id: event.id, to: list, body, upsell_key: upsellOn ? upsellKey : null,
+      ...(save.length > 0 ? { save_to_client: save, save_client_id: ctx?.clientId ?? null } : {}),
+    })
     if (!r.ok) { setError(r.error); setPhase('idle'); return }
+    setSaved({ saved: r.data.saved_to_client, warning: r.data.save_warning })
     setPhase('done')
+    if (r.data.saved_to_client?.length) await qc.invalidateQueries({ queryKey: ['clients'] })
     await onSent()
   }
 
@@ -145,6 +161,7 @@ export default function SendReceiptEmailDialog({
         {phase === 'done' ? (
           <div className="space-y-2 text-sm" data-testid="receipt-send-done">
             <div className="rounded border border-emerald-200 bg-emerald-50 p-3 font-medium text-emerald-900">נשלח</div>
+            <SavedOnCard saved={saved?.saved} warning={saved?.warning} testIdPrefix="receipt-send" />
           </div>
         ) : (
           <div className="space-y-4 text-sm">
@@ -170,6 +187,7 @@ export default function SendReceiptEmailDialog({
                     {recipients.map((r) => (
                       <span key={r} dir="ltr" className="inline-flex items-center gap-1 rounded-full border bg-muted/40 py-0.5 ps-2.5 pe-1 text-xs" data-testid="receipt-send-chip">
                         {r}
+                        {fresh.isNew(r) && <NewChipMark testId="receipt-send-chip-new" />}
                         <button type="button" aria-label={`הסר ${r}`} onClick={() => setRecipients((l) => l.filter((x) => x !== r))} className="rounded-full p-0.5 hover:bg-red-100"><X className="h-3 w-3" /></button>
                       </span>
                     ))}
@@ -182,6 +200,7 @@ export default function SendReceiptEmailDialog({
                     <Button type="button" size="sm" variant="outline" onClick={() => addRecipients(addText)}>הוסף</Button>
                   </div>
                   {addError && <p className="text-xs text-red-700" role="alert">{addError}</p>}
+                  <SaveRecipientsLine savable={fresh.savable} isTicked={fresh.isTicked} onToggle={fresh.toggle} testIdPrefix="receipt-send" />
                 </div>
 
                 <div className="grid gap-1 rounded border bg-muted/30 p-2.5 text-xs">

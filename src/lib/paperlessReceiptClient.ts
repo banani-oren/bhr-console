@@ -99,9 +99,9 @@ export async function setBillClosedManually(eventId: string, closed: boolean): P
   return error ? 'השמירה נכשלה — נסה שוב' : null
 }
 
-export type ReceiptSendResult = { sent: true; send_date?: string; to: string[] }
+export type ReceiptSendResult = { sent: true; send_date?: string; to: string[]; saved_to_client?: string[]; save_warning?: string | null }
 /** The thank-you e-mail (admin only). The server builds the subject + the one attachment and re-validates everything. */
-export async function sendReceiptEmail(body: { event_id: string; to: string[]; body: string; upsell_key: string | null }): Promise<ReceiptResult<ReceiptSendResult>> {
+export async function sendReceiptEmail(body: { event_id: string; to: string[]; body: string; upsell_key: string | null; save_to_client?: string[]; save_client_id?: string | null }): Promise<ReceiptResult<ReceiptSendResult>> {
   const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 120000))
   let res
   try {

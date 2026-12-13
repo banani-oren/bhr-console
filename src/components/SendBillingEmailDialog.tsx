@@ -4,6 +4,7 @@
 // recipients, the (editable) body and the upsell choice. Texts and rules: src/lib/billingEmail.ts (fixed by Oren).
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -22,6 +23,7 @@ import { fetchLastInvoiceSend, fetchLastUpsell } from '@/lib/emailLog'
 import { AllocationAck, AllocationRefreshControls, type AllocationRefresh } from '@/components/AllocationNumber'
 import { msgAllocationSaved } from '@/lib/paperlessBill'
 import { MSG_NO_ALLOCATION } from '@/lib/paperlessBill'
+import { NewChipMark, SaveRecipientsLine, SavedOnCard, useNewRecipients } from '@/components/NewRecipientsSave'
 
 export type SendDialogEvent = {
   id: string
@@ -38,6 +40,9 @@ type Loaded = {
   positionName: string
   candidateName: string
   recipients: string[]
+  /** Repair 75: the card (clients.email as stored) + its id — "חדש" chips and the save request */
+  clientId: string | null
+  cardEmail: string | null
   siblings: { id: string; event_index: number; amount: number | string; advance_applied: number | string | null; status: string }[]
   lastSentAt: string | null
   lastUpsell: { key: UpsellKey; sentAt: string } | null
@@ -65,6 +70,8 @@ async function loadContext(ev: SendDialogEvent): Promise<Loaded> {
     positionName: deal.position_name ?? '',
     candidateName: deal.candidate_name ?? '',
     recipients: dedupeEmails([...splitEmails(client?.email), ...splitEmails(paperlessEmail)]),
+    clientId: deal.client_id ?? null,
+    cardEmail: client?.email ?? null,
     siblings: (sibs ?? []) as Loaded['siblings'],
     lastSentAt,
     lastUpsell,
@@ -96,9 +103,11 @@ export default function SendBillingEmailDialog({
   const [dirty, setDirty] = useState(false)
   const [phase, setPhase] = useState<'idle' | 'sending' | 'done'>('idle')
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<{ marked: boolean; warning?: string } | null>(null)
+  const [result, setResult] = useState<{ marked: boolean; warning?: string; saved?: string[]; saveWarning?: string | null } | null>(null)
+  const qc = useQueryClient()
   const [allocAck, setAllocAck] = useState(false)
   const startedFor = useRef<string | null>(null)
+  const fresh = useNewRecipients(recipients, ctx?.cardEmail, !!ctx?.clientId)
 
   const number = event.invoice_number ?? ''
   const variant = useMemo(() => (ctx ? chooseVariant(event, ctx.siblings) : 'B'), [ctx, event])
@@ -107,7 +116,7 @@ export default function SendBillingEmailDialog({
     if (!open) { startedFor.current = null; return }
     if (startedFor.current === event.id) return
     startedFor.current = event.id
-    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setResult(null); setDirty(false); setAddText(''); setAddError(null)
+    setCtx(null); setLoadError(null); setPhase('idle'); setError(null); setResult(null); setDirty(false); setAddText(''); setAddError(null); fresh.reset()
     void loadContext(event).then((c) => {
       setCtx(c)
       setRecipients(c.recipients)
@@ -147,10 +156,15 @@ export default function SendBillingEmailDialog({
     try {
       const data = await loadBillingReport([{ id: event.id, transaction_id: event.transaction_id, event_index: event.event_index, amount: event.amount, description: event.description, invoice_number: event.invoice_number, advance_applied: event.advance_applied }])
       const pdf = await generateBillingReportPdf(data)
-      const r = await sendBillingEmail({ event_id: event.id, to: list, body, upsell_key: upsellOn ? upsellKey : null, report_pdf_b64: bytesToBase64(pdf) })
+      const save = fresh.toSave(list)
+      const r = await sendBillingEmail({
+        event_id: event.id, to: list, body, upsell_key: upsellOn ? upsellKey : null, report_pdf_b64: bytesToBase64(pdf),
+        ...(save.length > 0 ? { save_to_client: save, save_client_id: ctx?.clientId ?? null } : {}),
+      })
       if (!r.ok) { setError(r.error); setPhase('idle'); return }
-      setResult({ marked: r.data.marked, warning: r.data.warning })
+      setResult({ marked: r.data.marked, warning: r.data.warning, saved: r.data.saved_to_client, saveWarning: r.data.save_warning })
       setPhase('done')
+      if (r.data.saved_to_client?.length) await qc.invalidateQueries({ queryKey: ['clients'] })
       await onSent()
     } catch {
       setError('לא ניתן להכין את דוח החיוב כרגע — לא נשלח מייל. נסה שוב')
@@ -171,6 +185,7 @@ export default function SendBillingEmailDialog({
             <div className="rounded border border-emerald-200 bg-emerald-50 p-3 font-medium text-emerald-900">נשלח</div>
             {result.marked ? <p>השורה סומנה "נשלח ללקוח".</p> : null}
             {result.warning && <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-amber-900" role="alert">{result.warning}</div>}
+            <SavedOnCard saved={result.saved} warning={result.saveWarning} testIdPrefix="send" />
           </div>
         ) : (
           <div className="space-y-4 text-sm">
@@ -196,6 +211,7 @@ export default function SendBillingEmailDialog({
                     {recipients.map((r) => (
                       <span key={r} dir="ltr" className="inline-flex items-center gap-1 rounded-full border bg-muted/40 py-0.5 ps-2.5 pe-1 text-xs" data-testid="send-chip">
                         {r}
+                        {fresh.isNew(r) && <NewChipMark testId="send-chip-new" />}
                         <button type="button" aria-label={`הסר ${r}`} onClick={() => setRecipients((l) => l.filter((x) => x !== r))} className="rounded-full p-0.5 hover:bg-red-100" data-testid="send-chip-remove"><X className="h-3 w-3" /></button>
                       </span>
                     ))}
@@ -210,6 +226,7 @@ export default function SendBillingEmailDialog({
                     <Button type="button" size="sm" variant="outline" onClick={() => addRecipients(addText)} data-testid="send-add-btn">הוסף</Button>
                   </div>
                   {addError && <p className="text-xs text-red-700" role="alert" data-testid="send-add-error">{addError}</p>}
+                  <SaveRecipientsLine savable={fresh.savable} isTicked={fresh.isTicked} onToggle={fresh.toggle} testIdPrefix="send" />
                 </div>
 
                 <div className="grid gap-1 rounded border bg-muted/30 p-2.5 text-xs">

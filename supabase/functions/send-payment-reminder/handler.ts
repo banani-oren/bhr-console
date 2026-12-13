@@ -11,6 +11,7 @@ import {
   isReminderEligible, MAX_REMINDER_ATTACHMENT_BYTES, MAX_REMINDER_EVENTS, orderInvoices, REMINDER_DOUBLE_CLICK_MS, reminderAttachmentName,
   reminderSubject, type ReminderLevel,
 } from './lib/reminderEmail.ts'
+import { filterSaveRequest, saveRecipientsOnCard } from './lib/clientRecipients.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshTokens, sendMail, type Fetch, type MsCfg } from './lib/msGraph.ts'
 
@@ -76,6 +77,13 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
   }
   const ordered = orderInvoices(evs.map((e: Record<string, unknown>) => ({ ...e, invoice_number: String(e.invoice_number).trim(), due_date: (e.due_date as string | null) ?? null }))) as Array<Record<string, unknown> & { id: string; invoice_number: string; paperless_pdf_path: string | null }>
   const subject = reminderSubject(ordered.map((e) => e.invoice_number))
+  // Repair 75: "save on the client card" — the card is the reminder's client (already checked against every event); a different
+  // save_client_id is refused before anything is sent. Written only after Graph returned 202.
+  let saveList: string[] = []
+  if (Array.isArray(body.save_to_client) && body.save_to_client.length > 0) {
+    if (body.save_client_id !== undefined && body.save_client_id !== clientId) return fail('wrong_client', 'הכתובת לשמירה אינה שייכת ללקוח של התזכורת — לא נשלח מייל')
+    saveList = filterSaveRequest(body.save_to_client, to)
+  }
 
   // ── the connection ─────────────────────────────────────────────────────────
   const { data: conn } = await admin.from('ms_mail_connections').select('*').eq('profile_id', deps.userId).maybeSingle()
@@ -145,5 +153,6 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
       ? 'לא התקבלה תשובה מאאוטלוק — ייתכן שהמייל לא נשלח. בדוק ב"פריטים שנשלחו" לפני ניסיון נוסף'
       : 'השליחה נכשלה — התזכורת לא נשלחה')
   }
-  return ok({ sent: true, logged: !logErr, count: ordered.length, attached: attachments.length, to })
+  const card = await saveRecipientsOnCard(admin, clientId, saveList)
+  return ok({ sent: true, logged: !logErr, count: ordered.length, attached: attachments.length, to, saved_to_client: card.saved, save_warning: card.warning ?? null })
 }

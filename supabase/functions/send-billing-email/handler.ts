@@ -8,6 +8,7 @@
 import { bodyToHtml, emailSubject, invoiceAttachmentName, isValidEmail, dedupeEmails, MAX_BODY_CHARS, MAX_RECIPIENTS, MAX_REPORT_PDF_BYTES, OREN_EMAIL, reportAttachmentName, TEST_SUBJECT_PREFIX } from './lib/billingEmail.ts'
 import { buildBillingEventPatch } from './lib/billingEvents.ts'
 import { receiptAttachmentName, receiptSubject } from './lib/receiptEmail.ts'
+import { filterSaveRequest, saveRecipientsOnCard } from './lib/clientRecipients.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshTokens, sendMail, type Fetch, type MsCfg } from './lib/msGraph.ts'
 
@@ -36,6 +37,21 @@ function b64ToBytes(s: string): Uint8Array | null {
   } catch {
     return null
   }
+}
+
+
+/**
+ * Repair 75 — the "save on the client card" request: { save_to_client: string[], save_client_id }. The client id must be the
+ * deal's client (checked BEFORE anything is sent); only addresses that are recipients of this send, valid and not Oren's own,
+ * are kept. Nothing is written here — the write happens only after Graph returned 202.
+ */
+function saveRequest(body: Record<string, unknown>, to: string[], dealClientId: string | null): { list: string[] } | HandlerResult {
+  const asked = Array.isArray(body.save_to_client) && body.save_to_client.length > 0
+  if (!asked) return { list: [] }
+  if (!dealClientId || typeof body.save_client_id !== 'string' || body.save_client_id !== dealClientId) {
+    return fail('wrong_client', 'הכתובת לשמירה אינה שייכת ללקוח של חיוב זה — לא נשלח מייל')
+  }
+  return { list: filterSaveRequest(body.save_to_client, to) }
 }
 
 export async function handle(body: Record<string, unknown>, deps: Deps): Promise<HandlerResult> {
@@ -69,6 +85,8 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
   const wantsTest = body.subject_prefix === TEST_SUBJECT_PREFIX
   if (wantsTest && !(to.length === 1 && to[0].toLowerCase() === OREN_EMAIL)) return fail('bad_recipients', 'תחילית בדיקה מותרת רק לשליחה לכתובת של אורן')
   const subject = (wantsTest ? TEST_SUBJECT_PREFIX : '') + emailSubject(number)
+  const save = saveRequest(body, to, deal.client_id)
+  if (!('list' in save)) return save
 
   // ── the connection ─────────────────────────────────────────────────────────
   const { data: conn } = await admin.from('ms_mail_connections').select('*').eq('profile_id', deps.userId).maybeSingle()
@@ -129,6 +147,9 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
       : 'השליחה נכשלה — המייל לא נשלח ושום דבר לא סומן בשורה')
   }
 
+  // Repair 75: ticked new recipients → the client card, only now (after 202)
+  const card = await saveRecipientsOnCard(admin, deal.client_id, save.list)
+
   // ── mark the row: נשלח ללקוח + today as the send date (manual when ≠ invoice_date) — the Repair 36 semantics ──
   const today = jerusalemToday(deps.now())
   const approved = !deal.needs_approval || !!deal.approved_at
@@ -137,8 +158,8 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     invoice_sent: true,
   }
   const { error: upErr } = await admin.from('billing_events').update(patch).eq('id', ev.id)
-  if (upErr) return ok({ sent: true, marked: false, warning: 'המייל נשלח, אך לא ניתן היה לסמן "נשלח ללקוח" בשורה — סמן ידנית', to })
-  return ok({ sent: true, marked: true, send_date: today, to })
+  if (upErr) return ok({ sent: true, marked: false, warning: 'המייל נשלח, אך לא ניתן היה לסמן "נשלח ללקוח" בשורה — סמן ידנית', to, saved_to_client: card.saved, save_warning: card.warning ?? null })
+  return ok({ sent: true, marked: true, send_date: today, to, saved_to_client: card.saved, save_warning: card.warning ?? null })
 }
 
 // ── Repair 56 — the receipt e-mail ──────────────────────────────────────────────────────────────────────────
@@ -164,6 +185,8 @@ async function handleReceipt(body: Record<string, unknown>, deps: Deps, ev: Sb, 
   const wantsTest = body.subject_prefix === TEST_SUBJECT_PREFIX
   if (wantsTest && !(to.length === 1 && to[0].toLowerCase() === OREN_EMAIL)) return fail('bad_recipients', 'תחילית בדיקה מותרת רק לשליחה לכתובת של אורן')
   const subject = (wantsTest ? TEST_SUBJECT_PREFIX : '') + receiptSubject(number)
+  const save = saveRequest(body, to, deal.client_id)
+  if (!('list' in save)) return save
 
   const { data: conn } = await admin.from('ms_mail_connections').select('*').eq('profile_id', deps.userId).maybeSingle()
   if (!conn?.refresh_token_enc) return fail('not_connected', 'אאוטלוק לא מחובר — יש לחבר אותו בעמוד הפרופיל')
@@ -213,5 +236,6 @@ async function handleReceipt(body: Record<string, unknown>, deps: Deps, ev: Sb, 
       ? 'לא התקבלה תשובה מאאוטלוק — ייתכן שהמייל לא נשלח. בדוק ב"פריטים שנשלחו" לפני ניסיון נוסף'
       : 'השליחה נכשלה — המייל לא נשלח')
   }
-  return ok({ sent: true, marked: false, logged: !logErr, send_date: jerusalemToday(deps.now()), to })
+  const card = await saveRecipientsOnCard(admin, deal.client_id, save.list) // Repair 75: only after 202
+  return ok({ sent: true, marked: false, logged: !logErr, send_date: jerusalemToday(deps.now()), to, saved_to_client: card.saved, save_warning: card.warning ?? null })
 }
