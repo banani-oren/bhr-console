@@ -403,7 +403,8 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   ]
   const events = [
     { ...ev('adv', { tx: 'open', amount: 5000, status: 'billed', inv: '10181', due: '2026-12-05' }), description: 'גיוס · מקדמה' },
-    ev('plan', { tx: 'open', amount: 1000, status: 'pending', billing: '2027-01-10' }),
+    // Repair 76: an ADVANCE-style planned event (a placement event of a no-candidate deal is "על העץ" — test-no-candidate)
+    { ...ev('plan', { tx: 'open', amount: 1000, status: 'pending', billing: '2027-01-10' }), description: 'מקדמה נוספת' },
     ev('f1', { tx: 'filled', amount: 6000, status: 'paid', inv: '1', paid: '2026-11-20' }),
   ]
   const input = base({ deals, events, clients, balances: [{ id: 'b', as_of: '2026-12-10', amount_agorot: -1000000, note: null }] })

@@ -6,7 +6,7 @@ import {
   resolveAdvanceAmount,
   type BillingEventDraft,
 } from './billingEvents'
-import { isGiyusName } from './finance'
+import { dealHasCandidate, isAdvanceEvent, isGiyusName } from './finance'
 import type { BillingEvent, PaymentSplit } from './types'
 
 // Repair 31: the billing-event drafts a deal save produces, extracted VERBATIM from
@@ -90,6 +90,8 @@ export type DealEventsResult = {
   events: BillingEventDraft[]
   reconcileWarning: string | null
   shouldGenerateEvents: boolean
+  /** Repair 76: a גיוס deal with no candidate — only the advance may be generated */
+  placementBlocked?: boolean
 }
 
 const toDraft = (e: BillingEvent): BillingEventDraft => ({
@@ -108,22 +110,31 @@ const toDraft = (e: BillingEvent): BillingEventDraft => ({
 
 export function buildDealEvents(input: DealEventsInput): DealEventsResult {
   const {
-    editingId, kind, serviceTypeName, entryDate, workStartDate: workStartRaw, custom, supplierPercent,
+    editingId, kind, serviceTypeName, entryDate, workStartDate: workStartInput, custom, supplierPercent,
     clientName, periodStart, periodEnd, hoursTotal, hourlyRate, paymentSplit, advanceType, advanceAmount,
     existingEvents, shouldReconcile,
   } = input
   const newId = input.newId ?? (() => crypto.randomUUID())
   const isGiyusNow = isGiyusName(serviceTypeName)
   const hasExistingEvents = existingEvents.length > 0
+  // Repair 76 (Oren 2026-12-13): placement events exist only when the deal has a candidate (name OR number). A גיוס
+  // deal without one gets at most its ADVANCE — whatever start date was typed — and the save RPC removes any
+  // un-issued placement event it had. The remainder stays "על העץ" (isOpenRecruitment) until a candidate starts.
+  const placementBlocked = kind === 'service' && isGiyusNow && !dealHasCandidate({ custom_fields: custom })
+  const workStartRaw = placementBlocked ? null : workStartInput
 
   // Repair 40 / D6 — a לא הושלמה deal never gets generated or re-amounted events. The save RPC deletes
   // every pending/to_bill row not present in p_events, so the open events are carried forward untouched
   // (cancelled / billed / paid rows are never deleted by the RPC and keep their index).
   if (input.placementNotCompleted) {
     return {
-      events: existingEvents.filter((e) => e.status === 'pending' || e.status === 'to_bill').map(toDraft),
+      events: existingEvents
+        .filter((e) => e.status === 'pending' || e.status === 'to_bill')
+        .filter((e) => !placementBlocked || isAdvanceEvent(e)) // Repair 76: never carry a placement event without a candidate
+        .map(toDraft),
       reconcileWarning: null,
       shouldGenerateEvents: false,
+      placementBlocked,
     }
   }
 
@@ -250,7 +261,7 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
     }
   }
 
-  return { events, reconcileWarning, shouldGenerateEvents }
+  return { events, reconcileWarning, shouldGenerateEvents, placementBlocked }
 }
 
 // ── Repair 74 — live preview of what a save will do to the billing events (D4) ──────────────────────────────────────

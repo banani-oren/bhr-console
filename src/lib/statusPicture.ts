@@ -11,7 +11,7 @@
 //                    cash-flow engine's plannedPaymentDate — the same month the plan / /cashflow put it in) + unbilled hours
 //  6 מצב העסקאות      open גיוס · closed this month · fallen this year
 import {
-  collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, paidEventsInRange, toAgorot,
+  collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, isTreeEvent, paidEventsInRange, toAgorot,
   billableRemainderAgorot, eventInvoiceAgorot,
 } from '@/lib/finance'
 import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
@@ -99,9 +99,15 @@ export function buildPicture(input: {
    */
   pendingHoursRows?: HoursRow[]
 }) {
-  const { events, deals, serviceNameById, clients, hours, today } = input
+  const { deals, serviceNameById, clients, hours, today } = input
   const nameOf = (d: PicDeal) => (d.service_type_id ? serviceNameById.get(d.service_type_id) ?? null : null)
   const dealById = new Map(deals.map((d) => [d.id, d]))
+  // Repair 76 (D4): a not-invoiced placement event of a גיוס deal with no candidate is "על העץ" — never בפירעון /
+  // באיחור / לחייב; its amount stays in the deal's remainder (בתהליך גיוס). Same rule as the cash-flow engine.
+  const events = input.events.filter((e) => {
+    const d = dealById.get(e.transaction_id)
+    return !(d && isTreeEvent(e, d, nameOf(d)))
+  })
   const live = events.filter((e) => e.status !== 'cancelled')
   const ym = today.slice(0, 7)
   const year = Number(today.slice(0, 4))
@@ -205,9 +211,9 @@ export function buildPicture(input: {
     amount: toAgorot(d.net_invoice_amount), deal: d, ...extra,
   })
   // Repair 65: the one predicate (finance.ts) — the cash-flow engine's 'בתהליך גיוס' uses the very same one
-  const open = deals.filter((d) => isOpenRecruitment(d, nameOf(d))).map((d) => dealItem(d, { date: d.entry_date }))
+  const open = deals.filter((d) => isOpenRecruitment(d, nameOf(d), eventsByDeal.get(d.id) ?? [])).map((d) => dealItem(d, { date: d.entry_date }))
   // Repair 65: a deal still open (isOpenRecruitment) is never also "closed this month"
-  const closedMonth = giyus.filter((d) => !isFallenDeal(d) && !!d.close_date && d.close_date.slice(0, 7) === ym && !isOpenRecruitment(d, nameOf(d)))
+  const closedMonth = giyus.filter((d) => !isFallenDeal(d) && !!d.close_date && d.close_date.slice(0, 7) === ym && !isOpenRecruitment(d, nameOf(d), eventsByDeal.get(d.id) ?? []))
     .map((d) => dealItem(d, { date: d.close_date }))
   const fallen = deals
     .filter((d) => isFallenDeal(d) && (d.placement_status_date ?? '').slice(0, 4) === String(year))

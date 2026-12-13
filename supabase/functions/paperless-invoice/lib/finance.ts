@@ -514,11 +514,50 @@ export const isOpenRecruitment = (
   t: {
     service_type?: string | null; close_date?: string | null; placement_status?: string | null
     candidate_name?: string | null; work_start_date?: string | null
+    custom_fields?: Record<string, unknown> | null
   },
   resolvedName?: string | null,
+  events?: readonly RecruitmentEvent[] | null,
 ): boolean =>
   isGiyus(t, resolvedName) && !isFallenDeal(t)
-  && (!t.close_date || (!(t.candidate_name ?? '').trim() && !t.work_start_date))
+  && (!t.close_date || (!(t.candidate_name ?? '').trim() && !t.work_start_date)
+    // Repair 76 (Oren 2026-12-13): no candidate → the position is not filled, even with a start / close date — unless
+    // a placement (non-advance) event was already invoiced or paid (historic deals typed without a candidate name).
+    || (!!events && !dealHasCandidate(t) && !events.some((e) => isPlacementEvent(e) && (e.status === 'billed' || e.status === 'paid'))))
+
+/**
+ * Repair 76 (Oren 2026-12-13) — "no candidate → no placement events". THE rule, shared by the dialog, the save engine
+ * (buildDealEvents, browser + recruiter-save-deal), the regenerate helper, the cash-flow engine and תמונת מצב. The DB
+ * guard trg_billing_events_no_candidate_placement (bhr_deal_has_candidate / bhr_is_advance_event) is the same rule.
+ */
+export type RecruitmentEvent = {
+  status?: string | null; description?: string | null; advance_applied?: Numish
+  invoice_number?: string | null; paperless_issue_status?: string | null
+}
+const nonBlank = (v: unknown) => v != null && String(v).trim() !== ''
+/** A candidate = a candidate name (column or custom_fields) OR a candidate number. */
+export const dealHasCandidate = (t: {
+  candidate_name?: string | null; custom_fields?: Record<string, unknown> | null
+} | null | undefined): boolean =>
+  !!t && (nonBlank(t.candidate_name) || nonBlank(t.custom_fields?.candidate_name) || nonBlank(t.custom_fields?.candidate_number))
+/** The advance (מקדמה) event: advance_applied > 0, or a description naming מקדמה (hand-entered advances, e.g. גרואו QA). */
+export const isAdvanceEvent = (e: { description?: string | null; advance_applied?: Numish }): boolean =>
+  Number(e.advance_applied ?? 0) > 0 || (e.description ?? '').includes('מקדמה')
+/** Any other event of a גיוס deal: 30% / 70% / 100% / any split / a manual event. */
+export const isPlacementEvent = (e: { description?: string | null; advance_applied?: Numish }): boolean => !isAdvanceEvent(e)
+/**
+ * Repair 76 (D4): a placement event of a גיוס deal with NO candidate that is not invoiced yet (pending / to_bill, no
+ * number, no Paperless issue) is "על העץ": never בפירעון / באיחור / לחייב / forecast — its amount stays in the deal's
+ * remainder ("בתהליך גיוס"). Invoiced / paid events are real documents and always count.
+ */
+export const isTreeEvent = (
+  e: RecruitmentEvent,
+  t: Parameters<typeof isOpenRecruitment>[0] | null | undefined,
+  resolvedName?: string | null,
+): boolean =>
+  !!t && isGiyus(t, resolvedName) && !isFallenDeal(t) && !dealHasCandidate(t) && isPlacementEvent(e)
+  && (e.status === 'pending' || e.status === 'to_bill') && !nonBlank(e.invoice_number)
+  && !['issuing', 'unknown', 'issued'].includes(String(e.paperless_issue_status ?? ''))
 
 /**
  * Repair 66 (Oren 2026-12-12) — "יתרות שטרם נוצר להן חיוב" / "טרם חויב": the remainder that is MONEY TO BILL.
@@ -531,4 +570,8 @@ export const billableRemainderAgorot = (
   t: Pick<FinanceTransaction, 'net_invoice_amount'> & Parameters<typeof isOpenRecruitment>[0],
   events: { amount: Numish; status?: string | null }[],
   resolvedName?: string | null,
-): number => (isOpenRecruitment(t, resolvedName) ? 0 : ungeneratedRemainderAgorot(t, events))
+): number => {
+  // Repair 76: the deal's "על העץ" events are not billing — they do not reduce the remainder either
+  const real = events.filter((e) => !isTreeEvent(e as RecruitmentEvent, t, resolvedName))
+  return isOpenRecruitment(t, resolvedName, real as RecruitmentEvent[]) ? 0 : ungeneratedRemainderAgorot(t, real)
+}

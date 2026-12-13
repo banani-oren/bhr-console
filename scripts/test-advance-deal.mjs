@@ -89,8 +89,12 @@ const ex = (i, amount, status = 'pending', o = {}) => ({ id: 'e' + i, transactio
 const oren = [ex(1, 0, 'to_bill'), ex(2, 0)]
 const prev = M.previewSaveOutcome(oren, M.buildDealEvents(input({ existingEvents: oren })).events)
 check('Oren\'s deal: the ₪0 30% row becomes the ₪5,000 advance, the 70% row is removed', prev.map((r) => [r.event_index, r.kind, r.amount, r.advance]), [[1, 'update', 5000, true], [2, 'remove', 0, false]])
+// Repair 76 (Oren 2026-12-13): a start date WITHOUT a candidate creates no placement events (this exact typing brought
+// the 30% ₪14,700 / 70% ₪34,300 back on contguard VP marketing) — only the advance survives the save.
 const typed = M.previewSaveOutcome(oren, M.buildDealEvents(input({ existingEvents: oren, workStartDate: '2026-12-10', warrantyEndDate: '2027-01-24' })).events)
-check('typing a salary with a start date re-amounts the rows live', typed.map((r) => [r.event_index, r.kind, r.amount]), [[1, 'update', 5000], [2, 'update', 14700], [3, 'add', 34300]])
+check('typing a start date with NO candidate → only the advance (Repair 76)', typed.map((r) => [r.event_index, r.kind, r.amount]), [[1, 'update', 5000], [2, 'remove', 0]])
+const typedCand = M.previewSaveOutcome(oren, M.buildDealEvents(input({ existingEvents: oren, workStartDate: '2026-12-10', warrantyEndDate: '2027-01-24', custom: { salary: 45000, commission_percent: 120, candidate_name: 'מועמד', position_number: '1639' } })).events)
+check('typing a salary with a start date + candidate re-amounts the rows live', typedCand.map((r) => [r.event_index, r.kind, r.amount]), [[1, 'update', 5000], [2, 'update', 14700], [3, 'add', 34300]])
 const billed = [ex(1, 5000, 'billed', { invoice_number: '10181', advance_applied: 5000 })]
 const keep = M.previewSaveOutcome(billed, M.buildDealEvents(input({ existingEvents: billed })).events)
 check('a billed advance is kept, never duplicated', keep.map((r) => [r.event_index, r.kind, r.amount]), [[1, 'keep', 5000]])

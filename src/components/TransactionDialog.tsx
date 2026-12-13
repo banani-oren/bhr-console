@@ -51,7 +51,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Card } from '@/components/ui/card'
-import { computeHoursInvoiceAmount, isGiyusName, sumEventInvoice, toAgorot } from '@/lib/finance'
+import { computeHoursInvoiceAmount, dealHasCandidate, isGiyusName, sumEventInvoice, toAgorot } from '@/lib/finance'
 import { advanceCustomFields, buildDealEvents, dealAdvanceOverride, effectiveDealAdvance, feePreview, previewSaveOutcome, type PreviewRow } from '@/lib/dealEvents'
 import { HOURS_SERVICE_NAME, hoursCloseFields, isHoursServiceName } from '@/lib/hoursService'
 import { Badge } from '@/components/ui/badge'
@@ -76,6 +76,10 @@ const MIRRORED_KEYS = new Set([
   'commission_amount',
   'service_lead',
 ])
+
+// Repair 76 (Oren 2026-12-13): no candidate → no placement events.
+const NO_CANDIDATE_HINT = 'יוזנו כשיש מועמד — תחילת העבודה על המשרה = תאריך פתיחה'
+const NO_CANDIDATE_EVENTS = 'אין מועמד בעסקה — לעסקת גיוס ללא מועמד יש רק אירוע מקדמה; היתרה על העץ עד האיוש'
 
 // Fields managed by Section 2 ("תאריכים") — skip in renderField to avoid duplicates.
 // sign_date is a legacy custom field on placement service types that mapped to close_date.
@@ -679,9 +683,11 @@ export default function TransactionDialog({
       console.error('TransactionDialog save error:', err)
       const isAbort = err instanceof DOMException && err.name === 'AbortError'
       const isTimeout = isAbort && err.message === 'timeout'
+      const rawMsg = String((err as { message?: unknown } | null)?.message ?? '')
       setSaveError(
         isTimeout
           ? 'השמירה לא הושלמה — פג זמן. בדוק חיבור לאינטרנט ונסה שנית.'
+          : rawMsg.includes('placement_event_needs_candidate') ? NO_CANDIDATE_EVENTS // Repair 76: the DB guard
           : err instanceof Error ? err.message : 'שגיאה',
       )
       setSaveStatus('error')
@@ -705,6 +711,9 @@ export default function TransactionDialog({
 
   const isGiyus = isGiyusName(state.service_type_name)
   const isHadracha = state.service_type_name === 'הדרכה'
+  // Repair 76 (D3): a גיוס deal without a candidate (name OR number) has no candidate start, no warranty and no
+  // placement events — only its advance; the remainder is "על העץ" until a candidate is entered.
+  const noCandidate = isGiyus && state.kind === 'service' && !dealHasCandidate({ custom_fields: state.custom })
 
   // Repair 74 (D4) — live amounts: the fee and the billing events a save WOULD produce, recomputed on every change of
   // salary / commission / advance / dates, before save. Same engine + inputs as handleSave (buildDealEvents); the
@@ -1156,6 +1165,9 @@ export default function TransactionDialog({
                   <div className="space-y-1.5">
                     <Label>תאריך התחלת עבודה</Label>
                     <DateInput
+                      data-testid="work-start-input"
+                      disabled={noCandidate}
+                      title={noCandidate ? NO_CANDIDATE_HINT : undefined}
                       value={state.work_start_date ?? ''}
                       onChange={(e) => setState((s) => ({
                         ...s,
@@ -1164,8 +1176,9 @@ export default function TransactionDialog({
                         warranty_end_date: e.target.value ? s.warranty_end_date : null,
                       }))}
                     />
-                    {!isRecruiterView && <p className="text-[11px] text-muted-foreground">בעת שמירה — נוצרים אירועי חיוב לפי פיצול התשלום של הלקוח.</p>}
-                    {isGiyus && <p className="text-[11px] text-muted-foreground" data-testid="start-date-hint">תאריך שבו המועמד מתחיל לעבוד — לעסקת מקדמה לפני איוש השאירו ריק; תחילת העבודה על המשרה = תאריך פתיחה</p>}
+                    {!isRecruiterView && !noCandidate && <p className="text-[11px] text-muted-foreground">בעת שמירה — נוצרים אירועי חיוב לפי פיצול התשלום של הלקוח.</p>}
+                    {noCandidate && <p className="text-[11px] text-amber-700" data-testid="no-candidate-hint">{NO_CANDIDATE_HINT}</p>}
+                    {isGiyus && !noCandidate && <p className="text-[11px] text-muted-foreground" data-testid="start-date-hint">תאריך שבו המועמד מתחיל לעבוד — לעסקת מקדמה לפני איוש השאירו ריק; תחילת העבודה על המשרה = תאריך פתיחה</p>}
                   </div>
                   <div className="space-y-1.5">
                     <Label>תאריך סיום עבודה</Label>
@@ -1186,13 +1199,17 @@ export default function TransactionDialog({
                             setState((s) => ({ ...s, warranty_end_date: addDays(state.work_start_date!, days) }))
                           }
                         }}
-                        className="text-purple-500 hover:text-purple-700"
+                        className="text-purple-500 hover:text-purple-700 disabled:opacity-40"
                         title="חשב מחדש מתחילת עבודה + תקופת אחריות"
+                        disabled={noCandidate}
                       >
                         <RefreshCw className="h-3 w-3" />
                       </button>
                     </Label>
                     <DateInput
+                      data-testid="warranty-end-input"
+                      disabled={noCandidate}
+                      title={noCandidate ? NO_CANDIDATE_HINT : undefined}
                       value={state.warranty_end_date ?? ''}
                       onChange={(e) => setState((s) => ({ ...s, warranty_end_date: e.target.value || null }))}
                     />
@@ -1325,6 +1342,7 @@ export default function TransactionDialog({
                 placementDate={placement.status === 'not_completed' ? placement.date : null}
                 serviceName={selectedServiceType?.name ?? null}
                 preview={previewRows}
+                noCandidate={noCandidate}
               />
             </>
           )}
@@ -1335,6 +1353,12 @@ export default function TransactionDialog({
             </p>
           )}
           {!editing && !isRecruiterView && previewRows && <PreviewAddedRows rows={previewRows} />}
+          {/* Repair 76 (D3): the remainder of an unfilled position — read-only, never an event */}
+          {!isRecruiterView && noCandidate && fee && fee.remainder != null && fee.remainder > 0 && (
+            <p className="text-xs font-medium text-emerald-800 rounded-md bg-emerald-50 px-3 py-2" data-testid="tree-remainder">
+              יתרה על העץ: {fmt(fee.remainder)} — תחויב באיוש
+            </p>
+          )}
         </div>
 
         <DialogFooter className="flex flex-col gap-2">
@@ -1373,6 +1397,7 @@ function BillingEventsPanel({
   placementDate,
   serviceName,
   preview = null,
+  noCandidate = false,
 }: {
   events: BillingEvent[]
   approved: boolean
@@ -1385,6 +1410,8 @@ function BillingEventsPanel({
   serviceName: string | null
   /** Repair 74 (D4): what the next save does to each row (live, before save); null = the save leaves events alone. */
   preview?: PreviewRow[] | null
+  /** Repair 76: גיוס deal without a candidate — no placement event can be added or generated */
+  noCandidate?: boolean
 }) {
   const { profile } = useAuth()
   // Billing-event management is the back-office function: both admin and
@@ -1417,7 +1444,8 @@ function BillingEventsPanel({
               transaction={transaction}
               selectedClient={selectedClient}
               onGenerated={onChange}
-              blocked={!!placementDate}
+              blocked={!!placementDate || noCandidate}
+              blockedReason={noCandidate ? NO_CANDIDATE_EVENTS : undefined}
             />
           )}
         </div>
@@ -1455,6 +1483,7 @@ function BillingEventsPanel({
             nextEventIndex={nextEventIndex}
             transactionApproved={approved}
             onAdded={onChange}
+            blockedReason={noCandidate ? NO_CANDIDATE_EVENTS : null}
           />
         </div>
       )}
@@ -1485,11 +1514,14 @@ function AddBillingEventButton({
   nextEventIndex,
   transactionApproved,
   onAdded,
+  blockedReason = null,
 }: {
   transactionId: string
   nextEventIndex: number
   transactionApproved: boolean
   onAdded: () => void
+  /** Repair 76: set when the deal may not get a new event (גיוס without a candidate) */
+  blockedReason?: string | null
 }) {
   const [open, setOpen] = useState(false)
   const [amount, setAmount] = useState('')
@@ -1505,6 +1537,9 @@ function AddBillingEventButton({
         variant="outline"
         className="text-purple-700 border-purple-300"
         onClick={() => setOpen(true)}
+        disabled={!!blockedReason}
+        title={blockedReason ?? undefined}
+        data-testid="add-event-btn"
       >
         + הוסף אירוע
       </Button>
@@ -1546,7 +1581,9 @@ function AddBillingEventButton({
       onAdded()
     } catch (err) {
       const isTimeout = err instanceof DOMException && err.name === 'AbortError'
-      setError(isTimeout ? 'פג זמן — נסה שנית' : 'שגיאה בהוספת האירוע')
+      setError(isTimeout ? 'פג זמן — נסה שנית'
+        : String((err as { message?: unknown } | null)?.message ?? '').includes('placement_event_needs_candidate') ? NO_CANDIDATE_EVENTS
+        : 'שגיאה בהוספת האירוע')
     } finally {
       clearTimeout(timer)
       setSaving(false)
@@ -1603,12 +1640,15 @@ function GenerateBillingEventsButton({
   selectedClient,
   onGenerated,
   blocked = false,
+  blockedReason,
 }: {
   transaction: Transaction
   selectedClient: Client | null
   onGenerated: () => void
   /** Repair 40 / D6: placement is לא הושלמה — no auto-generated events. */
   blocked?: boolean
+  /** Repair 76: the tooltip when blocked for another reason than לא הושלמה */
+  blockedReason?: string
 }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1683,7 +1723,7 @@ function GenerateBillingEventsButton({
         variant="outline"
         className="text-purple-700 border-purple-300"
         disabled={loading || blocked}
-        title={blocked ? 'ההשמה לא הושלמה — לא נוצרים אירועי חיוב אוטומטית' : undefined}
+        title={blocked ? blockedReason ?? 'ההשמה לא הושלמה — לא נוצרים אירועי חיוב אוטומטית' : undefined}
         onClick={handleGenerate}
       >
         {loading ? 'יוצר...' : 'צור אירועי חיוב'}

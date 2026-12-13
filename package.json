@@ -24,7 +24,8 @@
     "test:note-checks": "node scripts/test-note-checks.mjs",
     "test:paperless-feedback": "node scripts/test-paperless-feedback.mjs",
     "test:advance-deal": "node scripts/test-advance-deal.mjs",
-    "test:client-recipients": "node scripts/test-client-recipients.mjs"
+    "test:client-recipients": "node scripts/test-client-recipients.mjs",
+    "test:no-candidate": "node scripts/test-no-candidate.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

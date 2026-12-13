@@ -94,8 +94,8 @@ export const useCfSources = () => useQuery({
     // Repair 63: + invoice_sent / invoice_send_date (insights), service type + close date (average per placement)
     // Repair 66: + hours deals' kind / period, client hourly_rate, and every hours row not linked to a deal (unbilled hours)
     const [ev, tx, cl, st, hr] = await Promise.all([
-      supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date'),
-      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date, kind, period_start, period_end'),
+      supabase.from('billing_events').select('id, transaction_id, amount, status, description, invoice_number, invoice_date, due_date, billing_date, payment_date, invoice_sent, invoice_send_date, advance_applied, paperless_issue_status'),
+      supabase.from('transactions').select('id, client_id, client_name, net_invoice_amount, placement_status, needs_approval, approved_at, position_name, candidate_name, service_type, service_type_id, close_date, work_start_date, kind, period_start, period_end, custom_fields'),
       supabase.from('clients').select('id, name, payment_terms, hourly_rate'),
       supabase.from('service_types').select('id, name'),
       supabase.from('hours_log').select('client_id, client_name, hours, month, year').is('billed_transaction_id', null),

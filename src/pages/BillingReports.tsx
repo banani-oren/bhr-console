@@ -287,7 +287,7 @@ export default function BillingReports() {
   const { data: deals = [], refetch: refetchDeals, isLoading: dealsLoading, isError: dealsError } = useQuery<DealWithEvents[]>({
     queryKey: ['billing_reports_deals', clientId, serviceTypeFilter],
     queryFn: async () => {
-      let q = supabase.from('transactions').select('*, billing_events(amount, status, advance_applied)')
+      let q = supabase.from('transactions').select('*, billing_events(amount, status, advance_applied, description, invoice_number, paperless_issue_status)')
       if (clientId) q = q.eq('client_id', clientId)
       if (serviceTypeFilter !== 'all') q = q.eq('service_type', serviceTypeFilter)
       const { data, error } = await q
@@ -334,7 +334,7 @@ export default function BillingReports() {
     try {
       const { data, error } = await supabase
         .from('transactions')
-        .select('*, billing_events(amount, status)')
+        .select('*, billing_events(amount, status, advance_applied, description, invoice_number, paperless_issue_status)')
         .eq('id', event.transaction_id)
         .abortSignal(controller.signal)
         .maybeSingle()

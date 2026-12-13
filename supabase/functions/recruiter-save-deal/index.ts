@@ -48,7 +48,7 @@ Deno.serve(async (req) => {
     if (id) {
       const { data } = await admin
         .from('transactions')
-        .select('service_lead, custom_fields, supplier_percent, approved_at, needs_approval, placement_status')
+        .select('service_lead, custom_fields, candidate_name, supplier_percent, approved_at, needs_approval, placement_status')
         .eq('id', id)
         .maybeSingle()
       existing = data
@@ -108,7 +108,8 @@ Deno.serve(async (req) => {
       serviceTypeName: String(payload.service_type ?? ''),
       entryDate: String(payload.entry_date ?? ''),
       workStartDate: (payload.work_start_date as string | null) || null,
-      custom: incomingCustom,
+      // Repair 76: the candidate rule (no candidate → no placement events) reads the column too
+      custom: { ...incomingCustom, candidate_name: incomingCustom.candidate_name ?? payload.candidate_name ?? existing?.candidate_name ?? null },
       supplierPercent: (existing?.supplier_percent as number | null) ?? null,
       clientName: String(payload.client_name ?? ''),
       periodStart: (payload.period_start as string | null) ?? null,

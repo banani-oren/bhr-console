@@ -32,7 +32,7 @@
 //    card's settlement date the same way; a tax line that falls on an imported settlement carrying a tax row is inside its
 //    actual total (never twice). Without `tax_card_ref` the output is byte-identical to Repair 68.
 import { calculateTaxInvoiceDate, isPlannedNotBilledBy, parsePaymentTermSpec } from '@/lib/billingEvents'
-import { isFallenDeal, isOpenRecruitment, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
+import { isFallenDeal, isOpenRecruitment, isTreeEvent, toAgorot, ungeneratedRemainderAgorot } from '@/lib/finance'
 import { buildBonusLedger, normalizeLead, type BonusEvent } from '@/lib/bonus'
 import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
 import type { BonusTier } from '@/lib/types'
@@ -118,6 +118,9 @@ export type CfEvent = {
   /** Repair 63 (insights only): the Repair 36 send state */
   invoice_sent?: boolean | null
   invoice_send_date?: string | null
+  /** Repair 76: advance vs placement event (isTreeEvent) */
+  advance_applied?: number | string | null
+  paperless_issue_status?: string | null
 }
 export type CfDeal = {
   id: string
@@ -135,6 +138,8 @@ export type CfDeal = {
   close_date?: string | null
   /** Repair 65: isOpenRecruitment (a placement is filled once a candidate or a start date exists) */
   work_start_date?: string | null
+  /** Repair 76: candidate_number (dealHasCandidate) */
+  custom_fields?: Record<string, unknown> | null
   /** Repair 66: an hours deal (kind 'time_period') covers its period → those hours are billed (hoursForecast.ts) */
   kind?: string | null
   period_start?: string | null
@@ -419,7 +424,7 @@ export const cardRowMatches = (row: { description: string; amount: number }, pat
   row.description.toLowerCase().includes(pattern.toLowerCase()) && Math.abs(row.amount - amount) <= Math.max(500, Math.round(amount * 0.3))
 
 export function buildCashflow(input: CfInput): CfResult {
-  const { today, settings, events, deals, clients, bonuses } = input
+  const { today, settings, deals, clients, bonuses } = input
   const horizon = input.horizon ?? 12
   const vat = settings.vat_rate_bp
   const ym0 = today.slice(0, 7)
@@ -439,6 +444,12 @@ export function buildCashflow(input: CfInput): CfResult {
   // ── inflows ──
   const invoicedAll: CfLine[] = [], overdueAll: CfLine[] = [], plannedAll: CfLine[] = [], unplaced: CfLine[] = [], pipeline: CfLine[] = []
   const serviceName = (d: CfDeal) => (d.service_type_id ? input.serviceNames?.[d.service_type_id] ?? null : null)
+  // Repair 76 (D4): a not-invoiced placement event of a גיוס deal with no candidate is "על העץ" — it is not a receivable
+  // nor a forecast; its amount stays in the deal's remainder ("בתהליך גיוס"). Dropped before anything is computed.
+  const events = input.events.filter((e) => {
+    const d = dealById.get(e.transaction_id)
+    return !(d && isTreeEvent(e, d, serviceName(d)))
+  })
   const evLine = (e: CfEvent, kind: CfLineKind, date: string, extra: Partial<CfLine> = {}): CfLine => {
     const d = dealById.get(e.transaction_id)
     const net = toAgorot(e.amount)
@@ -489,7 +500,7 @@ export function buildCashflow(input: CfInput): CfResult {
     if (!approved(d)) continue
     const rem = ungeneratedRemainderAgorot(d, eventsByDeal.get(d.id) ?? [])
     if (rem <= 0) continue
-    if (isOpenRecruitment(d, serviceName(d))) {
+    if (isOpenRecruitment(d, serviceName(d), eventsByDeal.get(d.id) ?? [])) {
       // Repair 65 (Oren 2026-12-12): "על העץ" — comes in only when the placement is filled; listed apart, never summed
       pipeline.push({
         id: `pipe:${d.id}`, kind: 'pipeline', date: today, amount: grossOf(rem, vat), net: rem, label: d.client_name,
