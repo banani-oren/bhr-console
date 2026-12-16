@@ -26,6 +26,7 @@
     "test:advance-deal": "node scripts/test-advance-deal.mjs",
     "test:client-recipients": "node scripts/test-client-recipients.mjs",
     "test:no-candidate": "node scripts/test-no-candidate.mjs",
+    "test:pnl": "node scripts/test-pnl.mjs",
     "test:tax-rows": "node scripts/test-tax-rows.mjs"
   },
   "dependencies": {

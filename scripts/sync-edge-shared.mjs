@@ -33,6 +33,8 @@ const targets = {
   'invoice-mail-search': ['expenseMatch', 'invoiceMail', 'movementEvidence', 'paperlessFeedback'], // Repair 73: attachment classifier + Paperless notifications // Repair 71: owner withdrawals (B1) are not "missing" in the mails either
   // Repair 72: the note check runs the SAME verification as the unit tests + the SAME matcher as the tab
   'recon-note-check': ['expenseMatch', 'movementEvidence', 'noteChecks'],
+  // Repair 78: עידית's P&L parser + the Paperless income mapping (the SAME code as the unit tests)
+  'pnl-sync': ['pdfItems', 'iditPnl', 'pnlIncome'],
 }
 
 const rewrite = (src) =>
@@ -71,6 +73,8 @@ const sharedTargets = {
   'paperless-expenses': ['paperless'],
   // Repair 70
   'invoice-mail-search': ['tokenCrypto', 'msGraph', 'msMail'],
+  // Repair 78
+  'pnl-sync': ['tokenCrypto', 'msGraph', 'msMail', 'paperless'],
 }
 for (const [fn, mods] of Object.entries(sharedTargets)) {
   const dir = resolve(fns, fn, 'lib')
