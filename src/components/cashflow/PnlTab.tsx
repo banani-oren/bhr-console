@@ -196,6 +196,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
           {lastSync('income') && <span>הכנסות מפייפרלס: {dmyTime(lastSync('income')!.started_at)}{lastSync('income')!.status === 'error' ? ' (נכשל)' : ''}</span>}
           {lastSync('idit') && <span>בדיקת דואר אחרונה: {dmyTime(lastSync('idit')!.started_at)}</span>}
           <span>הסכומים לפני מע"מ, ₪</span>
+          {compare && <span className="inline-flex items-center gap-1" data-testid="pnl-legend"><span className="rounded bg-amber-200/70 px-1 text-amber-900">1,234</span> = הסכום אצל עידית, כשיש פער מעל ₪50 או 5%</span>}
         </div>
         {latestBad && (
           <p className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="pnl-idit-bad">
@@ -233,8 +234,8 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
             <table className="w-max min-w-full border-separate border-spacing-0 text-sm" data-testid="pnl-table">
               <thead className="sticky top-0 z-20 bg-muted">
                 <tr>
-                  <th className="sticky right-0 z-30 min-w-56 bg-muted px-2 py-2 text-right font-semibold">חשבון</th>
-                  {MONTH_SHORT.map((m, i) => <th key={m} className={cn('px-1.5 py-2 text-left font-semibold', i === selMonth && 'bg-purple-100')}>{m}</th>)}
+                  <th className="sticky right-0 z-30 w-48 min-w-48 bg-muted px-2 py-2 text-right font-semibold">חשבון</th>
+                  {MONTH_SHORT.map((m, i) => <th key={m} className={cn('px-1 py-2 text-left font-semibold', i === selMonth && 'bg-purple-100')}>{m}</th>)}
                   <th className="px-2 py-2 text-left font-semibold">סה"כ</th>
                 </tr>
               </thead>
@@ -254,7 +255,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
                       </tr>
                       {open && s.rows.map((r) => (
                         <tr key={r.account} className="hover:bg-muted/40" data-testid="pnl-row" data-account={r.account}>
-                          <td className="sticky right-0 z-10 bg-background px-2 py-1 ps-6">
+                          <td className="sticky right-0 z-10 w-48 min-w-48 max-w-48 bg-background px-2 py-1 ps-5 text-[13px] leading-snug">
                             <span className={cn(!r.inConsole && 'text-muted-foreground')}>{r.account}</span>
                             {r.estimated && <span className="ms-1 rounded bg-sky-100 px-1 text-[11px] text-sky-900" title={ESTIMATED_LABEL} data-testid="pnl-estimated">משוער</span>}
                             {compare && !r.inIdit && <span className="ms-1 text-[11px] text-muted-foreground">(אין אצל עידית)</span>}
@@ -295,11 +296,11 @@ function NumCell({ c, compare, sel, bold, muted, net, onClick }: { c: CmpCell; c
   const inner = (
     <>
       <span className={cn('tabular-nums', c.console < 0 && 'text-red-700')} dir="ltr">{fmtNum(c.console)}</span>
-      {flagged && <span className="block text-[10.5px] font-normal leading-tight text-amber-800 tabular-nums" data-testid="pnl-idit-badge" dir="ltr">עידית {fmtNum(c.idit ?? 0)}</span>}
+      {flagged && <span className="mt-0.5 mr-auto block w-fit rounded bg-amber-200/70 px-1 text-[10.5px] font-normal leading-tight text-amber-900 tabular-nums" title={`אצל עידית: ${fmtNum(c.idit ?? 0)}`} data-testid="pnl-idit-badge" dir="ltr">{fmtNum(c.idit ?? 0)}</span>}
     </>
   )
   return (
-    <td className={cn('px-1.5 py-1 text-left align-top', bold && 'font-semibold', muted && 'bg-muted/30', net && 'bg-purple-50', sel && 'bg-purple-50/70', flagged && 'bg-amber-100/70')}
+    <td className={cn('px-1 py-1 text-left align-top text-[13px]', bold && 'font-semibold', muted && 'bg-muted/30', net && 'bg-purple-50', sel && 'bg-purple-50/70', flagged && 'bg-amber-100/70')}
       data-testid="pnl-cell" data-flagged={flagged ? '1' : '0'}>
       {onClick ? <button type="button" className="w-full cursor-pointer text-left hover:underline" onClick={onClick}>{inner}</button> : inner}
     </td>
