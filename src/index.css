@@ -135,3 +135,23 @@
     @apply font-sans;
   }
 }
+
+/* Repair 79: native iOS date/time inputs on /m — never wider than their grid column.
+   iOS Safari gives <input type=date|time> an intrinsic width and centres the value;
+   appearance:none + min-width:0 lets the column decide, 16px text prevents the focus zoom. */
+.m-native-dt {
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  font-size: 16px;
+}
+.m-native-dt::-webkit-date-and-time-value {
+  text-align: left;
+  min-width: 0;
+  margin: 0;
+}
+.m-native-dt::-webkit-datetime-edit {
+  min-width: 0;
+}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { DateInput } from '@/components/ui/date-input'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, WifiOff, RefreshCw, ChevronRight, ChevronLeft, Pencil, Trash2 } from 'lucide-react'
+import { Plus, WifiOff, RefreshCw, ChevronRight, ChevronLeft, Pencil, Trash2, X } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import type { Client, HoursLog as HoursLogType } from '@/lib/types'
@@ -12,8 +12,8 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import {
   Sheet,
+  SheetClose,
   SheetContent,
-  SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
 import ClientPicker from '@/components/ClientPicker'
@@ -33,6 +33,23 @@ function computeHours(start: string, end: string): number | null {
   const mins = eh * 60 + em - (sh * 60 + sm)
   if (mins <= 0) return null
   return Math.round((mins / 60) * 100) / 100
+}
+
+// Repair 79: a mobile save can hang BEFORE fetch starts (supabase-js waits for the auth session lock,
+// which the AbortSignal cannot interrupt). Race the whole write against a hard 10 s limit so the
+// button never stays on "שומר..." — the form keeps every value and shows a Hebrew error.
+const SAVE_TIMEOUT_MS = 10000
+const SAVE_TIMEOUT_MSG = 'פג זמן השמירה (10 שניות). הפרטים נשמרו בטופס — בדוק/י את החיבור ונסה/י שוב.'
+class SaveTimeoutError extends Error {}
+function raceTimeout<T>(p: PromiseLike<T>, controller: AbortController): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(new DOMException('timeout', 'AbortError'))
+      reject(new SaveTimeoutError(SAVE_TIMEOUT_MSG))
+    }, SAVE_TIMEOUT_MS)
+  })
+  return Promise.race([Promise.resolve(p), limit]).finally(() => clearTimeout(timer))
 }
 
 function today(): string {
@@ -187,21 +204,18 @@ export default function MobileHours() {
         return
       }
       const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(new DOMException('timeout', 'AbortError')), 10000)
-      try {
-        if (editingId) {
-          const { error: updErr } = await supabase
-            .from('hours_log')
-            .update(payload)
-            .eq('id', editingId)
-            .abortSignal(controller.signal)
-          if (updErr) throw updErr
-        } else {
-          const { error: insErr } = await supabase.from('hours_log').insert(payload).abortSignal(controller.signal)
-          if (insErr) throw insErr
-        }
-      } finally {
-        clearTimeout(timeout)
+      if (editingId) {
+        const { error: updErr } = await raceTimeout(
+          supabase.from('hours_log').update(payload).eq('id', editingId).abortSignal(controller.signal),
+          controller,
+        )
+        if (updErr) throw updErr
+      } else {
+        const { error: insErr } = await raceTimeout(
+          supabase.from('hours_log').insert(payload).abortSignal(controller.signal),
+          controller,
+        )
+        if (insErr) throw insErr
       }
       queryClient.invalidateQueries({ queryKey: ['m-hours_log'] })
       queryClient.invalidateQueries({ queryKey: ['hours_log'] })
@@ -216,7 +230,9 @@ export default function MobileHours() {
         return
       }
       console.error('mobile hours save error:', err)
-      setError(err instanceof Error ? err.message : 'שגיאה')
+      const isTimeout = err instanceof SaveTimeoutError || (err instanceof DOMException && err.name === 'AbortError')
+      const msg = err && typeof err === 'object' && 'message' in err ? String((err as { message: unknown }).message) : ''
+      setError(isTimeout ? SAVE_TIMEOUT_MSG : `שגיאה בשמירה${msg ? `: ${msg}` : ''}. הפרטים נשמרו בטופס — נסה/י שוב.`)
     } finally {
       setSaving(false)
     }
@@ -323,23 +339,25 @@ export default function MobileHours() {
           </Card>
         ) : (
           groups.map(([date, rows]) => (
-            <Card key={date} className="p-3 space-y-2">
-              <p className="text-xs font-medium text-purple-700">{formatWorkDateWithDay(date)}</p>
-              <div className="space-y-1">
+            // Repair 79: a plain block (not the flex/overflow-hidden Card) so iOS Safari can never stack day cards on top of each other.
+            <section key={date} data-testid="m-hours-day" className="block rounded-xl bg-card text-card-foreground ring-1 ring-foreground/10 px-3 py-2.5">
+              <p className="text-xs font-medium text-purple-700 mb-1">{formatWorkDateWithDay(date)}</p>
+              <div>
                 {rows.map((r) => {
                   const billed = !!r.billed_transaction_id
                   const expanded = expandedId === r.id
                   return (
-                    <div key={r.id} className="border-b last:border-0 py-1.5">
+                    <div key={r.id} data-testid="m-hours-row" className="border-b last:border-0 py-2">
                       <button
-                        className="w-full flex items-center justify-between text-sm text-right"
+                        type="button"
+                        className="w-full flex items-start gap-2 text-sm text-right"
                         onClick={() => setExpandedId(expanded ? null : r.id)}
                       >
-                        <div className="min-w-0">
-                          <p className="font-medium flex items-center gap-1.5">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium leading-snug [overflow-wrap:anywhere]">
                             {r.client_name}
                             {billed && (
-                              <Badge variant="outline" className="text-green-700 border-green-300 text-[9px]">
+                              <Badge variant="outline" className="ms-1.5 align-middle text-green-700 border-green-300 text-[9px]">
                                 חויב ✓
                               </Badge>
                             )}
@@ -351,12 +369,12 @@ export default function MobileHours() {
                             {!expanded && r.description ? ` · ${r.description}` : ''}
                           </p>
                         </div>
-                        <span className="text-purple-700 font-semibold text-sm shrink-0 ms-2">{r.hours} ש'</span>
+                        <span data-testid="m-hours-amount" className="text-purple-700 font-semibold text-sm shrink-0 whitespace-nowrap pt-0.5">{r.hours} ש'</span>
                       </button>
                       {expanded && (
                         <div className="mt-2 space-y-2">
                           {r.description && (
-                            <p className="text-xs text-muted-foreground bg-muted/30 rounded-md p-2">
+                            <p className="text-xs text-muted-foreground bg-muted/30 rounded-md p-2 [overflow-wrap:anywhere]">
                               {r.description}
                             </p>
                           )}
@@ -388,7 +406,7 @@ export default function MobileHours() {
                   )
                 })}
               </div>
-            </Card>
+            </section>
           ))
         )}
       </div>
@@ -426,11 +444,25 @@ export default function MobileHours() {
       </button>
 
       <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-        <SheetContent side="bottom" className="max-h-[92vh] overflow-y-auto rounded-t-2xl" dir="rtl">
-          <SheetHeader>
-            <SheetTitle>{editingId ? 'עריכת דיווח' : 'דיווח שעות'}</SheetTitle>
-          </SheetHeader>
-          <div className="py-3 space-y-3">
+        <SheetContent
+          side="bottom"
+          showCloseButton={false}
+          data-testid="m-hours-sheet"
+          className="gap-0 max-h-[calc(100dvh-env(safe-area-inset-top)-0.5rem)] overflow-y-auto overflow-x-hidden overscroll-contain rounded-t-2xl px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+          dir="rtl"
+        >
+          {/* Repair 79: title on the right, ✕ on the left (RTL flex order) — they can never overlap. */}
+          <div data-testid="m-hours-sheet-header" className="flex items-center justify-between gap-3 pt-1 pb-2">
+            <SheetTitle className="min-w-0 text-lg font-semibold">{editingId ? 'עריכת דיווח' : 'דיווח שעות'}</SheetTitle>
+            <SheetClose
+              data-testid="m-hours-sheet-close"
+              aria-label="סגור"
+              className="shrink-0 inline-flex items-center justify-center h-10 w-10 -ms-2 rounded-full text-muted-foreground hover:bg-muted active:scale-95"
+            >
+              <X className="h-5 w-5" />
+            </SheetClose>
+          </div>
+          <div className="pb-1 space-y-3 min-w-0">
             {permittedClients.length === 0 ? (
               <p className="text-sm text-muted-foreground text-center py-4">
                 אין לקוחות מורשים לדיווח שעות. פנה למנהל.
@@ -448,18 +480,19 @@ export default function MobileHours() {
                     filter={(c) => permittedClients.some((p) => p.id === c.id)}
                   />
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="space-y-1">
+                {/* Repair 79: below 420px the date gets its own full-width row, then משעה | עד שעה as two equal columns. */}
+                <div data-testid="m-hours-datetime" className="grid grid-cols-2 min-[420px]:grid-cols-3 gap-2">
+                  <div className="space-y-1 min-w-0 col-span-2 min-[420px]:col-span-1">
                     <Label className="text-xs">תאריך</Label>
-                    <DateInput value={visitDate} onChange={(e) => setVisitDate(e.target.value)} />
+                    <DateInput className="m-native-dt min-w-0 h-11 text-base md:text-base" value={visitDate} onChange={(e) => setVisitDate(e.target.value)} />
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <Label className="text-xs">משעה</Label>
-                    <Input type="time" dir="ltr" value={startTime} onChange={(e) => setStartTime(e.target.value)} />
+                    <Input type="time" dir="ltr" className="m-native-dt h-11 text-base md:text-base text-left" value={startTime} onChange={(e) => setStartTime(e.target.value)} />
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <Label className="text-xs">עד שעה</Label>
-                    <Input type="time" dir="ltr" value={endTime} onChange={(e) => setEndTime(e.target.value)} />
+                    <Input type="time" dir="ltr" className="m-native-dt h-11 text-base md:text-base text-left" value={endTime} onChange={(e) => setEndTime(e.target.value)} />
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -468,12 +501,13 @@ export default function MobileHours() {
                 <div className="space-y-1">
                   <Label className="text-xs">תיאור</Label>
                   <Input
+                    className="h-11 text-base md:text-base"
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="תיאור קצר..."
                   />
                 </div>
-                {error && <p className="text-xs text-red-600">{error}</p>}
+                {error && <p data-testid="m-hours-save-error" role="alert" className="text-sm text-red-600">{error}</p>}
                 <div className="flex gap-2">
                   <Button
                     onClick={handleSave}
