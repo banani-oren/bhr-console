@@ -149,6 +149,12 @@ export type CfDeal = {
 export type CfClient = { id: string; name: string; payment_terms: string | null; hourly_rate?: number | string | null }
 /** One employee's bonus for one WORK month (agorot); paid with the salary of the next month. */
 export type CfBonus = { employee: string; month: string; amount: number; forecast: boolean }
+/**
+ * Repair 80: עידית's payslip of work month W for the employee of a salary row ("משכורת נועה") — its net paid replaces the
+ * row's fixed amount on the salary day of W+1 (payYm); `final` (the employee left) ends the row after payYm. The payslip
+ * already includes that month's bonus → the bonus line of `bonusEmployee` paid in payYm is dropped.
+ */
+export type CfPayslip = { expenseId: string; payYm: string; workMonth: string; net: number; final: boolean; bonusEmployee: string | null }
 
 /** Repair 68: a card's settlement rule, measured from the imported files (financeMoney.cardSchedules). */
 export type CfCardSchedule = { card: string; label: string; day: number; lagDays: number }
@@ -399,6 +405,8 @@ export type CfInput = {
    * (the Repair 67 output, byte-identical).
    */
   cards?: CfCards
+  /** Repair 80: payslip overrides of salary rows (payroll.ts salaryPayslips). Absent → the Repair 79 output, byte-identical. */
+  payslips?: CfPayslip[]
 }
 
 /** Repair 65: the advance (מקדמה) state of a deal, from its own events (description contains "מקדמה"). */
@@ -573,18 +581,25 @@ export function buildCashflow(input: CfInput): CfResult {
 
   // ── expenses ──
   const exps = input.expenses.filter((e) => e.active && (input.includePrivate || e.category !== 'private'))
+  const slips = input.payslips ?? []
   const items: CfResult['items'] = []
   const expLines: CfLine[] = []
   const occFrom = addMonths(firstWorkYm, 0)
   for (const e of exps) {
     // Repair 63: a scenario split keeps the expense id on both parts → one item row (ids are unique in real data)
     if (!items.some((i) => i.itemKey === e.id)) items.push({ category: e.category, itemKey: e.id, label: e.name, reviewNote: e.review_note, expenseId: e.id })
+    const mySlips = slips.filter((x) => x.expenseId === e.id)
+    const endYm = mySlips.filter((x) => x.final).map((x) => x.payYm).sort()[0] ?? null
     for (const o of expandExpense(e, occFrom, lastYm)) {
+      const ym = o.date.slice(0, 7)
+      if (endYm && ym > endYm) continue // Repair 80: the employee's last payslip closes the row
+      const slip = mySlips.find((x) => x.payYm === ym)
       expLines.push({
-        id: `exp:${e.id}:${o.date}`, kind: 'expense', date: o.date, amount: o.amount, label: e.name,
+        id: `exp:${e.id}:${o.date}`, kind: 'expense', date: o.date, amount: slip ? slip.net : o.amount, label: e.name,
         desc: [CATEGORY_LABEL[e.category], FREQUENCY_LABEL[e.frequency], o.n ? `תשלום ${o.n} מתוך ${o.of}` : null,
-          e.includes_vat ? 'כולל מע"מ' : null].filter(Boolean).join(' · '),
-        category: e.category, itemKey: e.id, flag: e.review_note ? 'לבדיקה' : null,
+          e.includes_vat ? 'כולל מע"מ' : null,
+          slip ? `לפי תלוש ${slip.workMonth.slice(5, 7)}/${slip.workMonth.slice(0, 4)}: ${fmtAg(slip.net)} נטו לתשלום (במקום ${fmtAg(o.amount)})` : null].filter(Boolean).join(' · '),
+        category: e.category, itemKey: e.id, flag: slip ? 'לפי תלוש' : e.review_note ? 'לבדיקה' : null,
         vatIncluded: e.includes_vat,
       })
     }
@@ -635,6 +650,7 @@ export function buildCashflow(input: CfInput): CfResult {
   const bonusNames = new Set<string>()
   for (const b of bonuses) {
     const payYm = addMonths(b.month, 1)
+    if (slips.some((x) => x.bonusEmployee === b.employee && x.payYm === payYm)) continue // Repair 80: inside the payslip's net
     if (monthIdx(payYm) < monthIdx(firstWorkYm) || monthIdx(payYm) > monthIdx(lastYm)) continue
     bonusNames.add(b.employee)
     bonusLines.push({

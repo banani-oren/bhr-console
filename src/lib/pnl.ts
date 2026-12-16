@@ -12,6 +12,14 @@ export const UNMAPPED_SECTION = 'לא ממופה'
 export const PAYROLL_SECTION = 'שכר עבודה'
 export const PAYROLL_ACCOUNTS = { salary: 'שכר עבודה', related: 'נלוות לשכר עבודה', bl: 'ביטוח לאומי מעביד' } as const
 export const ESTIMATED_LABEL = 'לפי התזרים (משוער)'
+/** Repair 80: payroll months that have עידית's payslips */
+export const PAYSLIP_LABEL = 'לפי תלושי עידית'
+/** Repair 80: how the payslip numbers map to עידית's payroll lines (verified on 01–11/2026: = her report to the shekel) */
+export const PAYROLL_MAPPING: { account: string; from: string }[] = [
+  { account: 'שכר עבודה', from: 'Σ ברוטו (סה"כ תשלומים) של כל התלושים בחודש' },
+  { account: 'ביטוח לאומי מעביד', from: 'Σ "ב.לאומי מעסיק"' },
+  { account: 'נלוות לשכר עבודה', from: 'Σ "גמל מעסיק" (תגמולים + פיצויים) + קרן השתלמות מעסיק + הפרשות מעסיק אחרות' },
+]
 export const FLAG_ABS_AG = 5000 // ₪50
 export const FLAG_PCT = 0.05
 /** below ₪1 a difference is עידית's rounding to whole shekels */
@@ -24,8 +32,11 @@ export type PnlMovement = { id: string; source: string; kind: string; category: 
 export type PnlPaidEvent = { id: string; payment_date: string; amount: number; client_name: string | null; transaction_id: string | null }
 export type IditLineIn = { section: string; account: string; kind: 'line' | 'section_total' | 'net'; amounts: number[]; total: number }
 
-export type PnlItem = { kind: 'income' | 'expense' | 'movement' | 'event'; id: string; date: string; label: string; detail: string; amount: number }
-export type PnlAccount = { section: string; account: string; estimated: boolean; months: number[]; total: number; items: PnlItem[][] }
+export type PnlItem = { kind: 'income' | 'expense' | 'movement' | 'event' | 'payslip'; id: string; date: string; label: string; detail: string; amount: number }
+/** Repair 80: a current payslip (payroll_months, agorot) — employer "related" = pension + severance + study fund + other */
+export type PnlPayslip = { id: string; employee: string; work_month: string; gross: number; employerBl: number; employerRelated: number }
+/** estimated = at least one month with an amount comes from the bank estimate; payslipMonths[i] = month i from payslips */
+export type PnlAccount = { section: string; account: string; estimated: boolean; months: number[]; total: number; items: PnlItem[][]; payslipMonths?: boolean[] }
 export type PnlSection = { name: string; income: boolean; accounts: PnlAccount[]; months: number[]; total: number }
 export type PnlReport = { year: number; sections: PnlSection[]; income: number[]; expenses: number[]; net: number[]; totals: { income: number; expenses: number; net: number } }
 
@@ -77,6 +88,8 @@ export function buildConsolePnl(input: {
   movements: PnlMovement[]
   map: Map<string, string>
   iditAccounts: string[]
+  /** Repair 80: עידית's payslips — a month that has any replaces the bank estimate of the three payroll lines */
+  payslips?: PnlPayslip[]
 }): PnlReport {
   const { year } = input
   const accounts = new Map<string, PnlAccount>()
@@ -104,6 +117,8 @@ export function buildConsolePnl(input: {
   const payrollSection = input.map.get(PAYROLL_ACCOUNTS.salary) ?? PAYROLL_SECTION
   const bl = input.movements.filter(isBlMovement)
   const advance = blAdvanceAmount(bl)
+  const slipMonths = Array.from({ length: 12 }, () => false)
+  for (const p of input.payslips ?? []) { const m = monthIdx(p.work_month, year); if (m >= 0) slipMonths[m] = true }
   for (const mv of input.movements) {
     if (mv.kind !== 'spend' || mv.amount <= 0) continue
     let account: string | null = null
@@ -112,10 +127,43 @@ export function buildConsolePnl(input: {
     else if (isBlMovement(mv) && (advance === null || Math.abs(mv.amount - advance) > 5000)) account = PAYROLL_ACCOUNTS.bl
     if (!account) continue
     const m = monthIdx(shiftBack(mv.txn_date), year)
-    if (m < 0) continue
+    if (m < 0 || slipMonths[m]) continue
     add(acc(payrollSection, account, true), m, { kind: 'movement', id: mv.id, date: mv.txn_date, label: mv.description, detail: `שולם ${mv.txn_date.slice(8, 10)}/${mv.txn_date.slice(5, 7)} · ${ESTIMATED_LABEL}`, amount: mv.amount })
   }
+  // Repair 80: the payslip months — gross / employer ב"ל / employer pension etc. (עידית's own numbers)
+  for (const p of input.payslips ?? []) {
+    const m = monthIdx(p.work_month, year)
+    if (m < 0) continue
+    const mm = `${p.work_month.slice(5, 7)}/${p.work_month.slice(0, 4)}`
+    const it = (amount: number, what: string): PnlItem => ({ kind: 'payslip', id: `${p.id}:${what}`, date: p.work_month, label: p.employee, detail: `תלוש ${mm} · ${what} · ${PAYSLIP_LABEL}`, amount })
+    if (p.gross) add(acc(payrollSection, PAYROLL_ACCOUNTS.salary, true), m, it(p.gross, 'ברוטו'))
+    if (p.employerBl) add(acc(payrollSection, PAYROLL_ACCOUNTS.bl, true), m, it(p.employerBl, 'ב.לאומי מעסיק'))
+    if (p.employerRelated) add(acc(payrollSection, PAYROLL_ACCOUNTS.related, true), m, it(p.employerRelated, 'הפרשות מעסיק'))
+  }
+  if (input.payslips?.length) {
+    for (const a of accounts.values()) {
+      if (a.section !== payrollSection || !Object.values(PAYROLL_ACCOUNTS).includes(a.account as never)) continue
+      a.payslipMonths = slipMonths.slice()
+      a.estimated = a.items.some((its, i) => !slipMonths[i] && its.length > 0)
+    }
+  }
   return assemble(year, [...accounts.values()])
+}
+
+/** Repair 80: an employee × month without a payslip between her first and last payslip (= a payslip to ask עידית for) */
+export function missingPayslips(slips: Pick<PnlPayslip, 'employee' | 'work_month'>[]): { employee: string; work_month: string }[] {
+  const by = new Map<string, Set<string>>()
+  for (const s of slips) { if (!by.has(s.employee)) by.set(s.employee, new Set()); by.get(s.employee)!.add(s.work_month.slice(0, 7)) }
+  const out: { employee: string; work_month: string }[] = []
+  for (const [employee, months] of by) {
+    const sorted = [...months].sort()
+    for (let ym = sorted[0]; ym < sorted[sorted.length - 1]; ) {
+      const y = Number(ym.slice(0, 4)), mo = Number(ym.slice(5, 7))
+      ym = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`
+      if (!months.has(ym)) out.push({ employee, work_month: `${ym}-01` })
+    }
+  }
+  return out.sort((a, b) => a.work_month.localeCompare(b.work_month) || a.employee.localeCompare(b.employee, 'he'))
 }
 
 function assemble(year: number, accounts: PnlAccount[]): PnlReport {
@@ -133,10 +181,10 @@ function assemble(year: number, accounts: PnlAccount[]): PnlReport {
 }
 
 // ── compare ──
-export type ReasonKind = 'timing' | 'mapping' | 'estimated' | 'pending' | 'missing_invoice' | 'idit_missing' | 'unknown'
+export type ReasonKind = 'timing' | 'mapping' | 'estimated' | 'payslip' | 'pending' | 'missing_invoice' | 'idit_missing' | 'unknown'
 export type Reason = { kind: ReasonKind; text: string; link?: string }
 export type CmpCell = { console: number; idit: number | null; diff: number; flagged: boolean }
-export type CmpRow = { section: string; account: string; estimated: boolean; inConsole: boolean; inIdit: boolean; consoleSection: string | null; cells: CmpCell[]; total: CmpCell; items: PnlItem[][] }
+export type CmpRow = { section: string; account: string; estimated: boolean; payslipMonths?: boolean[]; inConsole: boolean; inIdit: boolean; consoleSection: string | null; cells: CmpCell[]; total: CmpCell; items: PnlItem[][] }
 export type CmpSection = { name: string; income: boolean; rows: CmpRow[]; cells: CmpCell[]; total: CmpCell }
 export type Comparison = { sections: CmpSection[]; income: CmpCell[]; expenses: CmpCell[]; net: CmpCell[]; totals: { income: CmpCell; expenses: CmpCell; net: CmpCell } }
 
@@ -162,7 +210,7 @@ export function compareWithIdit(pnl: PnlReport, idit: IditLineIn[] | null): Comp
   for (const l of iditLines) {
     const c = consoleAcc.get(l.account)
     rows.push({
-      section: l.section, account: l.account, estimated: c?.estimated ?? false, inConsole: !!c, inIdit: true, consoleSection: c?.section ?? null,
+      section: l.section, account: l.account, estimated: c?.estimated ?? false, payslipMonths: c?.payslipMonths, inConsole: !!c, inIdit: true, consoleSection: c?.section ?? null,
       cells: Array.from({ length: 12 }, (_, i) => cmpCell(c?.months[i] ?? 0, ag(l.amounts[i]))), total: cmpCell(c?.total ?? 0, ag(l.total)),
       items: c?.items ?? Array.from({ length: 12 }, () => []),
     })
@@ -170,7 +218,7 @@ export function compareWithIdit(pnl: PnlReport, idit: IditLineIn[] | null): Comp
   for (const a of consoleAcc.values()) {
     if (iditByAcc.has(a.account)) continue
     rows.push({
-      section: a.section, account: a.account, estimated: a.estimated, inConsole: true, inIdit: false, consoleSection: a.section,
+      section: a.section, account: a.account, estimated: a.estimated, payslipMonths: a.payslipMonths, inConsole: true, inIdit: false, consoleSection: a.section,
       cells: a.months.map((v) => cmpCell(v, has ? 0 : null)), total: cmpCell(a.total, has ? 0 : null), items: a.items,
     })
   }
@@ -214,6 +262,10 @@ const near = (a: number, b: number) => Math.abs(a - b) <= Math.max(FLAG_ABS_AG, 
 export function diffReasons(cmp: Comparison, row: CmpRow, m: number, ctx: ReasonCtx): Reason[] {
   const cell = row.cells[m]
   if (!cell.flagged) return []
+  // Repair 80: a payslip month is not an estimate — the difference is a payslip version (a correction עידית has not
+  // booked yet, or a reprint with other numbers)
+  const slip = !!row.payslipMonths?.[m]
+  if (slip) row = { ...row, estimated: false }
   const out: Reason[] = []
   const d = cell.diff
   // timing: the opposite difference in a neighbouring month of the same account
@@ -235,8 +287,9 @@ export function diffReasons(cmp: Comparison, row: CmpRow, m: number, ctx: Reason
   else if (!row.inIdit) out.push({ kind: 'mapping', text: 'מיפוי: החשבון לא קיים בדוח של עידית' })
   else if (!row.inConsole && !row.estimated) out.push({ kind: 'mapping', text: 'מיפוי: אין בקונסול מסמך עם התגית הזו' })
   else if (row.consoleSection && row.consoleSection !== row.section) out.push({ kind: 'mapping', text: `מיפוי: בקונסול החשבון ממופה לסעיף "${row.consoleSection}"` })
+  if (slip) out.push({ kind: 'payslip', text: `${PAYSLIP_LABEL}: הקונסול מציג את התלוש האחרון שהתקבל — כנראה תלוש מתוקן שעוד לא נרשם אצל עידית (או שהיא רשמה גרסה אחרת)` })
   if (row.estimated) out.push({ kind: 'estimated', text: `מקור משוער: ${ESTIMATED_LABEL} — סכומי ברוטו אצל עידית מתלוש השכר` })
-  if (d < 0 && !row.estimated && !isIncomeSection(row.section)) {
+  if (d < 0 && !row.estimated && !slip && !isIncomeSection(row.section)) {
     // עידית has more: a document the console does not see yet
     const ym = `${ctx.year}-${String(m + 1).padStart(2, '0')}`
     const pend = ctx.pending.filter((p) => p.date.startsWith(ym))
@@ -247,7 +300,7 @@ export function diffReasons(cmp: Comparison, row: CmpRow, m: number, ctx: Reason
     if (match) out.push({ kind: 'missing_invoice', text: `חסרה חשבונית: ${match.merchant} ${fmtShekel(match.amount)} (${match.date.slice(8, 10)}/${match.date.slice(5, 7)})`, link: `/cashflow?tab=recon&rm=${ym}` })
     else if (miss.length) out.push({ kind: 'missing_invoice', text: `חסרות חשבוניות: ${miss.length} תנועות בחודש ללא מסמך (${fmtShekel(miss.reduce((s, x) => s + x.amount, 0))})`, link: `/cashflow?tab=recon&rm=${ym}` })
   }
-  if (d > 0 && row.inIdit && !row.estimated && !out.some((r) => r.kind === 'timing' || r.kind === 'mapping')) out.push({ kind: 'idit_missing', text: 'יש בקונסול מסמך שעדיין לא נרשם אצל עידית (או נרשם בסכום אחר)' })
+  if (d > 0 && row.inIdit && !row.estimated && !slip && !out.some((r) => r.kind === 'timing' || r.kind === 'mapping')) out.push({ kind: 'idit_missing', text: 'יש בקונסול מסמך שעדיין לא נרשם אצל עידית (או נרשם בסכום אחר)' })
   if (!out.length) out.push({ kind: 'unknown', text: 'לא נמצא הסבר אוטומטי' })
   return out
 }

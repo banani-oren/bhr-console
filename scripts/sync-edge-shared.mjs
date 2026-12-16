@@ -34,7 +34,7 @@ const targets = {
   // Repair 72: the note check runs the SAME verification as the unit tests + the SAME matcher as the tab
   'recon-note-check': ['expenseMatch', 'movementEvidence', 'noteChecks'],
   // Repair 78: עידית's P&L parser + the Paperless income mapping (the SAME code as the unit tests)
-  'pnl-sync': ['pdfItems', 'iditPnl', 'pnlIncome'],
+  'pnl-sync': ['pdfItems', 'iditPnl', 'pnlIncome', 'payslip'], // Repair 80: the payslip / pension parsers
 }
 
 const rewrite = (src) =>

@@ -6,10 +6,13 @@
 //                                 idit_pnl_reports (+ lines). A message+attachment already parsed by this parser version
 //                                 is skipped. Nothing is ever sent, moved, marked read or deleted.
 //   { action: 'sync_income' }   → ONE Paperless documents.search for the tax year (READ-ONLY) → paperless_income_docs.
-//   { action: 'tick' }          → cron: load_idit, then sync_income when the last ok income run is older than 20 h.
+//   { action: 'load_payslips' } → Repair 80: עידית's payslips + pension reports (READ-ONLY, payroll.ts) → payroll_months.
+//   { action: 'tick' }          → cron: load_idit, then sync_income when the last ok income run is older than 20 h, then one
+//                                 load_payslips batch.
 import { mapIncomeDoc, INCOME_SYNC_FROM, type PaperlessIncomeDoc, type PaperlessIncomeRow } from './lib/pnlIncome.ts'
 import { parseIditPnl, PARSER_VERSION, type IditParsed } from './lib/iditPnl.ts'
 import type { PdfItem } from './lib/pdfItems.ts'
+import { loadPayslips, type PFound } from './payroll.ts'
 
 export type Found = { id: string; subject: string; fromAddress: string; receivedAt: string; hasAttachments: boolean }
 export type Att = { id: string; name: string; contentType: string; size: number }
@@ -18,6 +21,8 @@ export type Mail = {
   search(token: string, kql: string): Promise<Found[]>
   attachments(token: string, messageId: string): Promise<Att[]>
   download(token: string, messageId: string, attId: string): Promise<Uint8Array>
+  /** Repair 80: every page of a search (the payslip import reads the whole year) */
+  searchAll(token: string, kql: string): Promise<PFound[]>
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the Supabase client (Deno import) is untyped here
 type Db = { from: (t: string) => any; storage: { from: (b: string) => any } }
@@ -27,6 +32,8 @@ export type Deps = {
   search: (body: Record<string, unknown>) => Promise<{ documents?: PaperlessIncomeDoc[] }>
   errorOf: (e: unknown) => { message: string; iCode: number | null } | null
   pdfItems: (bytes: Uint8Array) => Promise<PdfItem[]>
+  /** Repair 80: runs from the operator list (payslips — pdfItems.ts pdfRuns) */
+  pdfRuns: (bytes: Uint8Array) => Promise<PdfItem[]>
   now: () => Date
   userId: string | null
   trigger: 'manual' | 'cron'
@@ -158,13 +165,20 @@ export async function handle(body: { action?: string } | null, deps: Deps): Prom
   if (action === 'status') return status(deps)
   if (action === 'load_idit') return loadIdit(deps)
   if (action === 'sync_income') return syncIncome(deps)
+  if (action === 'load_payslips') return loadPayslips(payrollDeps(deps))
   if (action === 'tick') {
     const idit = await loadIdit(deps)
     const { data } = await deps.admin.from('pnl_syncs').select('started_at').eq('kind', 'income').eq('status', 'ok').order('started_at', { ascending: false }).limit(1)
     const lastOk = (data ?? [])[0]?.started_at as string | undefined
     const due = !lastOk || deps.now().getTime() - new Date(lastOk).getTime() > 20 * 3600 * 1000
     const income = due ? await syncIncome(deps) : { status: 200, json: { ok: true, skipped: 'recent' } }
-    return { status: 200, json: { ok: true, idit: idit.json, income: income.json } }
+    const payroll = await loadPayslips(payrollDeps(deps)).catch(() => ({ status: 200, json: { ok: false, error: 'payroll' } }))
+    return { status: 200, json: { ok: true, idit: idit.json, income: income.json, payroll: payroll.json } }
   }
   return { status: 400, json: { ok: false, error: 'פעולה לא מוכרת' } }
 }
+
+export const payrollDeps = (deps: Deps) => ({
+  admin: deps.admin, token: () => deps.mail.token(), searchAll: deps.mail.searchAll, attachments: deps.mail.attachments, download: deps.mail.download,
+  pdfRuns: deps.pdfRuns, isIditPnlName, senders: IDIT_SENDERS, now: deps.now, userId: deps.userId, trigger: deps.trigger,
+})

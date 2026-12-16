@@ -12,6 +12,8 @@ import {
 import { jerusalemYearMonth } from '@/lib/finance'
 import { cardSchedules, decToAgorot, upcomingSettlements, type FinCat, type FinMov } from '@/lib/financeMoney'
 import type { Profile } from '@/lib/types'
+import { usePayrollMonths } from '@/lib/pnlData'
+import { salaryPayslips } from '@/lib/payroll'
 
 export const CF_KEYS = {
   settings: ['cashflow', 'settings'] as const,
@@ -176,8 +178,9 @@ export function usePlanBasis() {
   const profilesQ = useBonusProfiles()
   const bonusEventsQ = useBonusEvents()
   const movementsQ = useFinanceMovements() // Repair 68: card settlement rules + imported upcoming settlements
+  const payrollQ = usePayrollMonths() // Repair 80: עידית's payslips → the salary rows (a failure = the fixed rows, never blocks)
   const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ, movementsQ]
-  const loading = queries.some((q) => q.isLoading)
+  const loading = queries.some((q) => q.isLoading) || payrollQ.isLoading
   const error = queries.find((q) => q.error)?.error ?? null
   const settings = settingsQ.data ?? null
   const recoverMonths = clampRecover(settings?.recover_months ?? RECOVER_DEFAULT)
@@ -198,8 +201,10 @@ export function usePlanBasis() {
       hours: sourcesQ.data.hours,
       // Repair 68: a card-paid expense leaves the bank on its card's settlement date; imported settlements = actual totals
       cards: { schedules: cardSchedules(movementsQ.data, today), settlements: upcomingSettlements(movementsQ.data, today) },
+      // Repair 80: a salary row pays the net of עידית's payslip of the previous month (when there is one)
+      payslips: salaryPayslips(expensesQ.data, payrollQ.data ?? []),
     }
-  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, movementsQ.data])
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, movementsQ.data, payrollQ.data])
   const base = useMemo(() => (input ? buildCashflow({ ...input, horizon }) : null), [input, horizon])
   const plan = useMemo(() => (input ? requiredRevenuePlan({ ...input, horizon }, { recoverByMonth: recoverByMonth(today, recoverMonths) }) : null), [input, horizon, today, recoverMonths])
   const target = useMemo(() => (input && plan ? currentMonthTarget(input, plan, recoverMonths) : null), [input, plan, recoverMonths])

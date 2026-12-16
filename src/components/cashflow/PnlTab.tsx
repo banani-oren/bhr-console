@@ -4,7 +4,7 @@
 import { Fragment, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { ChevronDown, ChevronLeft, FileDown, Loader2, Mail, RefreshCw, Settings2 } from 'lucide-react'
+import { ChevronDown, ChevronLeft, FileDown, FileText, Loader2, Mail, RefreshCw, Settings2 } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -13,11 +13,11 @@ import { useReconData, reconErrorText } from '@/lib/expenseReconData'
 import { coveredMonths, reconcileExpenses } from '@/lib/expenseMatch'
 import { ownerTransfers } from '@/lib/movementEvidence'
 import {
-  buildCashPnl, buildConsolePnl, compareWithIdit, diffReasons, ytd, ESTIMATED_LABEL, UNMAPPED_SECTION,
+  buildCashPnl, buildConsolePnl, compareWithIdit, diffReasons, missingPayslips, ytd, ESTIMATED_LABEL, PAYROLL_MAPPING, PAYSLIP_LABEL, UNMAPPED_SECTION,
   type CmpCell, type CmpRow, type Comparison, type PnlItem, type PnlMovement, type Reason, type ReasonCtx,
 } from '@/lib/pnl'
 import { KNOWN_SECTIONS } from '@/lib/iditPnl'
-import { callPnlSync, downloadIditPdf, PNL_KEYS, saveAccountSection, usePnlData } from '@/lib/pnlData'
+import { callPnlSync, downloadIditPdf, employerRelated, loadPayslipsAll, PNL_KEYS, saveAccountSection, usePayrollMonths, usePnlData, type PayrollMonth } from '@/lib/pnlData'
 import { downloadBlob, downloadPnlPdf, MONTH_SHORT, pnlCsv, type PnlExportData, type PnlExportRow } from '@/lib/pnlExport'
 
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -43,7 +43,10 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [drill, setDrill] = useState<Drill | null>(null)
   const [mapOpen, setMapOpen] = useState(false)
-  const [busy, setBusy] = useState<null | 'idit' | 'income' | 'pdf'>(null)
+  const [busy, setBusy] = useState<null | 'idit' | 'income' | 'pdf' | 'payroll'>(null)
+  const payrollQ = usePayrollMonths() // Repair 80
+  const [slipsOpen, setSlipsOpen] = useState(false)
+  const [slipProgress, setSlipProgress] = useState(0)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const defaultMonth = year < thisYear ? 11 : year > thisYear ? 0 : Math.max(0, Number(today.slice(5, 7)) - 2)
@@ -58,6 +61,11 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
   const iditLines = data.current ? data.linesQ.data ?? null : null
   const hasIdit = !!iditLines
   const compare = view === 'accrual' && hasIdit && !compareOff
+  // Repair 80: the current payslip of every employee × month (a newer one with other numbers replaced the older)
+  const slips = useMemo(() => (payrollQ.data ?? []).filter((p) => p.is_current), [payrollQ.data])
+  const slipsYear = useMemo(() => slips.filter((p) => p.work_month.startsWith(String(year))), [slips, year])
+  const missingSlips = useMemo(() => missingPayslips(slips.map((p) => ({ employee: p.display_name, work_month: p.work_month }))).filter((x) => x.work_month.startsWith(String(year))), [slips, year])
+  const badSlips = useMemo(() => (payrollQ.data ?? []).filter((p) => p.status === 'mismatch' && p.work_month.startsWith(String(year))), [payrollQ.data, year])
 
   const pnl = useMemo(() => {
     if (!data.incomeQ.data || !recon.expensesQ.data || !data.mapQ.data || !recon.movementsQ.data) return null
@@ -67,8 +75,9 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
       expenses: recon.expensesQ.data.map((e) => ({ id: e.id, doc_date: e.doc_date, account_name: e.account_name, supplier: e.supplier, doc_number: e.doc_number, amount: e.amount_total - e.vat, removed_at: e.removed_at })),
       map: new Map(data.mapQ.data.map((r) => [r.account, r.section])),
       iditAccounts: (iditLines ?? []).filter((l) => l.kind === 'line').map((l) => l.account),
+      payslips: slipsYear.map((p) => ({ id: p.id, employee: p.display_name, work_month: p.work_month, gross: p.gross, employerBl: p.employer_bl, employerRelated: employerRelated(p) })),
     })
-  }, [view, year, data.incomeQ.data, recon.expensesQ.data, data.mapQ.data, recon.movementsQ.data, data.paidQ.data, movements, owner, iditLines])
+  }, [view, year, data.incomeQ.data, recon.expensesQ.data, data.mapQ.data, recon.movementsQ.data, data.paidQ.data, movements, owner, iditLines, slipsYear])
   const cmp: Comparison | null = useMemo(() => (pnl ? compareWithIdit(pnl, compare ? iditLines : null) : null), [pnl, compare, iditLines])
 
   const reasonCtx = useMemo<ReasonCtx | null>(() => {
@@ -85,10 +94,10 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
     }
   }, [compare, recon.movementsQ.data, recon.expensesQ.data, recon.decisionsQ.data, recon.aliasesQ.data, recon.syncsQ.data, recon.linksQ.data, recon.rulesQ.data, movements, cats, owner, year, vatBp, data.forwardsQ.data])
 
-  const loading = data.loading || recon.loading
-  const error = data.error ?? recon.error
+  const loading = data.loading || recon.loading || payrollQ.isLoading
+  const error = data.error ?? recon.error // a payslip query failure never blocks the P&L — payroll falls back to the estimate
   const yearHasData = !!cmp && cmp.sections.some((s) => s.rows.some((r) => r.total.console !== 0 || (r.total.idit ?? 0) !== 0))
-  const lastSync = (kind: 'income' | 'idit') => (data.syncsQ.data ?? []).find((s) => s.kind === kind) ?? null
+  const lastSync = (kind: 'income' | 'idit' | 'payroll') => (data.syncsQ.data ?? []).find((s) => s.kind === kind) ?? null
 
   const run = async (kind: 'idit' | 'income') => {
     setBusy(kind); setMsg(null)
@@ -101,9 +110,21 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
     setBusy(null)
   }
 
+  const runPayslips = async () => {
+    setBusy('payroll'); setMsg(null); setSlipProgress(0)
+    const r = await loadPayslipsAll(setSlipProgress)
+    if (r.ok) {
+      setMsg({ ok: true, text: r.read === 0 ? 'אין תלושים חדשים מעידית' : `נקראו ${r.read} קבצים מעידית · תלושים חדשים ${r.new}${r.replaced ? ` · תלושים מתוקנים ${r.replaced}` : ''}${r.mismatch ? ` · לא נקלטו ${r.mismatch}` : ''}` })
+      await qc.invalidateQueries({ queryKey: ['pnl'] })
+      await qc.invalidateQueries({ queryKey: ['cashflow'] })
+    } else setMsg({ ok: false, text: r.error ?? 'שגיאה' })
+    setBusy(null)
+  }
+
   const openCell = (title: string, m: number | null, row: CmpRow | null, items: PnlItem[], cell: CmpCell | null) => {
     const reasons = row && cmp && reasonCtx && m !== null && compare ? diffReasons(cmp, row, m, reasonCtx) : []
-    setDrill({ title, sub: m === null ? `${year} · כל השנה` : `${MONTH_FULL[m]} ${year}`, items, cell: compare ? cell : null, reasons, estimated: !!row?.estimated })
+    const fromSlips = !!row && m !== null && !!row.payslipMonths?.[m]
+    setDrill({ title, sub: m === null ? `${year} · כל השנה` : `${MONTH_FULL[m]} ${year}${fromSlips ? ` · ${PAYSLIP_LABEL}` : ''}`, items, cell: compare ? cell : null, reasons, estimated: !!row?.estimated && !fromSlips })
   }
 
   const exportData = (): PnlExportData | null => {
@@ -115,7 +136,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
     }
     for (const s of cmp.sections) {
       rows.push({ label: s.name, level: 'section', months: Array(12).fill(null), total: null })
-      for (const r of s.rows) push(r.account + (r.estimated ? ' (משוער)' : ''), 'account', r.cells, r.total, r.cells.some((c) => c.flagged) || r.total.flagged)
+      for (const r of s.rows) push(r.account + (r.estimated ? ' (משוער)' : r.payslipMonths?.some(Boolean) ? ` (${PAYSLIP_LABEL})` : ''), 'account', r.cells, r.total, r.cells.some((c) => c.flagged) || r.total.flagged)
       push(`סה"כ ${s.name}`, 'subtotal', s.cells, s.total, true)
     }
     push(view === 'cash' ? 'רווח תזרימי' : 'רווח (הפסד) נקי', 'net', cmp.net, cmp.totals.net, true)
@@ -176,6 +197,9 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
             <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run('income')} data-testid="pnl-sync-income">
               {busy === 'income' ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} סנכרן הכנסות מפייפרלס
             </Button>
+            <Button size="sm" variant="outline" disabled={busy !== null} onClick={runPayslips} data-testid="pnl-load-payslips">
+              {busy === 'payroll' ? <Loader2 className="size-4 animate-spin" /> : <FileText className="size-4" />} טען תלושים{busy === 'payroll' && slipProgress ? ` (${slipProgress})` : ''}
+            </Button>
             <Button size="sm" variant="outline" onClick={() => setMapOpen(true)} data-testid="pnl-map-btn"><Settings2 className="size-4" /> מיפוי חשבונות</Button>
             <Button size="sm" variant="outline" disabled={!yearHasData || busy !== null} data-testid="pnl-export-pdf"
               onClick={async () => { const d = exportData(); if (!d) return; setBusy('pdf'); try { await downloadPnlPdf(d, `${fileBase}.pdf`) } catch { setMsg({ ok: false, text: 'לא ניתן להפיק PDF' }) } setBusy(null) }}>
@@ -195,6 +219,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
           ) : <span data-testid="pnl-no-idit">אין דוח מעידית לשנת {year} — "טען דוח מעידית" מחפש אותו בתיבת הדואר</span>}
           {lastSync('income') && <span>הכנסות מפייפרלס: {dmyTime(lastSync('income')!.started_at)}{lastSync('income')!.status === 'error' ? ' (נכשל)' : ''}</span>}
           {lastSync('idit') && <span>בדיקת דואר אחרונה: {dmyTime(lastSync('idit')!.started_at)}</span>}
+          {lastSync('payroll') && <span data-testid="pnl-payroll-sync">תלושים: {dmyTime(lastSync('payroll')!.started_at)}{lastSync('payroll')!.status === 'error' ? ' (נכשל)' : ''}</span>}
           <span>הסכומים לפני מע"מ, ₪</span>
           {compare && <span className="inline-flex items-center gap-1" data-testid="pnl-legend"><span className="rounded bg-amber-200/70 px-1 text-amber-900">1,234</span> = הסכום אצל עידית, כשיש פער מעל ₪50 או 5%</span>}
         </div>
@@ -203,6 +228,17 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
             דוח עידית מ-{dmy(latestBad.as_of ?? latestBad.received_at.slice(0, 10))}: {latestBad.error ?? 'לא נקלט'}{data.current ? ` · מוצג הדוח התקין האחרון (${dmy(data.current.as_of)})` : ''}
           </p>
         )}
+        {view === 'accrual' && (slipsYear.length > 0 || badSlips.length > 0) && (
+          <div className="space-y-1 rounded-md border bg-sky-50/40 px-3 py-2 text-xs" data-testid="pnl-payroll-note">
+            <div><b>שכר עבודה {PAYSLIP_LABEL}</b> ({[...new Set(slipsYear.map((p) => p.work_month.slice(5, 7)))].sort().map((m) => Number(m)).join(', ')}/{year}); חודשים בלי תלוש — "משוער" מהבנק.
+              <button type="button" className="ms-2 cursor-pointer text-purple-700 underline" onClick={() => setSlipsOpen((o) => !o)} data-testid="pnl-slips-toggle">{slipsOpen ? 'הסתר תלושים' : 'הצג תלושים'}</button>
+            </div>
+            <div className="text-muted-foreground" data-testid="pnl-payroll-mapping">{PAYROLL_MAPPING.map((m) => `${m.account} = ${m.from}`).join(' · ')}</div>
+            {missingSlips.length > 0 && <div className="text-amber-900" data-testid="pnl-missing-slips">חסר תלוש מעידית: {missingSlips.map((x) => `${x.employee} ${x.work_month.slice(5, 7)}/${x.work_month.slice(0, 4)}`).join(' · ')}</div>}
+            {badSlips.length > 0 && <div className="text-amber-900" data-testid="pnl-bad-slips">תלושים שלא נקלטו: {badSlips.map((x) => `${x.display_name} ${x.work_month.slice(5, 7)}/${x.work_month.slice(0, 4)} — ${x.error ?? 'לא נקלט'}`).join(' · ')}</div>}
+          </div>
+        )}
+        {payrollQ.isError && view === 'accrual' && <p className="text-sm text-amber-900" data-testid="pnl-payroll-error">לא ניתן לטעון את התלושים כרגע — השכר מוצג משוער מהבנק</p>}
         {msg && <p className={cn('text-sm', msg.ok ? 'text-green-700' : 'text-destructive')} data-testid="pnl-msg">{msg.text}</p>}
         {view === 'cash' && <p className="text-xs text-muted-foreground" data-testid="pnl-cash-note">תזרימי: הכנסות שנגבו (לפני מע"מ, לפי תאריך התשלום) מול תשלומים בפועל מהבנק ומהכרטיסים העסקיים, לפי קטגוריה. לא כולל: חיובי כרטיס מרוכזים (נספרות העסקאות עצמן), העברות, החזר קרן הלוואות, חיסכון, פרטי, משיכות בעלים ותשלומי מע"מ. ללא השוואה לעידית.</p>}
       </CardContent></Card>
@@ -258,6 +294,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
                           <td className="sticky right-0 z-10 w-48 min-w-48 max-w-48 bg-background px-2 py-1 ps-5 text-[13px] leading-snug">
                             <span className={cn(!r.inConsole && 'text-muted-foreground')}>{r.account}</span>
                             {r.estimated && <span className="ms-1 rounded bg-sky-100 px-1 text-[11px] text-sky-900" title={ESTIMATED_LABEL} data-testid="pnl-estimated">משוער</span>}
+                            {r.payslipMonths?.some(Boolean) && <span className="ms-1 rounded bg-emerald-100 px-1 text-[11px] text-emerald-900" title={`${PAYSLIP_LABEL} — חודשים: ${r.payslipMonths.map((v, i) => (v ? i + 1 : null)).filter(Boolean).join(', ')}`} data-testid="pnl-payslip-badge">תלושים</span>}
                             {compare && !r.inIdit && <span className="ms-1 text-[11px] text-muted-foreground">(אין אצל עידית)</span>}
                           </td>
                           {r.cells.map((c, i) => <NumCell key={i} c={c} compare={compare} sel={i === selMonth} onClick={() => openCell(r.account, i, r, r.items[i], c)} />)}
@@ -282,6 +319,8 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
           </div>
         </CardContent></Card>
       )}
+
+      {slipsOpen && view === 'accrual' && <PayslipsTable slips={slipsYear} all={(payrollQ.data ?? []).filter((p) => p.work_month.startsWith(String(year)))} />}
 
       <DrillDialog drill={drill} onClose={() => setDrill(null)} />
       <MappingDialog open={mapOpen} onClose={() => setMapOpen(false)} rows={data.mapQ.data ?? []}
@@ -390,5 +429,34 @@ function MappingDialog({ open, onClose, rows, unmapped, onSaved }: { open: boole
         </div>
       </DialogContent>
     </Dialog>
+  )
+}
+
+// Repair 80: the payslips of the year — per month × employee: gross, net paid, employer costs (current version; a
+// replaced version is counted in "גרסאות")
+function PayslipsTable({ slips, all }: { slips: PayrollMonth[]; all: PayrollMonth[] }) {
+  const rows = [...slips].sort((a, b) => a.work_month.localeCompare(b.work_month) || a.display_name.localeCompare(b.display_name, 'he'))
+  const versions = (p: PayrollMonth) => all.filter((x) => x.employee_key === p.employee_key && x.work_month === p.work_month && x.status === 'ok').length
+  const ILS2 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS' })
+  const f = (ag: number) => ILS2.format(ag / 100)
+  return (
+    <Card><CardContent className="overflow-x-auto py-3">
+      <table className="w-full min-w-[56rem] text-sm" data-testid="pnl-slips-table">
+        <thead><tr className="border-b text-right text-muted-foreground">
+          <th className="py-1">חודש</th><th>עובד/ת</th><th className="text-left">ברוטו</th><th className="text-left">ניכויים</th><th className="text-left">נטו לתשלום</th>
+          <th className="text-left">ב"ל מעסיק</th><th className="text-left">פנסיה מעסיק</th><th className="text-left">פיצויים</th><th className="text-left">השתלמות / אחר</th><th className="text-left">עלות מעסיק</th><th>התקבל</th>
+        </tr></thead>
+        <tbody>
+          {rows.map((p) => (
+            <tr key={p.id} className="border-b last:border-0" data-testid="pnl-slip-row">
+              <td className="py-1 tabular-nums">{p.work_month.slice(5, 7)}/{p.work_month.slice(0, 4)}</td>
+              <td>{p.display_name}{p.final_payslip && <span className="ms-1 rounded bg-muted px-1 text-[11px]">תלוש אחרון</span>}{versions(p) > 1 && <span className="ms-1 text-[11px] text-muted-foreground" title="התקבל תלוש מתוקן — מוצג האחרון">({versions(p)} גרסאות)</span>}</td>
+              {[p.gross, p.deductions, p.net, p.employer_bl, p.employer_pension, p.employer_severance, p.employer_study_fund + p.employer_other, p.gross + p.employer_bl + employerRelated(p)].map((v, i) => <td key={i} className="text-left tabular-nums" dir="ltr">{f(v)}</td>)}
+              <td className="whitespace-nowrap text-xs text-muted-foreground">{new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem' }).format(new Date(p.received_at))}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </CardContent></Card>
   )
 }

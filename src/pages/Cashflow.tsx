@@ -40,6 +40,8 @@ import { cardLabel, cardSchedules, upcomingSettlements } from '@/lib/financeMone
 import WhereMoneyWent from '@/components/cashflow/WhereMoneyWent'
 import ExpenseReconTab from '@/components/cashflow/ExpenseReconTab'
 import PnlTab from '@/components/cashflow/PnlTab'
+import { usePayrollMonths } from '@/lib/pnlData'
+import { salaryPayslips } from '@/lib/payroll'
 import {
   applyScenario, breakEvenRevenue, currentMonthTarget, historicalAverages, placementAverage, planColumns, planSummary, recoverByMonth,
   requiredRevenuePlan, savingsInsights, type InsightLine,
@@ -114,8 +116,9 @@ export default function Cashflow() {
   const bonusEventsQ = useBonusEvents()
   const scenarioQ = useCfScenario()
   const movementsQ = useFinanceMovements() // Repair 68 (same query as the plan basis)
+  const payrollQ = usePayrollMonths() // Repair 80 (same query as the plan basis)
   const queries = [settingsQ, expensesQ, balancesQ, sourcesQ, profilesQ, bonusEventsQ, scenarioQ, movementsQ]
-  const loading = queries.some((q) => q.isLoading)
+  const loading = queries.some((q) => q.isLoading) || payrollQ.isLoading
   const error = queries.find((q) => q.error)?.error
 
   const [includePrivate, setIncludePrivate] = useState(true)
@@ -146,8 +149,9 @@ export default function Cashflow() {
       serviceNames: Object.fromEntries(sourcesQ.data.serviceTypes.map((t) => [t.id, t.name])), // Repair 65
       hours: sourcesQ.data.hours, // Repair 66: unbilled hours → inflow of the next month (same input as usePlanBasis)
       cards: cardsIn ?? undefined, // Repair 68: card-paid expenses leave the bank on the card's settlement date (same as usePlanBasis)
+      payslips: salaryPayslips(expensesQ.data, payrollQ.data ?? []), // Repair 80 (same as usePlanBasis)
     }
-  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned, movementsQ.data, cardsIn])
+  }, [today, ym0, settings, expensesQ.data, balancesQ.data, sourcesQ.data, profilesQ.data, bonusEventsQ.data, includePrivate, includeOverdue, includePlanned, movementsQ.data, cardsIn, payrollQ.data])
   // Repair 62: the 12-month forecast (the monthly view)
   const result = useMemo(() => (engineInput ? buildCashflow(engineInput) : null), [engineInput])
 
@@ -504,7 +508,7 @@ export default function Cashflow() {
           )}
 
           {tab === 'expenses' && expensesQ.data && (
-            <ExpensesTab expenses={expensesQ.data} today={today} onChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.expenses })}
+            <ExpensesTab expenses={expensesQ.data} today={today} payslips={payrollQ.data ?? []} onChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.expenses })}
               scenario={scnItems} onScenarioChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.scenario })}
               taxResult={basis.base ?? result} taxLoading={basis.loading || loading} settings={settings}
               onSettingsSaved={() => void qc.invalidateQueries({ queryKey: CF_KEYS.settings })} />

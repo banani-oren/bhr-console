@@ -15,9 +15,10 @@ export const PNL_KEYS = {
   syncs: ['pnl', 'syncs'] as const,
   paid: ['pnl', 'paid'] as const,
   forwards: ['pnl', 'forwards'] as const,
+  payroll: ['pnl', 'payroll'] as const, // Repair 80
 }
 export type IditReport = { id: string; tax_year: number; as_of: string | null; received_at: string; status: 'ok' | 'mismatch' | 'parse_error'; error: string | null; attachment_name: string; pdf_path: string | null }
-export type PnlSync = { kind: 'income' | 'idit'; status: 'running' | 'ok' | 'error'; started_at: string; finished_at: string | null; detail: Record<string, unknown> | null; error: string | null; trigger: string }
+export type PnlSync = { kind: 'income' | 'idit' | 'payroll'; status: 'running' | 'ok' | 'error'; started_at: string; finished_at: string | null; detail: Record<string, unknown> | null; error: string | null; trigger: string }
 
 async function pages<T>(q: (from: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>): Promise<T[]> {
   const out: T[] = []
@@ -60,6 +61,44 @@ export function usePnlData(year: number) {
     error: (([...all, linesQ].find((q) => q.error)?.error) as Error | undefined) ?? null,
     refetchAll: () => Promise.all([...all, linesQ].map((q) => q.refetch())),
   }
+}
+
+// ── Repair 80: עידית's payslips (payroll_months, admin RLS) ──
+export type PayrollMonth = {
+  id: string; employee_key: string; profile_id: string | null; employee_name: string; work_month: string; status: 'ok' | 'mismatch'; error: string | null
+  gross: number; deductions: number; net: number; employer_bl: number; employer_pension: number; employer_severance: number; employer_study_fund: number; employer_other: number
+  final_payslip: boolean; received_at: string; is_current: boolean
+  /** the console person's name when matched ("נועה פולק"), else the printed name */
+  display_name: string
+}
+const PAYROLL_COLS = 'id, employee_key, profile_id, employee_name, work_month, status, error, gross, deductions, net, employer_bl, employer_pension, employer_severance, employer_study_fund, employer_other, final_payslip, received_at, is_current, profiles(full_name)'
+type PayrollRaw = { profiles: { full_name: string | null } | { full_name: string | null }[] | null } & Omit<PayrollMonth, 'display_name' | 'gross' | 'deductions' | 'net' | 'employer_bl' | 'employer_pension' | 'employer_severance' | 'employer_study_fund' | 'employer_other'> & Record<'gross' | 'deductions' | 'net' | 'employer_bl' | 'employer_pension' | 'employer_severance' | 'employer_study_fund' | 'employer_other', string>
+/** every payslip row (current + history + mismatches), amounts in agorot */
+export async function fetchPayrollMonths(): Promise<PayrollMonth[]> {
+  return (await pages<PayrollRaw>((f) => supabase.from('payroll_months').select(PAYROLL_COLS).order('work_month').order('received_at').range(f, f + 999)))
+    .map(({ profiles, ...r }) => ({ ...r, display_name: (Array.isArray(profiles) ? profiles[0]?.full_name : profiles?.full_name) || r.employee_name, gross: toAg(r.gross), deductions: toAg(r.deductions), net: toAg(r.net), employer_bl: toAg(r.employer_bl), employer_pension: toAg(r.employer_pension), employer_severance: toAg(r.employer_severance), employer_study_fund: toAg(r.employer_study_fund), employer_other: toAg(r.employer_other) }))
+}
+export const usePayrollMonths = () => useQuery({ queryKey: PNL_KEYS.payroll, queryFn: fetchPayrollMonths })
+/** employer costs other than ב"ל = עידית's "נלוות לשכר עבודה" */
+export const employerRelated = (p: Pick<PayrollMonth, 'employer_pension' | 'employer_severance' | 'employer_study_fund' | 'employer_other'>) => p.employer_pension + p.employer_severance + p.employer_study_fund + p.employer_other
+
+/** Repair 80: "טען תלושים" — pnl-sync load_payslips, repeated while the server says `more` (≤ 25 calls; each call reads at
+ *  most 6 attachments). Never throws. */
+export async function loadPayslipsAll(onProgress?: (read: number) => void): Promise<{ ok: boolean; error?: string; read: number; new: number; replaced: number; mismatch: number; other: number }> {
+  const tot = { read: 0, new: 0, replaced: 0, mismatch: 0, other: 0 }
+  for (let k = 0; k < 25; k++) {
+    let r: { ok?: boolean; error?: string; more?: boolean } & Partial<typeof tot>
+    try {
+      const { data, error } = await supabase.functions.invoke('pnl-sync', { body: { action: 'load_payslips' } })
+      if (error || !data) return { ok: false, error: 'לא ניתן לטעון תלושים כרגע — נסה שוב בעוד רגע', ...tot }
+      r = data
+    } catch { return { ok: false, error: 'לא ניתן לטעון תלושים כרגע — נסה שוב בעוד רגע', ...tot } }
+    if (!r.ok) return { ok: false, error: r.error ?? 'שגיאה', ...tot }
+    for (const key of Object.keys(tot) as (keyof typeof tot)[]) tot[key] += Number(r[key] ?? 0)
+    onProgress?.(tot.read)
+    if (!r.more) return { ok: true, ...tot }
+  }
+  return { ok: true, ...tot }
 }
 
 /** ONE call to pnl-sync (load_idit = Graph read-only; sync_income = ONE Paperless search). Never throws. */

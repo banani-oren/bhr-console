@@ -4,7 +4,7 @@
 // Wires the real Microsoft Graph (Oren's connection, GET only), the real Paperless search (read-only) and pdfjs.
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { handle, type Att, type Mail } from './handler.ts'
-import { pdfItems, type PdfjsLike } from './lib/pdfItems.ts'
+import { pdfItems, pdfRuns, type PdfjsLike, type PdfjsOpsLike } from './lib/pdfItems.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshMailRwTokens, type MsCfg } from './lib/msGraph.ts'
 import { GRAPH, searchMessages } from './lib/msMail.ts'
@@ -49,6 +49,19 @@ function realMail(admin: any, cfg: MsCfg, encKey: string, now: () => Date): Mail
       }
     },
     search: (token, kql) => searchMessages(fetch, token, kql, 50),
+    // Repair 80: every page (@odata.nextLink) of a search — the payslip import reads the whole year. GET only.
+    async searchAll(token, kql) {
+      const out: { id: string; subject: string; fromAddress: string; receivedAt: string; hasAttachments: boolean }[] = []
+      let next: string | null = `${GRAPH}/me/messages?$search=${encodeURIComponent(`"${kql.replace(/"/g, '')}"`)}&$top=100&$select=id,subject,from,receivedDateTime,hasAttachments`
+      for (let k = 0; next && k < 10; k++) {
+        const r: Response = await fetch(next, { headers: { Authorization: `Bearer ${token}` } })
+        if (!r.ok) throw new Error(`graph_${r.status}`)
+        const j = (await r.json()) as { value?: { id: string; subject?: string; receivedDateTime?: string; hasAttachments?: boolean; from?: { emailAddress?: { address?: string } } }[]; '@odata.nextLink'?: string }
+        for (const m of j.value ?? []) out.push({ id: m.id, subject: m.subject ?? '', fromAddress: m.from?.emailAddress?.address ?? '', receivedAt: m.receivedDateTime ?? '', hasAttachments: !!m.hasAttachments })
+        next = j['@odata.nextLink'] ?? null
+      }
+      return out
+    },
     async attachments(token, messageId) {
       const r = await fetch(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size`, { headers: { Authorization: `Bearer ${token}` } })
       if (!r.ok) throw new Error(`graph_${r.status}`)
@@ -75,6 +88,7 @@ Deno.serve(async (req) => {
       search: (b: Record<string, unknown>) => paperlessPut('/api/documents/search', b),
       errorOf: (e: unknown) => (e instanceof PaperlessError ? { message: e.message, iCode: e.iCode } : null),
       pdfItems: async (bytes: Uint8Array) => pdfItems(await loadPdfjs(), bytes),
+      pdfRuns: async (bytes: Uint8Array) => pdfRuns((await loadPdfjs()) as unknown as PdfjsOpsLike, bytes), // Repair 80
     }
     const body = await req.json().catch(() => ({}))
     const cronHeader = req.headers.get('x-bhr-cron') ?? ''

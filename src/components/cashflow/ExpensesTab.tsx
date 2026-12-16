@@ -18,11 +18,14 @@ import { computedTaxRows, expenseListWithTaxes } from '@/lib/taxRows'
 import { ScenarioBar, ScenarioDialog } from '@/components/cashflow/ScenarioControls'
 import { scenarioText, type CfScenarioItem } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
+import { lastPayslipOf, type SlipIn } from '@/lib/payroll'
 
 const ym = (iso: string | null) => (iso ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '—')
 
-export default function ExpensesTab({ expenses, today, onChanged, scenario, onScenarioChanged, taxResult, taxLoading = false, settings, onSettingsSaved }: {
+export default function ExpensesTab({ expenses, today, onChanged, scenario, onScenarioChanged, taxResult, taxLoading = false, settings, onSettingsSaved, payslips = [] }: {
   expenses: CfExpense[]
+  /** Repair 80: עידית's payslips — "תלוש אחרון: ₪X נטו (MM/YYYY)" next to each salary row */
+  payslips?: SlipIn[]
   today: string
   onChanged: () => void
   /** Repair 63: the scenario draft rows */
@@ -142,6 +145,17 @@ export default function ExpensesTab({ expenses, today, onChanged, scenario, onSc
                       )}
                       {!e.active && <span className="shrink-0 rounded bg-muted px-1 text-[10px]">לא פעילה</span>}
                     </span>
+                    {(() => {
+                      const last = lastPayslipOf(e, payslips)
+                      if (!last) return null
+                      const stale = last.net !== Number(e.amount_agorot)
+                      return (
+                        <span className={cn('block text-[11px]', stale ? 'text-amber-800' : 'text-muted-foreground')} data-testid="ex-last-payslip"
+                          title={stale ? 'הסכום הקבוע שונה מהנטו בתלוש האחרון — בחודשים עם תלוש התזרים משתמש בתלוש' : undefined}>
+                          תלוש אחרון: {fmtAg(last.net)} נטו ({ym(last.workMonth)}){last.final ? ' · תלוש סופי' : ''}
+                        </span>
+                      )
+                    })()}
                   </TableCell>
                   <TableCell className="text-xs">{CATEGORY_LABEL[e.category]}</TableCell>
                   <TableCell className="text-left tabular-nums whitespace-nowrap" dir="ltr">{fmtAg(Number(e.amount_agorot))}</TableCell>
