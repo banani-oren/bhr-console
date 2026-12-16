@@ -43,11 +43,11 @@ export function ComputedTaxTableRows({ row, today, loading, settingsLink }: {
   return (
     <>
       <TableRow className="bg-sky-50/40 hover:bg-sky-50" data-testid="ex-tax-row" data-kind={row.kind} data-current={cur ? shown(cur) : ''}>
-        <TableCell className="max-w-[16rem]">
+        <TableCell className="max-w-[16rem] whitespace-normal">
           <span className="flex flex-col gap-0.5">
-            <span className="inline-flex max-w-full items-center gap-1">
+            <span className="inline-flex max-w-full flex-wrap items-center gap-1">
               <Lock className="size-3.5 shrink-0 text-sky-700" aria-label="נעול" />
-              <span className="truncate font-medium" title={row.label}>{row.label}</span>
+              <span className="font-medium" title={row.label}>{row.label}</span>
               <span className="shrink-0 cursor-help rounded border border-sky-300 bg-sky-50 px-1 text-[10px] text-sky-800" title={LOCK_TIP} data-testid="ex-tax-badge">מחושב אוטומטית</span>
             </span>
             <span className="text-[11px] leading-tight text-muted-foreground" data-testid="ex-tax-months">
@@ -62,7 +62,7 @@ export function ComputedTaxTableRows({ row, today, loading, settingsLink }: {
         <TableCell className="text-xs whitespace-nowrap">חודשי · מחושב</TableCell>
         <TableCell className="tabular-nums">{cur ? Number(cur.payDate.slice(8, 10)) : '—'}</TableCell>
         <TableCell className="text-xs">—</TableCell>
-        <TableCell className="text-xs text-muted-foreground" colSpan={2}>מההכנסה של החודש הקודם</TableCell>
+        <TableCell className="text-xs text-muted-foreground whitespace-normal" colSpan={2}>מההכנסה של החודש הקודם</TableCell>
         <TableCell className="text-left text-xs text-muted-foreground" title="לא נכלל בסיכומי ההוצאות — מחושב מההכנסה">לא בסיכום</TableCell>
         <TableCell className="text-xs text-muted-foreground">—</TableCell>
         <TableCell className="whitespace-nowrap">
@@ -74,9 +74,9 @@ export function ComputedTaxTableRows({ row, today, loading, settingsLink }: {
       </TableRow>
       {isVat && (
         <TableRow className="bg-sky-50/20 hover:bg-sky-50/60" data-testid="ex-tax-offset" data-offset={cur ? cur.inputVat : ''} data-net={cur ? cur.net : ''}>
-          <TableCell className="max-w-[16rem] pr-8 text-xs">
+          <TableCell className="max-w-[16rem] whitespace-normal pr-8 text-xs">
             <span className="text-muted-foreground">↳ </span>קיזוז מע״מ תשומות (משוער)
-            <span className="mr-1 cursor-help text-[10px] text-amber-700" title="מע״מ התשומות של הוצאות המסומנות 'כולל מע״מ'. חלק מהחשבוניות חסרות בפייפרלס — ייתכן שהקיזוז בפועל נמוך יותר.">(ייתכן שגבוה מהבפועל)</span>
+            <span className="block cursor-help text-[10px] text-amber-700" title="מע״מ התשומות של הוצאות המסומנות 'כולל מע״מ'. חלק מהחשבוניות חסרות בפייפרלס — ייתכן שהקיזוז בפועל נמוך יותר.">(ייתכן שגבוה מהבפועל)</span>
             {cur && <span className="block text-[11px] text-muted-foreground">נטו לתשלום <Money ag={cur.net} neg={cur.net < 0} className="font-medium text-foreground" /></span>}
           </TableCell>
           <TableCell className="text-xs">{CATEGORY_LABEL.taxes}</TableCell>
@@ -93,7 +93,7 @@ function TaxDrillDialog({ row, today, onClose }: { row: ComputedTaxRow | null; t
   const isVat = row?.kind === 'vat'
   return (
     <Dialog open={!!row} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent dir="rtl" className="max-h-[90dvh] overflow-y-auto sm:max-w-5xl" data-testid="ex-tax-dialog">
+      <DialogContent dir="rtl" className="max-h-[90dvh] overflow-y-auto sm:max-w-6xl" data-testid="ex-tax-dialog">
         {row && (
           <>
             <DialogHeader>
@@ -133,10 +133,10 @@ function TaxDrillDialog({ row, today, onClose }: { row: ComputedTaxRow | null; t
                       {isVat && <TableCell className="text-left"><Money ag={r.inputVat} neg={r.inputVat > 0} /></TableCell>}
                       {isVat && <TableCell className="text-left font-medium"><Money ag={r.net} neg={r.net < 0} />{r.net < 0 && <span className="mr-1 text-xs">(החזר)</span>}</TableCell>}
                       <TableCell className="tabular-nums whitespace-nowrap">{dmy(r.payDate)}{r.payDate <= today && <span className="mr-1 text-[10px]">(עבר)</span>}</TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">
+                      <TableCell className="min-w-[9rem] text-xs whitespace-normal">
                         {r.card ? <>{cardLabel(r.card)}{r.bankDate && <> · יורד מהבנק {dmy(r.bankDate)}</>}{r.inSettlement && <> · בתוך החיוב שנקלט</>}</> : 'מהבנק'}
                       </TableCell>
-                      <TableCell className="text-xs">{r.source}</TableCell>
+                      <TableCell className="min-w-[7rem] text-xs whitespace-normal">{r.source}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
