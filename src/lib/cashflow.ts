@@ -215,6 +215,32 @@ export type CfMonth = {
   /** Repair 63: hypothetical new revenue (only when CfInput.extraRevenue is given; counted in inflow and in the taxes) */
   target?: CfLine[]
 }
+/** Repair 77: one computed tax payment (מע"מ or מקדמות מס הכנסה of work month `forMonth`, paid on `payDate`). */
+export type CfTaxRow = {
+  kind: 'vat' | 'advance'
+  /** the work month the income was collected in */
+  forMonth: string
+  /** the tax day of forMonth + 1 (before any card move) */
+  payDate: string
+  /** income collected in forMonth incl. VAT / before VAT (agorot) */
+  collectedGross: number
+  before: number
+  /** vat_rate_bp / advance_tax_rate_bp */
+  rateBp: number
+  /** VAT: output VAT (18% of before) · advance: rate × before */
+  gross: number
+  /** VAT only: estimated input VAT of forMonth's "כולל מע"מ" expenses (0 for advance) */
+  inputVat: number
+  /** = the vat:/advance: line amount (gross − inputVat for VAT; may be < 0 = refund) */
+  net: number
+  /** 'גבייה בפועל' · 'גבייה בפועל עד היום + צפי לשאר החודש' · 'צפי גבייה' */
+  source: string
+  /** paid by card (settings.tax_card_ref) → the card + the day it leaves the bank; null = from the bank on payDate */
+  card: string | null
+  bankDate: string | null
+  /** the actual payment is already inside an imported card settlement (its line is that settlement's total) */
+  inSettlement: boolean
+}
 export type CfResult = {
   today: string
   months: CfMonth[]
@@ -232,6 +258,12 @@ export type CfResult = {
    * Information only — NEVER summed into an inflow, a month, the target, the taxes, "ללא מועד" or the insights.
    */
   pipeline: CfLine[]
+  /**
+   * Repair 77: the breakdown behind every computed tax line (vat:/advance:), one per work month in the window, BEFORE the
+   * card move — also the ones already paid (date ≤ today) or inside an imported settlement. Information only: never summed
+   * anywhere; the cash effect is the vat:/advance: lines in `months` / `carried`.
+   */
+  taxes: CfTaxRow[]
   /** item rows of each category: itemKey → label (ordered as first seen; expenses in table order) */
   items: { category: CfOutCategory; itemKey: string; label: string; reviewNote?: string | null; expenseId?: string }[]
 }
@@ -624,6 +656,7 @@ export function buildCashflow(input: CfInput): CfResult {
     return { gross, lines: n }
   }
   const taxLines: CfLine[] = []
+  const taxRows: CfTaxRow[] = []
   for (let i = monthIdx(firstWorkYm); i <= monthIdx(addMonths(lastYm, -1)); i++) {
     const w = idxMonth(i)
     const payDate = dateIn(addMonths(w, 1), settings.tax_payment_day)
@@ -634,6 +667,9 @@ export function buildCashflow(input: CfInput): CfResult {
     const before = gross - outVat
     const adv = Math.round((before * settings.advance_tax_rate_bp) / 10000)
     const src = w < ym0 ? 'גבייה בפועל' : w === ym0 ? 'גבייה בפועל עד היום + צפי לשאר החודש' : 'צפי גבייה'
+    const row0 = { forMonth: w, payDate, collectedGross: gross, before, source: src, card: null, bankDate: null, inSettlement: false }
+    taxRows.push({ ...row0, kind: 'vat', rateBp: vat, gross: outVat, inputVat: inVat, net: vatDue },
+      { ...row0, kind: 'advance', rateBp: settings.advance_tax_rate_bp, gross: adv, inputVat: 0, net: adv })
     taxLines.push({
       id: `vat:${w}`, kind: 'vat', date: payDate, amount: vatDue, label: vatDue < 0 ? 'החזר מע"מ' : 'מע"מ',
       desc: `מע"מ ${cfMonthLabel(w)}: עסקאות ${fmtAg(outVat)} − תשומות ${fmtAg(inVat)} (${src})`,
@@ -650,14 +686,17 @@ export function buildCashflow(input: CfInput): CfResult {
   const taxSc = input.cards && settings.tax_card_ref ? sched.get(settings.tax_card_ref) : undefined
   if (taxSc) {
     const moved: CfLine[] = []
+    const rowOf = (l: CfLine) => taxRows.find((r) => r.kind === l.kind && r.forMonth === l.forMonth)
     for (const l of taxLines) {
       if (l.amount <= 0) { moved.push(l); continue }
       const bankDate = nextSettlementDate(taxSc, l.date)
+      const tr = rowOf(l)
+      if (tr) { tr.card = taxSc.card; tr.bankDate = bankDate }
       const k = knownAt.get(`${taxSc.card}|${bankDate}`)
       if (k) {
         const re = l.kind === 'vat' ? TAX_VAT_RE : TAX_ADVANCE_RE
         const idx = k.st.rows.findIndex((r, i) => !k.used.has(i) && re.test(r.description))
-        if (idx >= 0) { k.used.add(idx); continue } // the actual payment is inside the imported settlement total
+        if (idx >= 0) { k.used.add(idx); if (tr) tr.inSettlement = true; continue } // the actual payment is inside the imported settlement total
       }
       if (bankDate.slice(0, 7) > lastYm) continue
       moved.push({ ...l, id: `${l.id}:card`, date: bankDate, card: taxSc.card, boughtOn: l.date,
@@ -698,7 +737,7 @@ export function buildCashflow(input: CfInput): CfResult {
 
   return {
     today, months, balance, noBalance: !balance, carried, carriedNet,
-    overdueAll: overdueAll.map((l) => ({ ...l })), unplaced, pipeline, items,
+    overdueAll: overdueAll.map((l) => ({ ...l })), unplaced, pipeline, taxes: taxRows, items,
   }
 }
 

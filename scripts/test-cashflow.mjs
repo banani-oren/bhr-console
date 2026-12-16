@@ -236,8 +236,9 @@ const out = (m, kind) => m.out.filter((l) => l.kind === kind).reduce((s, l) => s
   fixtures.noPlanned = { ...fixtures.carried, includePlanned: false }
   fixtures.noBalance = { ...fixtures.carried, balances: [] }
   for (const [k, x] of Object.entries(fixtures)) {
-    // Repair 65 adds the output key `pipeline` (empty here: no open גיוס deal); everything else must be byte-identical
-    const { pipeline, ...rest } = C.buildCashflow(x)
+    // Repair 65 adds the output key `pipeline` (empty here: no open גיוס deal); Repair 77 adds `taxes` (information
+    // only); everything else must be byte-identical
+    const { pipeline, taxes: _taxes, ...rest } = C.buildCashflow(x)
     check(`parity with Repair 62: ${k}`, [JSON.stringify(rest) === JSON.stringify(R62.buildCashflow(x)), pipeline], [true, []])
   }
   const h13 = C.buildCashflow({ ...fixtures.carried, horizon: 13 }), h12 = C.buildCashflow(fixtures.carried)

@@ -2,28 +2,38 @@
 // delete only when never used), category filter, the amber "לבדיקה" badge with the note as its tooltip, the monthly
 // equivalent of every row and the per-category monthly totals.
 // Repair 63: column "תרחיש" (the what-if draft of each row) + the scenario bar (saving, החל / נקה).
+// Repair 77: the two computed tax rows (מע"מ · מקדמות, read-only, from the engine) at the top of category מסים — never in
+// the totals / footer (they are not cashflow_expenses rows).
 import { useMemo, useState } from 'react'
 import { Copy, Pencil, Plus, Trash2, Power } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import {
-  CATEGORIES, CATEGORY_LABEL, FREQUENCY_LABEL, expenseUsed, fmtAg, monthlyEquivalent, type CfCategory, type CfExpense,
+  CATEGORIES, CATEGORY_LABEL, FREQUENCY_LABEL, expenseUsed, fmtAg, monthlyEquivalent, type CfCategory, type CfExpense, type CfResult,
 } from '@/lib/cashflow'
-import { cfErrorText, deleteExpense, setExpenseActive } from '@/lib/cashflowData'
-import { ExpenseDialog, type ExpenseDialogMode } from '@/components/cashflow/CashflowDialogs'
+import { cfErrorText, deleteExpense, setExpenseActive, type CfSettingsRow } from '@/lib/cashflowData'
+import { CashflowSettingsPopover, ExpenseDialog, type ExpenseDialogMode } from '@/components/cashflow/CashflowDialogs'
+import { ComputedTaxTableRows } from '@/components/cashflow/ComputedTaxRows'
+import { computedTaxRows, expenseListWithTaxes } from '@/lib/taxRows'
 import { ScenarioBar, ScenarioDialog } from '@/components/cashflow/ScenarioControls'
 import { scenarioText, type CfScenarioItem } from '@/lib/cashflowPlan'
 import { cn } from '@/lib/utils'
 
 const ym = (iso: string | null) => (iso ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '—')
 
-export default function ExpensesTab({ expenses, today, onChanged, scenario, onScenarioChanged }: {
+export default function ExpensesTab({ expenses, today, onChanged, scenario, onScenarioChanged, taxResult, taxLoading = false, settings, onSettingsSaved }: {
   expenses: CfExpense[]
   today: string
   onChanged: () => void
   /** Repair 63: the scenario draft rows */
   scenario: CfScenarioItem[]
   onScenarioChanged: () => void
+  /** Repair 77: the engine result the computed tax rows read (CfResult.taxes); null while loading */
+  taxResult?: Pick<CfResult, 'taxes' | 'today'> | null
+  taxLoading?: boolean
+  /** Repair 77: the settings row ("שנה אחוזים" + the rates in the labels) */
+  settings?: CfSettingsRow | null
+  onSettingsSaved?: () => void
 }) {
   const [scnFor, setScnFor] = useState<CfExpense | null>(null)
   const scnById = useMemo(() => new Map(scenario.map((i) => [i.expense_id, i])), [scenario])
@@ -43,6 +53,8 @@ export default function ExpensesTab({ expenses, today, onChanged, scenario, onSc
     c, monthly: expenses.filter((e) => e.active && e.category === c).reduce((s, e) => s + monthlyEquivalent(e), 0),
     n: expenses.filter((e) => e.active && e.category === c).length,
   })), [expenses])
+  const taxRows = useMemo(() => (taxResult && settings ? computedTaxRows(taxResult, settings) : null), [taxResult, settings])
+  const listItems = useMemo(() => expenseListWithTaxes(rows, cat), [rows, cat])
   const grand = totals.reduce((s, t) => s + t.monthly, 0)
   const grandBiz = totals.filter((t) => t.c !== 'private').reduce((s, t) => s + t.monthly, 0)
   const reviewCount = expenses.filter((e) => e.active && e.review_note).length
@@ -110,7 +122,15 @@ export default function ExpensesTab({ expenses, today, onChanged, scenario, onSc
                 {expenses.length === 0 ? 'עדיין אין הוצאות — הוסף את הראשונה' : 'אין הוצאות בסינון הזה'}
               </TableCell></TableRow>
             )}
-            {rows.map((e) => {
+            {listItems.map((item) => {
+              if (item.type === 'tax') {
+                return (
+                  <ComputedTaxTableRows key={`tax:${item.kind}`} row={taxRows?.find((r) => r.kind === item.kind) ?? null} today={today}
+                    loading={taxLoading || !settings}
+                    settingsLink={settings ? <CashflowSettingsPopover settings={settings} onSaved={() => onSettingsSaved?.()} link={{ label: 'שנה אחוזים', testid: `ex-tax-rates-${item.kind}` }} /> : null} />
+                )
+              }
+              const e = item.expense
               const used = expenseUsed(e, today)
               return (
                 <TableRow key={e.id} className={cn(!e.active && 'opacity-50')} data-testid="ex-row" data-name={e.name}>

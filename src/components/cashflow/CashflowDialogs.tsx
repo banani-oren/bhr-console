@@ -230,7 +230,8 @@ export function ExpenseDialog({ mode, onClose, todayYm, onSaved }: {
 
 // ── settings ────────────────────────────────────────────────────────────────
 const pct = (bp: number) => agorotToInput(bp) // basis points → "18" / "11.5"
-export function CashflowSettingsPopover({ settings, onSaved }: { settings: CfSettingsRow; onSaved: () => void }) {
+/** Repair 77: `link` = a small link-style trigger ("שנה אחוזים" next to the computed tax rows); the popover is the same. */
+export function CashflowSettingsPopover({ settings, onSaved, link }: { settings: CfSettingsRow; onSaved: () => void; link?: { label: string; testid: string } }) {
   const [open, setOpen] = useState(false)
   const [f, setF] = useState({ vat: '', adv: '', tax: '', sal: '' })
   const [err, setErr] = useState<string | null>(null)
@@ -257,9 +258,15 @@ export function CashflowSettingsPopover({ settings, onSaved }: { settings: CfSet
   )
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-sm hover:bg-muted cursor-pointer" data-testid="cf-settings-btn">
-        <Settings2 className="size-4" /> הגדרות
-      </PopoverTrigger>
+      {link ? (
+        <PopoverTrigger className="inline-flex items-center gap-1 text-xs text-purple-700 underline-offset-2 hover:underline cursor-pointer" data-testid={link.testid}>
+          <Settings2 className="size-3.5" /> {link.label}
+        </PopoverTrigger>
+      ) : (
+        <PopoverTrigger className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-sm hover:bg-muted cursor-pointer" data-testid="cf-settings-btn">
+          <Settings2 className="size-4" /> הגדרות
+        </PopoverTrigger>
+      )}
       <PopoverContent align="end" className="w-80" dir="rtl">
         <div className="grid gap-2" data-testid="cf-settings">
           <p className="font-semibold">הגדרות תזרים</p>

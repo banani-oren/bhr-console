@@ -499,7 +499,9 @@ export default function Cashflow() {
 
           {tab === 'expenses' && expensesQ.data && (
             <ExpensesTab expenses={expensesQ.data} today={today} onChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.expenses })}
-              scenario={scnItems} onScenarioChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.scenario })} />
+              scenario={scnItems} onScenarioChanged={() => void qc.invalidateQueries({ queryKey: CF_KEYS.scenario })}
+              taxResult={basis.base ?? result} taxLoading={basis.loading || loading} settings={settings}
+              onSettingsSaved={() => void qc.invalidateQueries({ queryKey: CF_KEYS.settings })} />
           )}
 
           <BankBalanceDialog open={balanceOpen} onOpenChange={setBalanceOpen} today={today} history={balancesQ.data ?? []}
