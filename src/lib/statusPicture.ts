@@ -11,10 +11,11 @@
 //                    cash-flow engine's plannedPaymentDate — the same month the plan / /cashflow put it in) + unbilled hours
 //  6 מצב העסקאות      open גיוס · closed this month · fallen this year
 import {
-  collectionMonth, computeHoursInvoiceAmount, isFallenDeal, isGiyus, isOpenRecruitment, isTreeEvent, paidEventsInRange, toAgorot,
+  collectionMonth, isFallenDeal, isGiyus, isOpenRecruitment, isTreeEvent, paidEventsInRange, toAgorot,
   billableRemainderAgorot, eventInvoiceAgorot,
 } from '@/lib/finance'
 import { pendingHours, type HoursRow } from '@/lib/hoursForecast'
+import { hoursByClient } from '@/lib/hoursAmount'
 import { isPlannedNotBilledBy } from '@/lib/billingEvents'
 import { plannedPaymentDate } from '@/lib/cashflow'
 import type { DrillItem } from '@/components/DrillDownDialog'
@@ -227,22 +228,13 @@ export function buildPicture(input: {
   const row6 = { open, closedMonth, fallen }
 
   // ── extra: שעות שלא חויבו (current month, שירות משאבי אנוש) ──
-  const clientById = new Map(clients.map((c) => [c.id, c]))
-  const byClient = new Map<string, { clientId: string | null; name: string; hours: number }>()
-  for (const h of hours) {
-    const key = h.client_id ?? 'n:' + (h.client_name ?? '')
-    const g = byClient.get(key) ?? { clientId: h.client_id, name: (h.client_id ? clientById.get(h.client_id)?.name : null) ?? h.client_name ?? 'לקוח לא ידוע', hours: 0 }
-    g.hours += Number(h.hours) || 0
-    byClient.set(key, g)
-  }
-  const hourItems: PicItem[] = [...byClient.entries()].map(([key, g]) => {
-    const rate = g.clientId ? clientById.get(g.clientId)?.hourly_rate ?? null : null
-    const amt = computeHoursInvoiceAmount(g.hours, rate)
+  // Repair 81: the grouping + hours × rate is hoursByClient (shared with the /m hours money line) — same output as before
+  const hourItems: PicItem[] = hoursByClient(hours, clients).map((g) => {
     const hrs = Math.round(g.hours * 100) / 100
     return {
-      id: 'h:' + key, dealId: null, clientId: g.clientId, client: g.name,
-      text: amt == null ? `${hrs} שעות · תעריף לא מוגדר` : `${hrs} שעות × ₪${Number(rate)}`,
-      amount: amt == null ? 0 : toAgorot(amt),
+      id: 'h:' + g.key, dealId: null, clientId: g.clientId, client: g.name,
+      text: g.amount == null ? `${hrs} שעות · תעריף לא מוגדר` : `${hrs} שעות × ₪${Number(g.rate)}`,
+      amount: g.amount == null ? 0 : g.amount,
     }
   })
   const row7 = { total: sum(hourItems), items: hourItems, missingRate: hourItems.filter((i) => i.text?.includes('תעריף לא מוגדר')).length }

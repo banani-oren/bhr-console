@@ -39,6 +39,8 @@ import ResultChip from '@/components/cashflow/ForwardResultChip'
 import { duplicateCandidates } from '@/lib/paperlessFeedback'
 import { callInvoiceMail } from '@/lib/invoiceMailData'
 import { cn } from '@/lib/utils'
+import EntryChecksSection from '@/components/cashflow/EntryChecksSection'
+import { EC_KEYS, runEntryChecks } from '@/lib/entryChecksData'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -184,6 +186,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     setBusy(null)
     setSyncMsg(r.ok ? { ok: true, text: `עודכן מפייפרלס: ${r.fetched ?? 0} מסמכים${r.inserted ? ` · ${r.inserted} חדשים` : ''}${r.removed ? ` · ${r.removed} נמחקו בפייפרלס` : ''}` } : { ok: false, text: r.error ?? 'שגיאה' })
     refresh()
+    // Repair 81: "בדיקת הזנות" re-runs on the synced documents (one call to entry-checks — it never calls Paperless)
+    if (r.ok) void runEntryChecks('sync').then(() => { void qc.invalidateQueries({ queryKey: EC_KEYS.checks }); void qc.invalidateQueries({ queryKey: EC_KEYS.runs }) })
     // Repair 73: "again on the next sync" — Paperless's answers to forwards still pending (no Graph call when none is pending)
     void callInvoiceMail({ action: 'feedback' }, 60000).then(() => { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }) })
   }
@@ -449,6 +453,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}
       {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
           onRevoke={(id) => void revoke(id)} onManual={(e) => setManualFor(expensesById.get(e.id) ?? null)} /></> })}
+      {/* Repair 81: "בדיקת הזנות" — above "מתועד" */}
+      <EntryChecksSection month={ym} monthLabel={ymLabel(ym)} docsById={expensesById} />
       {sectionEl({ id: 'documented', title: 'מתועד', rows: mo.rows.documented.length, sum: mo.documented, tone: 'text-green-800', collapsed: true, children: rowsEl({ rows: mo.rows.documented, kind: 'documented' }) })}
       {sectionEl({ id: 'not_required', title: 'לא דורש חשבונית', rows: mo.rows.not_required.length, sum: mo.notRequired, collapsed: true, children: rowsEl({ rows: mo.rows.not_required, kind: 'not_required' }) })}
       {sectionEl({ id: 'private', title: 'פרטי', rows: mo.rows.private.length, sum: mo.privateSum, tone: 'text-violet-800', collapsed: true, children: rowsEl({ rows: mo.rows.private, kind: 'private' }) })}

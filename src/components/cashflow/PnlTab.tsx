@@ -2,13 +2,14 @@
 // with עידית's report (compare mode), every cell → the documents behind it + the likely reason of a difference; "תזרימי"
 // = collected income vs actual payments (no comparison); PDF / CSV export; the account → section map is editable.
 import { Fragment, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, ChevronLeft, FileDown, FileText, Loader2, Mail, RefreshCw, Settings2 } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { useEntryChecks } from '@/lib/entryChecksData'
 import { useReconData, reconErrorText } from '@/lib/expenseReconData'
 import { coveredMonths, reconcileExpenses } from '@/lib/expenseMatch'
 import { ownerTransfers } from '@/lib/movementEvidence'
@@ -36,6 +37,9 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
   const thisYear = Number(today.slice(0, 4))
   const year = /^\d{4}$/.test(params.get('py') ?? '') ? Number(params.get('py')) : thisYear
   const view: 'accrual' | 'cash' = params.get('pv') === 'cash' ? 'cash' : 'accrual'
+  // Repair 81: documents with an open "בדיקת הזנות" error (a dot on their P&L cells)
+  const ecQ = useEntryChecks()
+  const errIds = useMemo(() => new Set((ecQ.data ?? []).filter((r) => r.status === 'open' && r.severity === 'error').map((r) => r.paperless_expense_id)), [ecQ.data])
   const setParam = (k: string, v: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (v === null) n.delete(k); else n.set(k, v); return n }, { replace: true })
   const data = usePnlData(year)
   const recon = useReconData()
@@ -297,8 +301,8 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
                             {r.payslipMonths?.some(Boolean) && <span className="ms-1 rounded bg-emerald-100 px-1 text-[11px] text-emerald-900" title={`${PAYSLIP_LABEL} — חודשים: ${r.payslipMonths.map((v, i) => (v ? i + 1 : null)).filter(Boolean).join(', ')}`} data-testid="pnl-payslip-badge">תלושים</span>}
                             {compare && !r.inIdit && <span className="ms-1 text-[11px] text-muted-foreground">(אין אצל עידית)</span>}
                           </td>
-                          {r.cells.map((c, i) => <NumCell key={i} c={c} compare={compare} sel={i === selMonth} onClick={() => openCell(r.account, i, r, r.items[i], c)} />)}
-                          <NumCell c={r.total} compare={compare} bold onClick={() => openCell(r.account, null, null, r.items.flat(), r.total)} />
+                          {r.cells.map((c, i) => <NumCell key={i} c={c} compare={compare} sel={i === selMonth} onClick={() => openCell(r.account, i, r, r.items[i], c)} errDot={errDotOf(r.items[i], errIds)} />)}
+                          <NumCell c={r.total} compare={compare} bold onClick={() => openCell(r.account, null, null, r.items.flat(), r.total)} errDot={errDotOf(r.items.flat(), errIds)} />
                         </tr>
                       ))}
                       <tr className="border-t font-semibold" data-testid="pnl-subtotal">
@@ -330,7 +334,14 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
   )
 }
 
-function NumCell({ c, compare, sel, bold, muted, net, onClick }: { c: CmpCell; compare: boolean; sel?: boolean; bold?: boolean; muted?: boolean; net?: boolean; onClick?: () => void }) {
+/** Repair 81: the cell's documents with an open "בדיקת הזנות" error → a small dot linking to the section (month of the newest such doc) */
+function errDotOf(items: PnlItem[] | undefined, errIds: Set<string>): { n: number; ym: string } | null {
+  if (!items || errIds.size === 0) return null
+  const hit = items.filter((it) => it.kind === 'expense' && errIds.has(it.id))
+  if (!hit.length) return null
+  return { n: hit.length, ym: hit.map((h) => h.date).sort().reverse()[0].slice(0, 7) }
+}
+function NumCell({ c, compare, sel, bold, muted, net, onClick, errDot }: { c: CmpCell; compare: boolean; sel?: boolean; bold?: boolean; muted?: boolean; net?: boolean; onClick?: () => void; errDot?: { n: number; ym: string } | null }) {
   const flagged = compare && c.flagged
   const inner = (
     <>
@@ -339,9 +350,13 @@ function NumCell({ c, compare, sel, bold, muted, net, onClick }: { c: CmpCell; c
     </>
   )
   return (
-    <td className={cn('px-1 py-1 text-left align-top text-[13px]', bold && 'font-semibold', muted && 'bg-muted/30', net && 'bg-purple-50', sel && 'bg-purple-50/70', flagged && 'bg-amber-100/70')}
+    <td className={cn('relative px-1 py-1 text-left align-top text-[13px]', bold && 'font-semibold', muted && 'bg-muted/30', net && 'bg-purple-50', sel && 'bg-purple-50/70', flagged && 'bg-amber-100/70')}
       data-testid="pnl-cell" data-flagged={flagged ? '1' : '0'}>
       {onClick ? <button type="button" className="w-full cursor-pointer text-left hover:underline" onClick={onClick}>{inner}</button> : inner}
+      {errDot && (
+        <Link to={`/cashflow?tab=recon&rm=${errDot.ym}&ec=1`} className="absolute right-0.5 top-0.5 block size-2 rounded-full bg-red-600 ring-1 ring-white"
+          title={`${errDot.n} מסמכים עם שגיאה בבדיקת הזנות — פתח`} aria-label={`${errDot.n} מסמכים עם שגיאה בבדיקת הזנות`} data-testid="pnl-entry-error" />
+      )}
     </td>
   )
 }

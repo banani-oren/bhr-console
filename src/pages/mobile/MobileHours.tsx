@@ -19,6 +19,7 @@ import {
 import ClientPicker from '@/components/ClientPicker'
 import { enqueueHoursEntry, readQueue, removeFromQueue } from '@/lib/offlineQueue'
 import { formatWorkDateWithDay } from '@/lib/attendance'
+import { formatIls, hoursAmountTotal, hoursByClient } from '@/lib/hoursAmount'
 
 const HE_MONTHS = [
   'ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני',
@@ -147,6 +148,16 @@ export default function MobileHours() {
     const totalHours = entries.reduce((sum, e) => sum + (e.hours || 0), 0)
     return { totalHours, sessions: entries.length }
   }, [entries])
+
+  // Repair 81: the money of the month's hours = Σ hours × the client's rate (the dashboard's "לפי תעריף הלקוח" helper),
+  // before VAT — ADMIN ONLY (recruiters / מנהלה never see rates; their client list has no rate anyway). No rate → no line.
+  const money = useMemo(() => {
+    if (!isAdmin) return null
+    const groups = hoursByClient(entries, permittedClients)
+    const t = hoursAmountTotal(groups)
+    if (t.priced === 0) return null
+    return { ...t, perClient: groups.filter((g) => g.amount != null) }
+  }, [isAdmin, entries, permittedClients])
 
   const computed = computeHours(startTime, endTime)
 
@@ -305,16 +316,33 @@ export default function MobileHours() {
         </button>
       </Card>
 
-      <Card className="p-3 flex flex-row items-center justify-around text-center">
-        <div>
-          <p className="text-xl font-bold text-purple-900">{summary.totalHours}</p>
-          <p className="text-[11px] text-muted-foreground">סה"כ שעות</p>
+      <Card className="p-3 gap-2" data-testid="m-hours-summary">
+        <div className="flex flex-row items-center justify-around text-center">
+          <div>
+            <p className="text-xl font-bold text-purple-900">{summary.totalHours}</p>
+            <p className="text-[11px] text-muted-foreground">סה"כ שעות</p>
+          </div>
+          <div className="w-px h-8 bg-border" />
+          <div>
+            <p className="text-xl font-bold text-purple-900">{summary.sessions}</p>
+            <p className="text-[11px] text-muted-foreground">דיווחים</p>
+          </div>
         </div>
-        <div className="w-px h-8 bg-border" />
-        <div>
-          <p className="text-xl font-bold text-purple-900">{summary.sessions}</p>
-          <p className="text-[11px] text-muted-foreground">דיווחים</p>
-        </div>
+        {money && (
+          <div data-testid="m-hours-money" className="border-t pt-2 text-center min-w-0">
+            <p className="text-sm font-semibold text-purple-900 [overflow-wrap:anywhere]">
+              סכום: <span dir="ltr" className="tabular-nums">{formatIls(money.amount)}</span> <span className="text-xs font-normal text-muted-foreground">(לפני מע"מ)</span>
+            </p>
+            {money.perClient.length > 1 && (
+              <p data-testid="m-hours-money-clients" className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                {money.perClient.map((g) => `${g.name} ${formatIls(g.amount!)}`).join(' · ')}
+              </p>
+            )}
+            {money.unpricedHours > 0 && (
+              <p className="text-[11px] text-muted-foreground">לא כולל {money.unpricedHours} שעות של לקוח ללא תעריף</p>
+            )}
+          </div>
+        )}
       </Card>
 
       {pendingCount > 0 && (

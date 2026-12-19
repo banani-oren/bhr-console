@@ -35,6 +35,8 @@ const targets = {
   'recon-note-check': ['expenseMatch', 'movementEvidence', 'noteChecks'],
   // Repair 78: עידית's P&L parser + the Paperless income mapping (the SAME code as the unit tests)
   'pnl-sync': ['pdfItems', 'iditPnl', 'pnlIncome', 'payslip'], // Repair 80: the payslip / pension parsers
+  // Repair 81: the entry checks run the SAME matcher as the recon tab + the SAME checks as the unit tests
+  'entry-checks': ['expenseMatch', 'movementEvidence', 'entryChecks'],
 }
 
 const rewrite = (src) =>
