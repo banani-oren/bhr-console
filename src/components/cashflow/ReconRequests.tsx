@@ -146,14 +146,17 @@ type Group = { key: string; name: string; rows: ReconMovement[]; total: number }
 /** "הכן בקשות לכל החסרות (N ספקים)": contacts for every supplier, then ONE draft per supplier with an e-mail channel */
 /** mounted only while open (the host renders it conditionally) — the state starts fresh */
 export function BatchRequestDialog({ open, onClose, monthLabel, rows, onDrafted }: { open: boolean; onClose: () => void; monthLabel: string; rows: ReconMovement[]; onDrafted: (ids: string[]) => void }) {
+  // the rows as they were when the dialog opened: a refetch after the drafts (onDrafted) must not rebuild the list,
+  // search the mailbox again and wipe the summary
+  const [opened] = useState(rows)
   const groups = useMemo<Group[]>(() => {
     const g = new Map<string, Group>()
-    for (const m of rows) {
+    for (const m of opened) {
       const x = g.get(m.merchant_norm) ?? { key: m.merchant_norm, name: m.description.trim(), rows: [], total: 0 }
       x.rows.push(m); x.total += m.amount; g.set(m.merchant_norm, x)
     }
     return [...g.values()].sort((a, b) => b.total - a.total)
-  }, [rows])
+  }, [opened])
   const [contacts, setContacts] = useState<Record<string, ContactView>>({})
   const [to, setTo] = useState<Record<string, string>>({})
   const [skip, setSkip] = useState<Record<string, boolean>>({})
