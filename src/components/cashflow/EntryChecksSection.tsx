@@ -48,7 +48,7 @@ export default function EntryChecksSection({ month, monthLabel, docsById }: { mo
   const warnings = openRows.length - errors
   const codes = useMemo(() => [...new Set(openRows.map((r) => r.check_code))], [openRows])
   const shown = code === 'all' ? openRows : openRows.filter((r) => r.check_code === code)
-  const isOpen = open ?? (deep || openRows.length > 0)
+  const isOpen = open ?? (deep || openRows.length > 0 || checksQ.isError)
 
   useEffect(() => { if (deep && ref.current && checksQ.data) ref.current.scrollIntoView({ block: 'start' }) }, [deep, checksQ.data])
 
@@ -74,7 +74,7 @@ export default function EntryChecksSection({ month, monthLabel, docsById }: { mo
             {isOpen ? <ChevronDown className="size-4" /> : <ChevronLeft className="size-4" />}
             <span className="font-semibold text-purple-900">בדיקת הזנות</span>
             <span className="text-sm text-muted-foreground" data-testid="entry-checks-counts">
-              · <span className={cn(errors > 0 && 'font-semibold text-red-700')}>{errors} שגיאות</span> · <span className={cn(warnings > 0 && 'font-medium text-amber-700')}>{warnings} אזהרות</span>
+              {checksQ.data ? <>· <span className={cn(errors > 0 && 'font-semibold text-red-700')}>{errors} שגיאות</span> · <span className={cn(warnings > 0 && 'font-medium text-amber-700')}>{warnings} אזהרות</span></> : checksQ.isError ? '· לא נטען' : '· …'}
             </span>
           </button>
           <span className="text-xs text-muted-foreground" data-testid="entry-checks-last">
