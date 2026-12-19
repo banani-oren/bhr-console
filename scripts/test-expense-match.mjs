@@ -75,7 +75,47 @@ check('alias beats a closer name-less candidate', st(run([mv({ id: 'a', d: '2026
 {
   const r = run([mv({ id: 't', d: '2026-11-15', a: 900000, cat: 'מסים ורשויות' }), mv({ id: 's', d: '2026-11-09', a: 1500000, src: 'bank', cat: 'שכר' }), mv({ id: 'p', d: '2026-11-03', a: 2500, cat: 'פרטי בכרטיס העסקי' }),
     mv({ id: 'f', d: '2026-11-03', a: 300000, cat: 'חיסכון/קרן כספית' }), mv({ id: 'i', d: '2026-11-03', a: 1000, cat: 'ריבית ועמלות בנק' }), mv({ id: 'l', d: '2026-11-03', a: 17000, cat: 'הלוואות (החזר קרן)' }), mv({ id: 'pe', d: '2026-11-03', a: 181600, cat: 'פנסיה וקופות' })], [])
-  check('exclusions: taxes / salary / savings / interest / loans / pension → not_required; private category → private', r.movements.map((x) => [x.m.id, x.status]), [['t', 'not_required'], ['s', 'not_required'], ['p', 'private'], ['f', 'not_required'], ['i', 'not_required'], ['l', 'not_required'], ['pe', 'not_required']])
+  // Repair 82 (deliberate change, Oren 19/12/2026 "אל תחליט לבד אף פעם"): a category from a rule Oren did not approve is only a PROPOSAL
+  check('R82: unapproved judgement categories → proposals only (status stays missing)', r.movements.map((x) => [x.m.id, x.status, x.proposal?.status ?? null]), [['t', 'missing', 'not_required'], ['s', 'missing', 'not_required'], ['p', 'missing', 'private'], ['f', 'missing', 'not_required'], ['i', 'missing', 'not_required'], ['l', 'missing', 'not_required'], ['pe', 'missing', 'not_required']])
+  const ex7 = r.movements.map((x) => x.m)
+  const rules = [{ id: 'R1', pattern: 'TEST SHOP', match_field: 'description', source: null, from_date: null, category: 'מסים ורשויות', priority: 30 }]
+  const ra = M.reconcileExpenses({ movements: [ex7[0]], expenses: [], decisions: [], aliases: [], categoryRules: rules, approvals: [{ kind: 'category_rule', rule_id: 'R1' }] })
+  check('R82: an APPROVED category rule applies → not_required, auto rule, ruleKey', [ra.movements[0].status, ra.movements[0].auto, ra.movements[0].ruleKey, ra.movements[0].proposal ?? null], ['not_required', 'rule', 'category:R1', null])
+  const rr = M.reconcileExpenses({ movements: [ex7[0]], expenses: [], decisions: [], aliases: [], categoryRules: rules, approvals: [{ kind: 'category_rule', rule_id: 'R1', revoked_at: '2026-12-19T10:00:00Z' }] })
+  check('R82: a revoked approval → back to a proposal', [rr.movements[0].status, rr.movements[0].proposal?.ruleKey], ['missing', 'category:R1'])
+  const rOther = M.reconcileExpenses({ movements: [{ ...ex7[0], category: 'פרטי בכרטיס העסקי' }], expenses: [], decisions: [], aliases: [], categoryRules: rules, approvals: [{ kind: 'category_rule', rule_id: 'R1' }] })
+  check('R82: approval of a rule of ANOTHER category does not apply', [rOther.movements[0].status, rOther.movements[0].proposal?.status], ['missing', 'private'])
+  const oren = [{ id: 'R2', pattern: 'test shop', match_field: 'merchant', source: null, from_date: null, category: 'פרטי בכרטיס העסקי', priority: 100 }]
+  const ro = M.reconcileExpenses({ movements: [{ ...ex7[0], category: 'פרטי בכרטיס העסקי' }], expenses: [], decisions: [], aliases: [], categoryRules: oren, approvals: [] })
+  check('R82: Oren\'s own merchant assignment (priority 100) is his decision → applies', [ro.movements[0].status, ro.movements[0].auto], ['private', 'rule'])
+  const prov = [{ id: 'R3', pattern: 'אופנה', match_field: 'provider_category', source: null, from_date: null, category: 'פרטי בכרטיס העסקי', priority: 5 }]
+  const zag = { ...ex7[0], id: 'zag', description: 'א זגורי אביזרי תאורה בע"מ', merchant_norm: 'א זגורי אביזרי תאורה בע"מ', provider_category: 'אופנה', category: 'פרטי בכרטיס העסקי', amount: 14000 }
+  const rz = M.reconcileExpenses({ movements: [zag], expenses: [], decisions: [], aliases: [], categoryRules: prov, approvals: [] })
+  check('R82: the זגורי case — provider category "אופנה" seed rule → proposal "פרטי?", counted as missing', [rz.movements[0].status, rz.movements[0].proposal?.status, rz.movements[0].proposal?.ruleKey, M.reconMonth(rz, '2026-11').privateSum, M.reconMonth(rz, '2026-11').missing], ['missing', 'private', 'category:R3', 0, 14000])
+  check('R82: ruleLabel names the rule', M.ruleLabel(prov[0]), 'קטגוריית הכרטיס "אופנה" → פרטי בכרטיס העסקי')
+  const rp = M.reconcileExpenses({ movements: [zag], expenses: [], decisions: [dec({ m: 'zag', k: 'proposal_rejected' })], aliases: [], categoryRules: prov, approvals: [] })
+  check('R82: "לא" on a proposal removes it (status unchanged)', [rp.movements[0].status, rp.movements[0].proposal ?? null], ['missing', null])
+  const rk = M.reconcileExpenses({ movements: [zag], expenses: [], decisions: [dec({ m: 'zag', k: 'private' })], aliases: [], categoryRules: prov, approvals: [] })
+  check('R82: "אשר" = Oren\'s private decision → private', [rk.movements[0].status, rk.movements[0].why], ['private', 'סומן כפרטי'])
+  const rd = M.reconcileExpenses({ movements: [zag], expenses: [ex({ id: 'zx', d: '2026-11-13', a: 14000, s: 'א. זגורי אביזרי תאורה בעמ' })], decisions: [], aliases: [], categoryRules: prov, approvals: [] })
+  check('R82: a proposal row that matches its document → documented, proposal dropped', [rd.movements[0].status, rd.movements[0].proposal ?? null], ['documented', null])
+  // a proposal row is never paired on amount + date alone (a ₪10 bank fee ↔ an unrelated ₪10 locksmith receipt, seen on real data 19/12/2026)
+  const feeRule = [{ id: 'RF', pattern: 'עמלת', match_field: 'description', source: null, from_date: null, category: 'ריבית ועמלות בנק', priority: 10 }]
+  const fee = { ...ex7[0], id: 'fee', source: 'bank', account_ref: 'b', description: 'עמלת פעולה', merchant_norm: 'עמלת פעולה', category: 'ריבית ועמלות בנק', amount: 1000, provider_category: null }
+  const rf = M.reconcileExpenses({ movements: [fee], expenses: [ex({ id: 'lock', d: fee.txn_date, a: 1000, s: 'בטחון המפתח והמנעול' })], decisions: [], aliases: [], categoryRules: feeRule, approvals: [] })
+  check('R82: a proposal row is not paired on amount + date alone (stays missing + proposal; the receipt stays without payment)', [rf.movements[0].status, rf.movements[0].proposal?.status, rf.expenses[0].status], ['missing', 'not_required', 'no_payment'])
+  const rf2 = M.reconcileExpenses({ movements: [fee], expenses: [ex({ id: 'lock', d: fee.txn_date, a: 1000, s: 'בטחון המפתח והמנעול' })], decisions: [dec({ m: 'fee', k: 'proposal_rejected' })], aliases: [], categoryRules: feeRule, approvals: [] })
+  check('R82: … after "לא" the row is an ordinary business charge (matched as usual)', rf2.movements[0].status, 'documented')
+  // owner + payroll: approved by Oren 12/12 → automatic; revoked → proposals
+  const own = mv({ id: 'own', d: '2026-11-03', a: 500000, src: 'bank', desc: 'העברה באינטרנט', cat: 'לא משויך' })
+  const pay = mv({ id: 'pay', d: '2026-11-09', a: 900000, src: 'bank', desc: 'תשלום משכורות', cat: 'לא משויך' })
+  const ap = (k, rev) => ({ kind: k, rule_id: null, revoked_at: rev ?? null })
+  const r1 = M.reconcileExpenses({ movements: [own, pay], expenses: [], decisions: [], aliases: [], ownerTransferIds: new Set(['own']), approvals: [ap('owner_transfer'), ap('payroll')] })
+  check('R82: owner withdrawal + payroll approved → not_required automatically', r1.movements.map((x) => [x.status, x.auto, x.ruleKey]), [['not_required', 'owner', 'owner_transfer'], ['not_required', 'payroll', 'payroll']])
+  const r2 = M.reconcileExpenses({ movements: [own, pay], expenses: [], decisions: [], aliases: [], ownerTransferIds: new Set(['own']), approvals: [ap('owner_transfer', '2026-12-19T10:00:00Z'), ap('payroll', '2026-12-19T10:00:00Z')] })
+  check('R82: "בטל כלל" on both → proposals, status missing', r2.movements.map((x) => [x.status, x.proposal?.ruleKey]), [['missing', 'owner_transfer'], ['missing', 'payroll']])
+  const r3 = M.reconcileExpenses({ movements: [own, pay], expenses: [], decisions: [], aliases: [], ownerTransferIds: new Set(['own']) })
+  check('R82: no approvals list given → the two 12/12 rules stay approved (back-compat)', r3.movements.map((x) => x.status), ['not_required', 'not_required'])
   check('never candidates: card_settlement / income / transfer / balance_row / a refund', run([mv({ d: '2026-11-01', a: 100, kind: 'card_settlement' }), mv({ d: '2026-11-01', a: -100, kind: 'income' }), mv({ d: '2026-11-01', a: 100, kind: 'transfer' }), mv({ d: '2026-11-01', a: 100, kind: 'balance_row' }), mv({ d: '2026-11-01', a: -500 })], []).movements.length, 0)
 }
 // reverse list
@@ -109,7 +149,13 @@ check('alias beats a closer name-less candidate', st(run([mv({ id: 'a', d: '2026
 {
   const r = run([mv({ id: 'a', d: '2026-11-10', a: 11800 }), mv({ id: 'b', d: '2026-11-11', a: 23600, desc: 'NO DOC' }), mv({ id: 't', d: '2026-11-15', a: 50000, cat: 'מסים ורשויות' }), mv({ id: 'p', d: '2026-11-15', a: 700, cat: 'פרטי בכרטיס העסקי' })], [ex({ id: 'x', d: '2026-11-10', a: 11800 })])
   const mo = M.reconMonth(r, '2026-11')
-  check('month: business = documented + missing; pct; VAT at risk = 18/118 of missing', [mo.business, mo.documented, mo.missing, mo.pct, mo.vatAtRisk, mo.notRequired, mo.privateSum], [35400, 11800, 23600, 33, 3600, 50000, 700])
+  // Repair 82: the tax + private categories are proposals (unapproved) → counted as missing until Oren decides
+  check('month (R82): business = documented + missing; pct; VAT at risk = 18/118 of missing', [mo.business, mo.documented, mo.missing, mo.pct, mo.vatAtRisk, mo.notRequired, mo.privateSum], [86100, 11800, 74300, 13, 11334, 0, 0])
+  const rules = [{ id: 'T', pattern: 'מס הכנסה', match_field: 'description', source: null, from_date: null, category: 'מסים ורשויות', priority: 30 }, { id: 'P', pattern: 'אופנה', match_field: 'provider_category', source: null, from_date: null, category: 'פרטי בכרטיס העסקי', priority: 5 }]
+  const movs2 = r.movements.map((x) => x.m.id === 't' ? { ...x.m, description: 'מס הכנסה' } : x.m.id === 'p' ? { ...x.m, description: 'חנות', provider_category: 'אופנה' } : x.m)
+  const ra = M.reconcileExpenses({ movements: movs2, expenses: [ex({ id: 'x', d: '2026-11-10', a: 11800 })], decisions: [], aliases: [], categoryRules: rules, approvals: [{ kind: 'category_rule', rule_id: 'T' }, { kind: 'category_rule', rule_id: 'P' }] })
+  const moA = M.reconMonth(ra, '2026-11')
+  check('month (R82, rules approved): the Repair 69 numbers', [moA.business, moA.documented, moA.missing, moA.pct, moA.vatAtRisk, moA.notRequired, moA.privateSum], [35400, 11800, 23600, 33, 3600, 50000, 700])
   const p = run([mv({ id: 'a', d: '2026-12-03', a: 11800 })], [], [], [], new Set(['2026-11']))
   const pm = M.reconMonth(p, '2026-12')
   check('a month no sync covers → pending_source, not in missing, VAT at risk 0', [pm.rows.pending_source.length, pm.missing, pm.vatAtRisk, pm.awaitingSource], [1, 0, 0, true])

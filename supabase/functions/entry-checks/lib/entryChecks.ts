@@ -31,7 +31,6 @@ export const EC_NO_PAYMENT_DAYS = 45
 /** check 2: VAT tolerance ±₪1 */
 export const EC_VAT_TOL = 100
 /** check 4: same supplier + same total within 7 days */
-export const EC_DUP_DAYS = 7
 /** check 6: document date more than 60 days away from the payment date */
 export const EC_DATE_DAYS = 60
 /** the checks cover documents from this date (the Paperless sync window starts here) */
@@ -204,7 +203,8 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
   const aliasSet = new Set(input.aliases.map((a) => `${a.merchant_norm}|${a.supplier_key}`))
   const nameSig = (m: ReconMovement, e: EcExpense) => aliasSet.has(`${m.merchant_norm}|${supplierKey(e)}`) || nameSimilar(m.description, e.supplier) || nameSimilar(m.merchant_norm, e.supplier)
   const howOf = (mid: string): MatchHow | undefined => movRes.get(mid)?.how
-  const openMovs = input.recon.movements.filter((x) => x.status === 'missing' || x.status === 'suggested').map((x) => x.m)
+  // Repair 82: a row waiting for Oren's answer to a proposal (bank fee, tax, pension …) is not a candidate payment of a document
+  const openMovs = input.recon.movements.filter((x) => (x.status === 'missing' || x.status === 'suggested') && !x.proposal).map((x) => x.m)
 
   // ── 1) סכום מול תשלום / אין תשלום תואם ──
   const unmatched: EcExpense[] = []
@@ -290,7 +290,9 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
     })
   }
 
-  // ── 4) כפילות: same supplier + same document number, or same supplier + same total within 7 days ──
+  // ── 4) כפילות (Repair 82, Oren 19/12/2026: "כל ספרה משנה לחלוטין את העסקה"): ONLY the same supplier + the EXACT same document number,
+  //    or — when NEITHER document has a number — the same supplier + the exact same total + the exact same date. Document numbers are never
+  //    compared fuzzily (no prefix / suffix / substring / edit distance): a different number = a different document. ──
   const bySupplier = new Map<string, EcExpense[]>()
   for (const e of docs) { const s = supplierIdent(e); if (s) bySupplier.set(s, [...(bySupplier.get(s) ?? []), e]) }
   const docEv = (x: EcExpense) => ({ id: x.id, doc_date: x.doc_date, doc_number: x.doc_number, amount_total: x.amount_total, account_name: x.account_name })
@@ -299,17 +301,15 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
     const sorted = [...list].sort(order)
     for (let j = 1; j < sorted.length; j++) {
       const e = sorted[j]
-      const twins = sorted.slice(0, j).filter((o) =>
-        (!!e.doc_number && !!o.doc_number && e.doc_number.trim() === o.doc_number.trim())
-        || (o.amount_total === e.amount_total && Math.abs(days(o.doc_date, e.doc_date)) <= EC_DUP_DAYS))
+      const twins = sorted.slice(0, j).filter((o) => sameDocNumber(e, o) || (!docNo(e) && !docNo(o) && o.amount_total === e.amount_total && o.doc_date === e.doc_date))
       if (!twins.length) continue
       const o = twins[twins.length - 1]
-      const sameNo = !!e.doc_number && e.doc_number.trim() === (o.doc_number ?? '').trim()
+      const sameNo = sameDocNumber(e, o)
       // the same number on a different amount is rather a mistyped number than the same document twice → a warning
       const sev: EcSeverity = sameNo && o.amount_total !== e.amount_total ? 'warning' : 'error'
       add(e, 'duplicate', {
         severity: sev,
-        message: `${sev === 'error' ? 'ייתכן שהוזן פעמיים' : 'אותו מספר מסמך בשני מסמכים בסכומים שונים'} — ${sameNo ? `מספר ${e.doc_number}` : `אותו סכום ${ils(e.amount_total)} בהפרש ${Math.abs(days(o.doc_date, e.doc_date))} ימים`}: מסמך ${o.doc_number ?? '—'} מ-${dmy(o.doc_date)} ומסמך ${e.doc_number ?? '—'} מ-${dmy(e.doc_date)}`,
+        message: `${sev === 'error' ? 'ייתכן שהוזן פעמיים' : 'אותו מספר מסמך בשני מסמכים בסכומים שונים'} — ${sameNo ? `מספר ${e.doc_number}` : `בלי מספר מסמך, אותו סכום ${ils(e.amount_total)} באותו תאריך`}: מסמך ${o.doc_number ?? '—'} מ-${dmy(o.doc_date)} ומסמך ${e.doc_number ?? '—'} מ-${dmy(e.doc_date)}`,
         fix: sev === 'error' ? 'תקן בפייפרלס: מחק את המסמך הכפול (אם אלה שתי רכישות שונות — סמן "לא בעיה")' : 'תקן בפייפרלס: בדוק את מספר המסמך מול החשבונית המקורית',
         evidence: { docs: [docEv(o), docEv(e)] },
       })
@@ -384,7 +384,8 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
   const linkTo = new Map<string, string[]>() // expense → movements Oren tied to it (confirm_match / covered link)
   for (const d of active) if (d.decision === 'confirm_match' && d.paperless_expense_id && d.movement_id) linkTo.set(d.paperless_expense_id, [...(linkTo.get(d.paperless_expense_id) ?? []), d.movement_id])
   for (const l of (input.links ?? []).filter((x) => !x.revoked_at)) linkTo.set(l.paperless_expense_id, [...(linkTo.get(l.paperless_expense_id) ?? []), l.movement_id])
-  const privates = input.recon.movements.filter((x) => x.status === 'private')
+  // Repair 82: only charges OREN marked "פרטי" (his decision) — never a category / rule the console applied
+  const privates = input.recon.movements.filter((x) => x.status === 'private' && x.flags.some((f) => f.decision === 'private'))
   const privIds = new Set(privates.map((x) => x.m.id))
   for (const e of docs) {
     const r = expRes.get(e.id)
@@ -404,7 +405,7 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
     const why = movRes.get(hit.id)?.why
     add(e, 'private', {
       severity: 'error',
-      message: `הוצאה פרטית הוזנה כעסקית — החיוב ${payText(p)} סומן "${why === 'סומן כפרטי' || !why ? 'פרטי' : why}" בהתאמת הוצאות`,
+      message: `הוצאה פרטית הוזנה כעסקית — את החיוב ${payText(p)} סימנת "${why === 'סומן כפרטי' || !why ? 'פרטי' : why}" בהתאמת הוצאות`,
       fix: 'תקן בפייפרלס: מחק את המסמך מההוצאות העסקיות (או בטל את הסימון "פרטי" אם החיוב עסקי)',
       evidence: { payments: [p] },
     })
@@ -413,6 +414,9 @@ export function runEntryChecks(input: EcInput): EcFinding[] {
   return out.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'error' ? -1 : 1)
     || (docDate(input.expenses, b.expense_id)).localeCompare(docDate(input.expenses, a.expense_id)) || a.code.localeCompare(b.code))
 }
+/** Repair 82: the document number exactly as typed (only surrounding spaces dropped) — never normalised further */
+export const docNo = (e: Pick<EcExpense, 'doc_number'>) => (e.doc_number ?? '').trim()
+export const sameDocNumber = (a: Pick<EcExpense, 'doc_number'>, b: Pick<EcExpense, 'doc_number'>) => !!docNo(a) && docNo(a) === docNo(b)
 const docDate = (all: EcExpense[], id: string) => all.find((e) => e.id === id)?.doc_date ?? ''
 
 // ── storing: what a run changes in entry_checks ──

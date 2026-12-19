@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { cn } from '@/lib/utils'
 import { useEntryChecks } from '@/lib/entryChecksData'
 import { useReconData, reconErrorText } from '@/lib/expenseReconData'
-import { coveredMonths, reconcileExpenses } from '@/lib/expenseMatch'
+import { coveredMonths, reconcileExpenses, toCategoryRules, unapprovedPrivate, PRIVATE_SUGGESTION, type RuleApproval } from '@/lib/expenseMatch'
 import { ownerTransfers } from '@/lib/movementEvidence'
 import {
   buildCashPnl, buildConsolePnl, compareWithIdit, diffReasons, missingPayslips, ytd, ESTIMATED_LABEL, PAYROLL_MAPPING, PAYSLIP_LABEL, UNMAPPED_SECTION,
@@ -57,10 +57,19 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
   const selMonth = /^(1[0-1]|[0-9])$/.test(params.get('pmo') ?? '') ? Number(params.get('pmo')) : defaultMonth
 
   const cats = useMemo(() => new Map((recon.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [recon.categoriesQ.data])
-  const movements = useMemo<PnlMovement[]>(() => (recon.movementsQ.data ?? []).map((m) => ({
-    id: m.id, source: m.source, kind: m.kind, category: m.category_id ? cats.get(m.category_id) ?? null : null,
-    txn_date: m.txn_date, charge_date: m.charge_date, description: m.description, merchant_norm: m.merchant_norm, amount: m.amount,
-  })), [recon.movementsQ.data, cats])
+  // Repair 82: "פרטי בכרטיס העסקי" counts as private only when Oren marked it or approved the rule — otherwise it stays an expense,
+  // under the account "הצעה: פרטי בכרטיס העסקי?"
+  const catRules = useMemo(() => (recon.categoryRulesQ.data ? toCategoryRules(recon.categoryRulesQ.data, cats) : []), [recon.categoryRulesQ.data, cats])
+  const approvals = useMemo(() => (recon.approvalsQ.data ?? []) as RuleApproval[], [recon.approvalsQ.data])
+  const markedPrivate = useMemo(() => new Set((recon.decisionsQ.data ?? []).filter((d) => !d.revoked_at && d.decision === 'private' && d.movement_id).map((d) => d.movement_id!)), [recon.decisionsQ.data])
+  const movements = useMemo<PnlMovement[]>(() => (recon.movementsQ.data ?? []).map((m) => {
+    const category = m.category_id ? cats.get(m.category_id) ?? null : null
+    const suggestion = !markedPrivate.has(m.id) && unapprovedPrivate({ ...m, category }, catRules, approvals)
+    return {
+      id: m.id, source: m.source, kind: m.kind, category: suggestion ? PRIVATE_SUGGESTION : category,
+      txn_date: m.txn_date, charge_date: m.charge_date, description: m.description, merchant_norm: m.merchant_norm, amount: m.amount,
+    }
+  }), [recon.movementsQ.data, cats, catRules, approvals, markedPrivate])
   const owner = useMemo(() => ownerTransfers(recon.movementsQ.data ?? [], recon.fingerprintsQ.data ?? []), [recon.movementsQ.data, recon.fingerprintsQ.data])
   const iditLines = data.current ? data.linesQ.data ?? null : null
   const hasIdit = !!iditLines
@@ -89,6 +98,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
     const r = reconcileExpenses({
       movements: recon.movementsQ.data.map((m) => ({ ...m, category: m.category_id ? cats.get(m.category_id) ?? null : null })), expenses: recon.expensesQ.data, decisions: recon.decisionsQ.data, aliases: recon.aliasesQ.data,
       coveredMonths: coveredMonths(recon.syncsQ.data ?? []), ownerTransferIds: new Set(owner.keys()), links: recon.linksQ.data ?? [], seriesRules: recon.rulesQ.data ?? [],
+      categoryRules: catRules, approvals, // Repair 82
     })
     const movDate = new Map(movements.map((m) => [m.id, m.txn_date]))
     return {
@@ -96,7 +106,7 @@ export default function PnlTab({ today, vatBp }: { today: string; vatBp: number 
       missing: r.movements.filter((x) => x.status === 'missing').map((x) => ({ id: x.m.id, date: x.m.txn_date, merchant: x.m.description, amount: x.m.amount })),
       pending: (data.forwardsQ.data ?? []).map((f) => ({ date: movDate.get(f.movement_id) ?? f.created_at.slice(0, 10), subject: f.subject ?? '' })),
     }
-  }, [compare, recon.movementsQ.data, recon.expensesQ.data, recon.decisionsQ.data, recon.aliasesQ.data, recon.syncsQ.data, recon.linksQ.data, recon.rulesQ.data, movements, cats, owner, year, vatBp, data.forwardsQ.data])
+  }, [compare, recon.movementsQ.data, recon.expensesQ.data, recon.decisionsQ.data, recon.aliasesQ.data, recon.syncsQ.data, recon.linksQ.data, recon.rulesQ.data, movements, cats, owner, year, vatBp, data.forwardsQ.data, catRules, approvals])
 
   const loading = data.loading || recon.loading || payrollQ.isLoading
   const error = data.error ?? recon.error // a payslip query failure never blocks the P&L — payroll falls back to the estimate

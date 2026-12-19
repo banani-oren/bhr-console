@@ -105,3 +105,26 @@ export async function sendToSelf(f: Fetch, token: string, m: { subject: string; 
   })
   return { ok: r.status === 202 || r.status === 200, status: r.status }
 }
+
+// ── Repair 82 (READ-ONLY search + the delete of a QA draft only) ──
+export type ContactMessage = { id: string; subject: string; fromAddress: string; fromName: string; replyTo: string[]; otherAddresses: string[]; receivedAt: string; bodyPreview: string; hasAttachments: boolean }
+/** GET /me/messages?$search="<kql>" with the reply-to / to / cc addresses — to find who at a supplier sends invoices. READ-ONLY. */
+export async function searchContacts(f: Fetch, token: string, kql: string, top = 40): Promise<ContactMessage[]> {
+  const q = `$search=${encodeURIComponent(`"${kql.replace(/"/g, '')}"`)}&$top=${top}&$select=id,subject,from,replyTo,toRecipients,ccRecipients,receivedDateTime,hasAttachments,bodyPreview`
+  const r = await f(`${GRAPH}/me/messages?${q}`, { method: 'GET', headers: auth(token) })
+  if (r.status === 401 || r.status === 403) throw new GraphError('graph_forbidden', r.status)
+  if (r.status === 429) throw new GraphError('throttled', r.status)
+  if (!r.ok) throw new GraphError('graph_error', r.status)
+  type A = { emailAddress?: { address?: string; name?: string } }
+  const j = (await r.json()) as { value?: (RawMsg & { replyTo?: A[]; ccRecipients?: A[] })[] }
+  const addr = (a: A[] | undefined) => (a ?? []).map((x) => (x.emailAddress?.address ?? '').toLowerCase()).filter(Boolean)
+  return (j.value ?? []).map((m) => ({
+    id: m.id, subject: m.subject ?? '', fromAddress: (m.from?.emailAddress?.address ?? '').toLowerCase(), fromName: m.from?.emailAddress?.name ?? '',
+    replyTo: addr(m.replyTo), otherAddresses: [...addr(m.toRecipients), ...addr(m.ccRecipients)], receivedAt: m.receivedDateTime ?? '', bodyPreview: m.bodyPreview ?? '', hasAttachments: !!m.hasAttachments,
+  }))
+}
+/** DELETE /me/messages/{id} — used ONLY for a [TEST-R82] draft the QA created (the handler checks the subject + recipient). */
+export async function deleteMessage(f: Fetch, token: string, messageId: string): Promise<{ ok: boolean; status: number }> {
+  const r = await f(`${GRAPH}/me/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE', headers: auth(token) })
+  return { ok: r.status === 204 || r.status === 200, status: r.status }
+}

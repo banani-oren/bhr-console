@@ -11,6 +11,10 @@
 // Repair 72 (additive): "הערה שלי" + "בדוק" in the row panel (ReconNotes → recon-note-check: Claude routes the note, noteChecks.ts
 // verifies it against our sources) + "אשר והחל" (Oren's click only): "מכוסה בחשבונית מרוכזת N" links + the supplier rule;
 // a note icon on rows with notes, filter "עם הערה / בדיקה נכשלה", and "הערות שלי" in the PDF.
+// Repair 82 (Oren 19/12/2026 "אל תחליט לבד אף פעם"): a judgement (פרטי / לא דורש חשבונית) applies alone only by a rule Oren
+// approved — otherwise the row shows "הצעה: …?" + אשר / לא / אשר ככלל; "כללים שאישרת" lists every approved rule with "בטל כלל".
+// "בקש חשבונית מהספק" finds the supplier's contact and prepares a DRAFT in Oren's Outlook (never sent by the console); a batch
+// action prepares one draft per supplier for every missing row of the month.
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -23,14 +27,16 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { HE_MONTHS } from '@/lib/cashflow'
 import { cardLabel } from '@/lib/financeMoney'
 import {
-  invoiceRequestText, reconcileExpenses, reconMonth, supplierKey, EXPENSE_STATUS_LABEL, STATUS_LABEL,
-  type ExpenseResult, type MovementResult, type ReconMovement,
+  invoiceRequestText, reconcileExpenses, reconMonth, supplierKey, toCategoryRules, EXPENSE_STATUS_LABEL, STATUS_LABEL,
+  type ExpenseResult, type MovementResult, type ReconMovement, type RuleApproval,
 } from '@/lib/expenseMatch'
 import {
   RECON_INVALIDATE, addAlias, addDecision, closeMonth, coveredMonths, reconErrorText, revokeDecision, saveMovementLabel, syncPaperlessExpenses, useReconData,
   addNote, applyNotePlan, checkReconNote, revokeLink, revokeRule, updateNoteText,
   type PaperlessExpenseView, type ReconNote,
+  approveBuiltIn, approveCategoryRule, rejectProposal,
 } from '@/lib/expenseReconData'
+import { ApprovedRulesSection, BatchRequestDialog, RequestDialog } from '@/components/cashflow/ReconRequests'
 import ReconNotes, { NoteIcon, noteFailed } from '@/components/cashflow/ReconNotes'
 import { resultLine } from '@/lib/noteChecks'
 import { downloadReconPdf, type ReconPdfData, type ReconPdfRow } from '@/lib/expenseReconPdf'
@@ -62,7 +68,7 @@ const CHIP: Record<string, string> = {
   documented: 'bg-green-100 text-green-800', suggested: 'bg-amber-100 text-amber-800', missing: 'bg-red-100 text-red-800',
   pending_source: 'bg-slate-100 text-slate-700 border border-dashed border-slate-400', not_required: 'bg-slate-100 text-slate-700', private: 'bg-violet-100 text-violet-800',
 }
-const FLAG_LABEL: Record<string, string> = { invoice_requested: 'נשלחה בקשה לספק', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא' }
+const FLAG_LABEL: Record<string, string> = { invoice_requested: 'התבקשה חשבונית', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא' }
 const HOW_LABEL: Record<string, string> = {
   confirmed: 'אושר ידנית', amount_date_name: 'סכום + תאריך + שם', alias: 'לפי כינוי ספק', unique_amount_date: 'סכום + תאריך (יחיד)', installments: 'כמה חיובים ↔ מסמך אחד', suggested: 'מוצע',
   covered_series: 'חשבונית מס מרוכזת', series: 'סדרת תשלומים ↔ מסמך אחד (עד 12 חודשים)', // Repair 72
@@ -84,6 +90,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const [closeOpen, setCloseOpen] = useState(false)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [noteFilter, setNoteFilter] = useState<'all' | 'with' | 'failed'>('all') // Repair 72
+  const [batchOpen, setBatchOpen] = useState(false) // Repair 82
 
   const cats = useMemo(() => new Map((data.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [data.categoriesQ.data])
   const expensesById = useMemo(() => new Map((data.expensesQ.data ?? []).map((e) => [e.id, e])), [data.expensesQ.data])
@@ -99,8 +106,16 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       expenses: data.expensesQ.data, decisions: data.decisionsQ.data, aliases: data.aliasesQ.data, coveredMonths: covered,
       ownerTransferIds: new Set(owner.keys()),
       links: data.linksQ.data ?? [], seriesRules: data.rulesQ.data ?? [], // Repair 72
+      categoryRules: data.categoryRulesQ.data ? toCategoryRules(data.categoryRulesQ.data, cats) : [], approvals: (data.approvalsQ.data ?? []) as RuleApproval[], // Repair 82
     })
-  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered, owner, data.linksQ.data, data.rulesQ.data])
+  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered, owner, data.linksQ.data, data.rulesQ.data, data.categoryRulesQ.data, data.approvalsQ.data])
+  const decidedAt = useMemo(() => new Map((data.decisionsQ.data ?? []).map((d) => [d.id, d.created_at])), [data.decisionsQ.data])
+  // Repair 82: the latest draft per movement ("טיוטה מחכה באאוטלוק")
+  const draftOf = useMemo(() => {
+    const out = new Map<string, { web_link: string | null; created_at: string; to: string | null }>()
+    for (const q of data.requestsQ.data ?? []) if (q.status === 'drafted') for (const id of q.movement_ids) if (!out.has(id)) out.set(id, { web_link: q.web_link, created_at: q.created_at, to: q.to_address })
+    return out
+  }, [data.requestsQ.data])
   // Repair 72: a row's notes = its own + the supplier-wide notes of the same merchant (newest first)
   const notesOf = useMemo(() => {
     const byRow = new Map<string, ReconNote[]>(), bySup = new Map<string, ReconNote[]>()
@@ -178,6 +193,17 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     const plan = n.last_check_result?.apply
     if (!plan) throw new Error('אין מה להחיל')
     await applyNotePlan(n, plan, { pickExpenseId, merchantNorm: m.merchant_norm })
+  })
+  // Repair 82: Oren's answer to a suggestion — "אשר" (this row), "לא" (remembered), "אשר ככלל" (the rule applies alone from now on)
+  const acceptProposal = (x: MovementResult) => act(`pa:${x.m.id}`, async () => {
+    const p = x.proposal!
+    await addDecision({ movement_id: x.m.id, decision: p.status === 'private' ? 'private' : 'no_invoice', reason: p.status === 'private' ? null : p.why })
+  })
+  const declineProposal = (x: MovementResult) => act(`pn:${x.m.id}`, () => rejectProposal(x.m.id, x.proposal!.ruleKey))
+  const approveRule = (x: MovementResult) => act(`pr:${x.m.id}`, async () => {
+    const p = x.proposal!
+    if (p.ruleKey === 'owner_transfer' || p.ruleKey === 'payroll') return approveBuiltIn(p.ruleKey, p.ruleLabel)
+    if (p.ruleKey.startsWith('category:')) return approveCategoryRule(p.ruleKey.slice(9), p.ruleLabel)
   })
   const confirmedDecisionOf = (x: MovementResult) => (data.decisionsQ.data ?? []).find((d) => !d.revoked_at && d.decision === 'confirm_match' && d.movement_id === x.m.id)?.id ?? null
   const sync = async () => {
@@ -283,6 +309,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                     {x.status === 'documented' && x.how !== 'covered_series' && (confirmedDecisionOf(x)
                       ? <Button size="xs" variant="ghost" onClick={() => void revoke(confirmedDecisionOf(x)!)} disabled={busy != null} data-testid="recon-undo-confirm"><Undo2 className="size-3" /> בטל אישור</Button>
                       : <Button size="xs" variant="ghost" onClick={() => void reject(x)} disabled={busy != null} data-testid="recon-reject">לא זה</Button>)}
+                    {x.proposal && x.status !== 'documented' && <span className="flex w-full flex-wrap items-center gap-1 rounded border border-dashed border-violet-300 bg-violet-50 px-1.5 py-0.5" data-testid="recon-proposal" data-rule={x.proposal.ruleKey}>
+                      <span className="text-[11px] font-medium text-violet-900">הצעה: {x.proposal.status === 'private' ? 'פרטי' : 'לא דורש חשבונית'}?</span>
+                      <Button size="xs" onClick={() => void acceptProposal(x)} disabled={busy != null} data-testid="recon-proposal-yes"><Check className="size-3" /> אשר</Button>
+                      <Button size="xs" variant="outline" onClick={() => void declineProposal(x)} disabled={busy != null} data-testid="recon-proposal-no">לא</Button>
+                      {(x.proposal.ruleKey.startsWith('category:') || x.proposal.ruleKey === 'owner_transfer' || x.proposal.ruleKey === 'payroll') &&
+                        <Button size="xs" variant="ghost" onClick={() => void approveRule(x)} disabled={busy != null} title={`מעכשיו: ${x.proposal.ruleLabel}`} data-testid="recon-proposal-rule">אשר ככלל</Button>}
+                    </span>}
                     {(x.status === 'missing' || x.status === 'pending_source') && <>
                       <Button size="xs" variant="outline" onClick={() => void decide(x.m, 'private')} disabled={busy != null} data-testid="recon-private">פרטי</Button>
                       <Button size="xs" variant="outline" onClick={() => setReasonFor(x.m)} disabled={busy != null} data-testid="recon-no-invoice">לא דורש חשבונית</Button>
@@ -292,7 +325,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                     {(x.status === 'private' || x.status === 'not_required') && (() => {
                       const d = [...x.flags].reverse().find((f) => f.decision === (x.status === 'private' ? 'private' : 'no_invoice'))
                       return d ? <Button size="xs" variant="ghost" onClick={() => void revoke(d.id)} disabled={busy != null} data-testid="recon-undo"><Undo2 className="size-3" /> בטל</Button>
-                        : <span className="text-[11px] text-muted-foreground">{x.auto ? 'אוטומטי' : 'לפי הקטגוריה'}</span>
+                        : <span className="text-[11px] text-muted-foreground">{x.auto === 'rule' ? 'לפי כלל שאישרת' : x.auto ? 'אוטומטי' : 'לפי הקטגוריה'}</span>
                     })()}
                   </div>
   )
@@ -322,10 +355,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                   {(x.status === 'documented' || x.status === 'suggested') && x.expenseIds.map((id) => <span key={id}>{docLine(id)}</span>)}
                   {x.flags.filter((f) => FLAG_LABEL[f.decision]).map((f) => (
                     <span key={f.id} className="me-1 mt-0.5 inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 text-[11px] text-sky-800" data-testid={`recon-flag-${f.decision}`}>
-                      {FLAG_LABEL[f.decision]}
+                      {FLAG_LABEL[f.decision]}{f.decision === 'invoice_requested' && decidedAt.get(f.id) ? ` ${dmy(new Date(decidedAt.get(f.id)!).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' })).slice(0, 5)}` : ''}
                       <button type="button" aria-label="בטל" title="בטל" className="cursor-pointer" disabled={busy != null} onClick={() => void revoke(f.id)}><X className="size-3" /></button>
                     </span>
                   ))}
+                  {x.status !== 'documented' && draftOf.get(x.m.id) && (() => { const d = draftOf.get(x.m.id)!; return (
+                    <span className="me-1 mt-0.5 inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 text-[11px] text-sky-800" data-testid="recon-draft-waiting">טיוטה מחכה באאוטלוק{d.to ? ` · ${d.to}` : ''}
+                      {d.web_link && <a href={d.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח <ExternalLink className="size-3" /></a>}</span>) })()}
                   {x.status === 'missing' && (() => {
                     const ms = mailRows.get(x.m.id)
                     if (!ms) return null
@@ -354,7 +390,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                   <span className={cn('inline-block rounded px-1.5 py-0.5 text-xs', CHIP[x.status])} data-testid="recon-chip">{x.status === 'pending_source' ? 'ממתין לנתוני פייפרלס' : x.how === 'covered_series' && x.status === 'documented' ? `✅ מכוסה בחשבונית מרוכזת ${expensesById.get(x.expenseIds[0])?.doc_number ?? ''}`.trim() : STATUS_LABEL[x.status]}</span>
                   {x.how && x.status === 'documented' && <span className="block text-[11px] text-muted-foreground">{HOW_LABEL[x.how]}{x.covered === 'rule' ? ' · לפי כלל הספק' : ''}</span>}
                   {x.how === 'series' && x.status === 'suggested' && <span className="block text-[11px] text-muted-foreground" data-testid="recon-how-series">{HOW_LABEL.series}</span>}
-                  {x.auto && <span className="block text-[11px] text-muted-foreground" data-testid="recon-auto">אוטומטי · {x.auto === 'owner' ? 'דף החשבון הפרטי' : 'תשלום משכורות'}</span>}
+                  {x.auto && <span className="block text-[11px] text-muted-foreground" data-testid="recon-auto">{x.auto === 'rule' ? 'לפי כלל שאישרת' : `אוטומטי · ${x.auto === 'owner' ? 'דף החשבון הפרטי' : 'תשלום משכורות'}`}</span>}
                 </td>
                 <td className="px-2 py-1.5">
                   {actionsEl(x)}
@@ -395,6 +431,9 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     )
   }
   const missingRows = [...mo.rows.missing, ...mo.rows.pending_source]
+  // Repair 82: rows a request can go out for (no proposal waiting, no Oren decision yet)
+  const requestable = missingRows.filter((x) => !x.proposal)
+  const batchSuppliers = new Set(requestable.map((x) => x.m.merchant_norm)).size
 
   return (
     <div className="space-y-3" data-testid="recon-tab" dir="rtl">
@@ -449,7 +488,10 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
 
       <InvoiceMailPanel month={ym} monthLabel={ymLabel(ym)} missing={mo.rows.missing} buildPdfData={pdfData} onChanged={refresh} onIngested={onIngested} />
 
-      {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: rowsEl({ rows: missingRows, kind: 'missing' }) })}
+      {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: <>
+        {batchSuppliers > 0 && <div className="flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" onClick={() => setBatchOpen(true)} disabled={busy != null} data-testid="recon-batch-request">הכן בקשות לכל החסרות ({batchSuppliers} ספקים)</Button>
+          <span className="text-[11px] text-muted-foreground">טיוטה אחת לכל ספק בתיקיית הטיוטות באאוטלוק — אתה שולח</span></div>}
+        {rowsEl({ rows: missingRows, kind: 'missing' })}</> })}
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}
       {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
           onRevoke={(id) => void revoke(id)} onManual={(e) => setManualFor(expensesById.get(e.id) ?? null)} /></> })}
@@ -458,11 +500,17 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       {sectionEl({ id: 'documented', title: 'מתועד', rows: mo.rows.documented.length, sum: mo.documented, tone: 'text-green-800', collapsed: true, children: rowsEl({ rows: mo.rows.documented, kind: 'documented' }) })}
       {sectionEl({ id: 'not_required', title: 'לא דורש חשבונית', rows: mo.rows.not_required.length, sum: mo.notRequired, collapsed: true, children: rowsEl({ rows: mo.rows.not_required, kind: 'not_required' }) })}
       {sectionEl({ id: 'private', title: 'פרטי', rows: mo.rows.private.length, sum: mo.privateSum, tone: 'text-violet-800', collapsed: true, children: rowsEl({ rows: mo.rows.private, kind: 'private' }) })}
+      <ApprovedRulesSection approvals={data.approvalsQ.data ?? []} categoryRules={data.categoryRulesQ.data ?? []} cats={cats} seriesRules={data.rulesQ.data ?? []}
+        aliases={data.aliasesQ.data ?? []} expensesById={expensesById} busy={busy != null} act={act} />
 
       <ReasonDialog m={reasonFor} onClose={() => setReasonFor(null)} busy={busy != null}
         onSave={(m, reason) => void act(`n:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'no_invoice', reason }); setReasonFor(null) })} />
-      <RequestDialog m={requestFor} onClose={() => setRequestFor(null)} busy={busy != null}
-        onMark={(m) => void act(`q:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'invoice_requested' }); setRequestFor(null) })} />
+      <RequestDialog key={requestFor?.id ?? 'none'} m={requestFor} onClose={() => setRequestFor(null)} busy={busy != null} text={requestFor ? invoiceRequestText(requestFor) : ''}
+        siblings={requestFor ? requestable.filter((x) => x.m.merchant_norm === requestFor.merchant_norm).map((x) => x.m) : []}
+        onMark={(m) => void act(`q:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'invoice_requested' }); setRequestFor(null) })}
+        onDrafted={(ids) => void act('drafted', async () => { for (const id of ids) await addDecision({ movement_id: id, decision: 'invoice_requested' }) })} />
+      {batchOpen && <BatchRequestDialog open={batchOpen} onClose={() => setBatchOpen(false)} monthLabel={ymLabel(ym)} rows={requestable.map((x) => x.m)}
+        onDrafted={(ids) => void act('drafted', async () => { for (const id of ids) await addDecision({ movement_id: id, decision: 'invoice_requested' }) })} />}
       <ManualMatchDialog e={manualFor} onClose={() => setManualFor(null)} result={result} busy={busy != null}
         onPick={(e, m) => void act(`m:${e.id}`, async () => { await addDecision({ movement_id: m.id, paperless_expense_id: e.id, decision: 'confirm_match' }); await addAlias(m.merchant_norm, supplierKey(e), e.supplier); setManualFor(null) })} />
       <Dialog open={closeOpen} onOpenChange={(o) => { if (!o) setCloseOpen(false) }}>
@@ -539,27 +587,6 @@ function ReasonDialog({ m, onClose, onSave, busy }: { m: ReconMovement | null; o
         <div className="flex justify-start gap-2">
           <Button disabled={busy || !reason.trim()} onClick={() => m && onSave(m, reason.trim())} data-testid="recon-reason-save">שמור</Button>
           <Button variant="outline" onClick={() => { onClose(); setReason('') }}>ביטול</Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function RequestDialog({ m, onClose, onMark, busy }: { m: ReconMovement | null; onClose: () => void; onMark: (m: ReconMovement) => void; busy: boolean }) {
-  const [copied, setCopied] = useState(false)
-  const text = m ? invoiceRequestText(m) : ''
-  return (
-    <Dialog open={!!m} onOpenChange={(o) => { if (!o) { onClose(); setCopied(false) } }}>
-      <DialogContent dir="rtl" className="sm:max-w-lg" data-testid="recon-request-dialog">
-        <DialogHeader>
-          <DialogTitle>בקשת חשבונית מהספק</DialogTitle>
-          <DialogDescription>הנוסח להעתקה — שום דבר לא נשלח מהקונסול.</DialogDescription>
-        </DialogHeader>
-        <textarea readOnly value={text} rows={7} className="w-full rounded-md border bg-muted/30 p-2 text-sm" data-testid="recon-request-text" />
-        <div className="flex flex-wrap justify-start gap-2">
-          <Button variant="outline" onClick={() => { void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => setCopied(false)) }} data-testid="recon-request-copy"><Copy className="size-4" /> {copied ? 'הועתק ✓' : 'העתק'}</Button>
-          <Button disabled={busy} onClick={() => m && onMark(m)} data-testid="recon-request-mark">סמן כנשלחה בקשה</Button>
-          <Button variant="ghost" onClick={() => { onClose(); setCopied(false) }}>סגור</Button>
         </div>
       </DialogContent>
     </Dialog>

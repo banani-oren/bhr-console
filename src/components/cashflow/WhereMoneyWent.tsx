@@ -18,6 +18,8 @@ import {
   type CatRow, type FinMov,
 } from '@/lib/financeMoney'
 import { syncFinance } from '@/lib/outlookMail'
+import { PRIVATE_CATEGORY, PRIVATE_SUGGESTION, toCategoryRules, unapprovedPrivate, type RuleApproval } from '@/lib/expenseMatch'
+import { RECON_KEYS, useCategoryRules, useReconDecisions, useRuleApprovals } from '@/lib/expenseReconData'
 import { cn } from '@/lib/utils'
 
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -75,7 +77,23 @@ export default function WhereMoneyWent({ today, schedules, vatBp, advanceBp }: {
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [needsConsent, setNeedsConsent] = useState(false)
 
-  const data = useMemo(() => (movQ.data && catQ.data ? monthSpending(movQ.data, catQ.data, ym) : null), [movQ.data, catQ.data, ym])
+  // Repair 82: "פרטי בכרטיס העסקי" that Oren neither marked nor approved by a rule is shown under "לא משויך" with "הצעה: …?"
+  const rulesQ = useCategoryRules(), apprQ = useRuleApprovals(), decQ = useReconDecisions()
+  const suggested = useMemo(() => {
+    const out = new Set<string>()
+    if (!movQ.data || !catQ.data || !rulesQ.data || !apprQ.data) return out
+    const names = new Map(catQ.data.map((c) => [c.id, c.name]))
+    const rules = toCategoryRules(rulesQ.data, names)
+    const marked = new Set((decQ.data ?? []).filter((d) => !d.revoked_at && d.decision === 'private' && d.movement_id).map((d) => d.movement_id!))
+    for (const m of movQ.data) {
+      const category = m.category_id ? names.get(m.category_id) ?? null : null
+      if (category === PRIVATE_CATEGORY && !marked.has(m.id) && unapprovedPrivate({ ...m, category }, rules, apprQ.data as RuleApproval[])) out.add(m.id)
+    }
+    return out
+  }, [movQ.data, catQ.data, rulesQ.data, apprQ.data, decQ.data])
+  const movs = useMemo(() => (movQ.data && suggested.size ? movQ.data.map((m) => (suggested.has(m.id) ? { ...m, category_id: null } : m)) : movQ.data), [movQ.data, suggested])
+  const suggestedMerchants = useMemo(() => new Set((movQ.data ?? []).filter((m) => suggested.has(m.id)).map((m) => m.merchant_norm)), [movQ.data, suggested])
+  const data = useMemo(() => (movs && catQ.data ? monthSpending(movs, catQ.data, ym) : null), [movs, catQ.data, ym])
   const recon = useMemo(() => (movQ.data ? reconcile(movQ.data, ym, today) : []), [movQ.data, ym, today])
   const pending = useMemo(() => (ym === today.slice(0, 7) && movQ.data ? cardChargesNote(schedules, movQ.data, ym, today).filter((c) => !c.done) : []), [schedules, movQ.data, ym, today])
   const factor = revenueFactor(vatBp, advanceBp)
@@ -247,16 +265,16 @@ export default function WhereMoneyWent({ today, schedules, vatBp, advanceBp }: {
       </CardContent>
       <DrillDownDialog spec={drill} onClose={() => setDrill(null)} onOpenDeal={() => undefined} />
       {data?.unassigned && catQ.data && (
-        <AssignDialog open={assignOpen} onClose={() => setAssignOpen(false)} merchants={data.unassignedMerchants}
+        <AssignDialog open={assignOpen} onClose={() => setAssignOpen(false)} merchants={data.unassignedMerchants} suggestedMerchants={suggestedMerchants}
           categories={catQ.data.filter((c) => c.name !== 'לא משויך')}
-          onDone={() => { void qc.invalidateQueries({ queryKey: CF_KEYS.movements }) }} />
+          onDone={() => { void qc.invalidateQueries({ queryKey: CF_KEYS.movements }); void qc.invalidateQueries({ queryKey: RECON_KEYS.categoryRules }) }} />
       )}
     </Card>
   )
 }
 
-function AssignDialog({ open, onClose, merchants, categories, onDone }: {
-  open: boolean; onClose: () => void
+function AssignDialog({ open, onClose, merchants, categories, onDone, suggestedMerchants }: {
+  open: boolean; onClose: () => void; suggestedMerchants?: Set<string>
   merchants: { merchant: string; description: string; count: number; amount: number }[]
   categories: { id: string; name: string; savable: boolean }[]
   onDone: () => void
@@ -285,7 +303,7 @@ function AssignDialog({ open, onClose, merchants, categories, onDone }: {
         <div className="max-h-[60vh] space-y-1 overflow-y-auto">
           {merchants.map((m) => (
             <div key={m.merchant} className="flex items-center gap-2 rounded border px-2 py-1.5 text-sm" data-testid="wm-assign-row" data-merchant={m.merchant}>
-              <span className="min-w-0 flex-1 truncate" title={m.description}>{m.description}</span>
+              <span className="min-w-0 flex-1 truncate" title={m.description}>{m.description}{suggestedMerchants?.has(m.merchant) && <span className="ms-1 rounded bg-violet-50 px-1 text-[11px] text-violet-900" data-testid="wm-assign-suggestion">{PRIVATE_SUGGESTION}</span>}</span>
               <span className="shrink-0 text-xs text-muted-foreground">{m.count} ·</span>
               <span dir="ltr" className="w-20 shrink-0 text-left tabular-nums">{money(m.amount)}</span>
               {done[m.merchant] ? (

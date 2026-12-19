@@ -11,7 +11,7 @@
 // Cron (shared secret, no user): tick = dispatch the queue + advance the monthly run (E): sync → search → notify.
 // Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
 // code against a MOCK Microsoft. No environment flag swaps the mock in production. One attempt per send; no automatic retry.
-import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement, type ReconLink, type ReconSeriesRule } from './lib/expenseMatch.ts'
+import { coveredMonths, reconcileExpenses, reconMonth, invoiceRequestText, type ReconDecision, type ReconExpense, type ReconAlias, type ReconMovement, type ReconLink, type ReconSeriesRule, toCategoryRules, CATEGORY_RULE_COLS, APPROVAL_COLS, type RuleApproval } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import {
   amountSearchAmounts, buildAmountKql, buildKql, daysBetween, DOUBLE_CLICK_MS, FOUND_SCORE, isWorkingTime, iditDraftHtml, iditPdfName, iditSubject, isKartessetFor, jerusalemDate,
@@ -20,7 +20,8 @@ import {
 } from './lib/invoiceMail.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshMailRwTokens, type Fetch, type MsCfg } from './lib/msGraph.ts'
-import { attachmentMeta, attachmentNames, createDraft, forwardMessage, GraphError, messageBody, searchMessages, sendToSelf, sentTo } from './lib/msMail.ts'
+import { attachmentMeta, attachmentNames, createDraft, deleteMessage, forwardMessage, GraphError, messageBody, searchContacts, searchMessages, sendToSelf, sentTo } from './lib/msMail.ts'
+import { chooseContact, contactKql, isEmail, isForeignSupplier, isNoReply, rankContacts, requestHtml, requestSubject, senderMatches, siteContacts, sitePages, supplierDomains, TEST_PREFIX, type RequestLine, type SupplierContact } from './lib/supplierContact.ts'
 import {
   classifyAttachment, correlate, documentStatus, htmlToText, invoiceLink, parseNotification, priorForward, PAPERLESS_NOTIFY_FROM,
   type FwdRow, type NotifyMsg, type SentMessage,
@@ -67,8 +68,8 @@ async function page(admin: Sb, table: string, cols: string) {
   }
 }
 export async function loadRecon(admin: Sb): Promise<Recon> {
-  const [movs, cats, exps, decs, aliases, syncs, settings, fps, links, rules] = await Promise.all([
-    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency, reference'),
+  const [movs, cats, exps, decs, aliases, syncs, settings, fps, links, rules, catRules, approvals] = await Promise.all([
+    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, provider_category, original_amount, original_currency, reference'),
     admin.from('finance_categories').select('id, name').then(must),
     page(admin, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
     admin.from('expense_recon_decisions').select('*').then(must),
@@ -78,6 +79,8 @@ export async function loadRecon(admin: Sb): Promise<Recon> {
     page(admin, 'private_credit_fingerprints', 'id, txn_date, amount, reference'), // Repair 71
     admin.from('movement_document_links').select('movement_id, paperless_expense_id, revoked_at').is('revoked_at', null).then(must), // Repair 72
     admin.from('recon_series_rules').select('id, paperless_expense_id, merchant_norms, payment_amount, revoked_at').is('revoked_at', null).then(must), // Repair 72
+    admin.from('finance_category_rules').select(CATEGORY_RULE_COLS).then(must), // Repair 82
+    admin.from('recon_rule_approvals').select(APPROVAL_COLS).then(must), // Repair 82
   ])
   const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
   const movements = movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[]
@@ -88,6 +91,7 @@ export async function loadRecon(admin: Sb): Promise<Recon> {
     decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
     coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
     ownerTransferIds: new Set(owner.keys()),
+    categoryRules: toCategoryRules(catRules as Parameters<typeof toCategoryRules>[0], catName), approvals: approvals as RuleApproval[], // Repair 82
     links: links as ReconLink[],
     seriesRules: (rules as Record<string, unknown>[]).map((r) => ({ ...r, payment_amount: dec(r.payment_amount) })) as unknown as ReconSeriesRule[],
   })
@@ -561,6 +565,157 @@ async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<Han
   return ok({ drafted: true, web_link: r.webLink, missing_kartesset: missingKartesset })
 }
 
+// ── Repair 82 Part B: "בקש חשבונית מהספק" — the right contact per supplier + a DRAFT in Oren's Outlook (never sent by the console) ──
+const CONTACT_MAX = 40
+const CONTACT_FRESH_DAYS = 30
+const PAGE_MS = 6000
+/** GET one page of the supplier's own site (https only, ≤ 6 s, ≤ 400 KB of text) — best effort, never throws */
+async function fetchPage(f: Fetch, url: string): Promise<string> {
+  try {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), PAGE_MS)
+    const r = await f(url, { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; BHR-Console)' }, signal: ctl.signal } as RequestInit)
+    clearTimeout(t)
+    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('html')) return ''
+    return (await r.text()).slice(0, 400_000)
+  } catch { return '' }
+}
+type MovRow = { id: string; source: string; account_ref: string; txn_date: string; description: string; merchant_norm: string; amount: unknown; kind: string; original_currency: string | null; original_amount: unknown; reference: string | null }
+async function movementsOf(admin: Sb, keys: string[]): Promise<MovRow[]> {
+  if (!keys.length) return []
+  return must(await admin.from('finance_movements').select('id, source, account_ref, txn_date, description, merchant_norm, amount, kind, original_currency, original_amount, reference').in('merchant_norm', keys).order('txn_date', { ascending: false }).limit(2000)) as MovRow[]
+}
+/** contacts { supplier_keys, refresh?, preview? } — per supplier (merchant_norm): saved → portal list → mailbox (24 months) → the site → none */
+export async function resolveContacts(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const keys = [...new Set((Array.isArray(body.supplier_keys) ? body.supplier_keys : []).map((k) => String(k ?? '').trim()).filter((k) => k && k.length <= 200))]
+  if (!keys.length || keys.length > CONTACT_MAX) return fail('bad_request', `בחר בין 1 ל-${CONTACT_MAX} ספקים`)
+  const refresh = body.refresh === true, preview = body.preview === true
+  const t0 = Date.now(), budget = deps.budgetMs ?? 100_000
+  const today = jerusalemDate(deps.now())
+  const saved = must(await deps.admin.from('supplier_contacts').select('*').in('supplier_key', keys)) as (SupplierContact & { last_verified: string })[]
+  const savedOf = new Map(saved.map((c) => [c.supplier_key, c]))
+  const movs = await movementsOf(deps.admin, keys)
+  const { data: aliasRows } = await deps.admin.from('supplier_aliases').select('merchant_norm, supplier_name, supplier_key').in('merchant_norm', keys)
+  const out: (SupplierContact & { cached?: boolean })[] = []
+  let token: string | null = null, mailError: string | null = null, partial = false
+  for (const key of keys) {
+    const s = savedOf.get(key)
+    const fresh = s && (s.source === 'manual' || Date.now() - Date.parse(s.last_verified) < CONTACT_FRESH_DAYS * 86400_000)
+    if (s && (fresh && !refresh || s.source === 'manual')) { out.push({ ...s, cached: true }); continue }
+    if (Date.now() - t0 > budget) { partial = true; continue }
+    const mine = movs.filter((m) => m.merchant_norm === key)
+    const desc = mine[0]?.description?.trim() || key
+    const aliasNames = ((aliasRows ?? []) as { merchant_norm: string; supplier_name: string | null; supplier_key: string }[]).filter((a) => a.merchant_norm === key).map((a) => a.supplier_name ?? a.supplier_key)
+    // a QA tag ("[TEST-R82] …") is not a supplier word
+    const untag = (x: string) => x.replace(/\[test-[a-z0-9]+\]\s*/gi, '')
+    const terms = termsFor({ description: untag(desc), merchant_norm: untag(key) }, aliasNames)
+    const currency = mine.find((m) => m.original_currency && m.original_currency !== 'ILS')?.original_currency ?? null
+    let ranked: ReturnType<typeof rankContacts> = []
+    let domains = [...terms.domains]
+    const kql = contactKql(terms, today)
+    // the portal list needs no mailbox
+    let c = chooseContact({ supplier_key: key, supplier_name: desc, text: `${key} ${desc}`, ranked: [], foreign: !!currency })
+    if (c.channel !== 'portal' && kql && !mailError) {
+      if (!token) { const a = await access(deps); if ('error' in a) { mailError = String(a.error.json.error ?? 'mail'); } else token = a.token }
+      if (token) {
+        try {
+          const msgs = (await searchContacts(deps.f, token, kql, 40)).filter((m) => senderMatches(m, terms))
+          domains = [...new Set([...domains, ...supplierDomains(msgs)])]
+          ranked = rankContacts(msgs, { domains: domains.length ? domains : undefined, today })
+        } catch (e) { if (e instanceof GraphError && (e.status === 401 || e.status === 403)) mailError = MSG.consent; else if (e instanceof GraphError && e.code === 'throttled') { partial = true; break } }
+      }
+      let web: { address: string; score: number; url: string }[] = []
+      if (!ranked.length && domains.length) {
+        for (const d of domains.slice(0, 2)) {
+          for (const url of sitePages(d).slice(0, 3)) {
+            if (Date.now() - t0 > budget) break
+            const found = siteContacts(await fetchPage(deps.f, url), d)
+            if (found.length) { web = found.map((x) => ({ ...x, url })); break }
+          }
+          if (web.length) break
+        }
+      }
+      c = chooseContact({ supplier_key: key, supplier_name: desc, text: `${key} ${desc}`, ranked, web, foreign: !!currency })
+    }
+    c.foreign_supplier = isForeignSupplier({ name: desc, currency, address: c.address ?? null })
+    out.push(c)
+    if (!preview) {
+      await deps.admin.from('supplier_contacts').upsert({
+        supplier_key: key, supplier_name: desc.slice(0, 200), channel: c.channel, address: c.address ?? null, url: c.url ?? null, steps: c.steps ?? null,
+        source: c.source, source_detail: c.source_detail?.slice(0, 500) ?? null, source_date: c.source_date ?? null, confidence: c.confidence,
+        foreign_supplier: !!c.foreign_supplier, last_verified: deps.now().toISOString(), updated_at: deps.now().toISOString(), updated_by: deps.userId,
+      }, { onConflict: 'supplier_key' })
+    }
+  }
+  return ok({ contacts: out, partial, mail_error: mailError })
+}
+const DRAFT_MAX = 30
+const LAST4 = /^\d{4}$/
+/** draft_request { groups: [{ supplier_key, movement_ids, to?, lang? }], test? } → ONE draft per supplier in Oren's Drafts (POST /me/messages) */
+export async function draftRequests(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const groups = (Array.isArray(body.groups) ? body.groups : []) as Record<string, unknown>[]
+  if (!groups.length || groups.length > DRAFT_MAX) return fail('bad_request', `בין 1 ל-${DRAFT_MAX} ספקים בכל לחיצה`)
+  const test = body.test === true
+  const { data: settings } = await deps.admin.from('invoice_mail_settings').select('business_name, business_tax_id').limit(1).maybeSingle()
+  const business = { name: (settings?.business_name as string | null) || 'BANANI HR', taxId: (settings?.business_tax_id as string | null) ?? null }
+  const keys = groups.map((g) => String(g.supplier_key ?? ''))
+  const contacts = new Map(((must(await deps.admin.from('supplier_contacts').select('supplier_key, channel, address, supplier_name').in('supplier_key', keys))) as { supplier_key: string; channel: string; address: string | null; supplier_name: string | null }[]).map((c) => [c.supplier_key, c]))
+  const ids = groups.flatMap((g) => (Array.isArray(g.movement_ids) ? g.movement_ids : []).map(String))
+  if (!ids.length || ids.length > 300 || ids.some((i) => !UUID.test(i))) return fail('bad_request', 'חיובים לא תקינים')
+  const movs = new Map(((must(await deps.admin.from('finance_movements').select('id, source, account_ref, txn_date, description, merchant_norm, amount, kind, original_currency, original_amount, reference').in('id', ids))) as MovRow[]).map((m) => [m.id, m]))
+  const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+  const { data: recent } = await deps.admin.from('invoice_requests').select('supplier_key').eq('status', 'drafted').gte('created_at', since).lte('created_at', deps.now().toISOString())
+  const recentKeys = new Set(((recent ?? []) as { supplier_key: string }[]).map((r) => r.supplier_key))
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  const results: Record<string, unknown>[] = []
+  for (const g of groups) {
+    const key = String(g.supplier_key ?? '')
+    const mids = (Array.isArray(g.movement_ids) ? g.movement_ids : []).map(String)
+    const ms = mids.map((i) => movs.get(i)).filter((m): m is MovRow => !!m)
+    const res = (o: Record<string, unknown>) => results.push({ supplier_key: key, ...o })
+    if (!ms.length || ms.length !== mids.length || ms.some((m) => m.merchant_norm !== key || m.kind !== 'spend' || dec(m.amount) <= 0)) { res({ ok: false, code: 'bad_movements', error: 'החיובים אינם של הספק הזה' }); continue }
+    if (recentKeys.has(key)) { res({ ok: false, code: 'too_soon', error: 'טיוטה לספק הזה נוצרה זה עתה' }); continue }
+    const c = contacts.get(key)
+    let to = String(g.to ?? c?.address ?? '').trim().toLowerCase()
+    if (test) { if (to !== OREN_EMAIL) { res({ ok: false, code: 'test_recipient', error: 'טיוטת בדיקה רק לכתובת של אורן' }); continue } }
+    else if (!g.to && c?.channel === 'portal') { res({ ok: false, code: 'portal', error: 'ספק עם אזור אישי — מורידים את החשבונית משם' }); continue }
+    if (!isEmail(to) || isNoReply(to)) { res({ ok: false, code: 'bad_address', error: 'כתובת לא תקינה (או כתובת no-reply)' }); continue }
+    const name = (c?.supplier_name || ms[0].description || key).trim()
+    const currency = ms.find((m) => m.original_currency && m.original_currency !== 'ILS')?.original_currency ?? null
+    const lang = g.lang === 'en' || g.lang === 'he' ? g.lang : (isForeignSupplier({ name, currency, address: to }) ? 'en' : 'he')
+    const lines: RequestLine[] = ms.map((m) => ({
+      date: m.txn_date, amount: dec(m.amount), payer: m.source === 'bank' ? 'bank' : 'card', card4: m.source !== 'bank' && LAST4.test(m.account_ref) ? m.account_ref : null,
+      reference: m.reference, currency: m.original_currency, original_amount: m.original_amount == null ? null : dec(m.original_amount),
+    }))
+    const draft = { supplier: name, lines, business, replyTo: OREN_EMAIL, lang: lang as 'he' | 'en' }
+    const subject = (test ? TEST_PREFIX : '') + requestSubject(draft)
+    let r: { ok: boolean; status: number; id: string | null; webLink: string | null }
+    try { r = await createDraft(deps.f, a.token, { subject, html: requestHtml(draft), to: [to], attachments: [] }) } catch { r = { ok: false, status: 0, id: null, webLink: null } }
+    const row = must(await deps.admin.from('invoice_requests').insert({
+      supplier_key: key, supplier_name: name.slice(0, 200), movement_ids: mids, to_address: to, subject, lang, status: r.ok ? 'drafted' : 'failed',
+      graph_status: r.ok ? 'drafted' : `failed:${r.status || 'network'}`, graph_message_id: r.id, web_link: r.webLink, created_by: deps.userId, created_at: deps.now().toISOString(),
+    }).select('id').single()) as { id: string }
+    if (!r.ok) { res({ ok: false, code: 'draft_failed', error: 'יצירת הטיוטה נכשלה — לא נוצרה טיוטה', request_id: row.id }); continue }
+    if (g.to && !test && (!c || c.address !== to)) {
+      // the address Oren chose is remembered for the next request (source: manual)
+      await deps.admin.from('supplier_contacts').upsert({ supplier_key: key, supplier_name: name.slice(0, 200), channel: 'email', address: to, url: null, steps: null, source: 'manual', source_detail: null, source_date: null, confidence: 100, foreign_supplier: lang === 'en', last_verified: deps.now().toISOString(), updated_at: deps.now().toISOString(), updated_by: deps.userId }, { onConflict: 'supplier_key' })
+    }
+    res({ ok: true, request_id: row.id, web_link: r.webLink, to, subject, lang })
+  }
+  return ok({ results, drafted: results.filter((x) => x.ok).length })
+}
+/** delete_test_draft { request_id } — QA only: a [TEST-R82] draft addressed to Oren is removed from his Drafts */
+async function deleteTestDraft(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const id = String(body.request_id ?? '')
+  if (!UUID.test(id)) return fail('bad_request', 'בקשה לא תקינה')
+  const { data: row } = await deps.admin.from('invoice_requests').select('subject, to_address, graph_message_id').eq('id', id).maybeSingle()
+  if (!row || !String(row.subject).startsWith(TEST_PREFIX) || row.to_address !== OREN_EMAIL || !row.graph_message_id) return fail('forbidden', 'רק טיוטת בדיקה')
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  const r = await deleteMessage(deps.f, a.token, row.graph_message_id)
+  return r.ok ? ok({ deleted: true }) : fail('delete_failed', `מחיקה נכשלה (${r.status})`)
+}
+
 /** Repair 72: Oren's notes on charges of the month + their check result ("הערות שלי") */
 export async function monthNotes(admin: Sb, month: string): Promise<{ date: string; name: string; amount: number; note: string; result: string }[]> {
   const from = `${month}-01`
@@ -681,6 +836,9 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     case 'find_idit': return await findIdit(deps)
     case 'set_idit': return await setIdit(deps, body)
     case 'draft_idit': return await draftIdit(deps, body)
+    case 'contacts': return await resolveContacts(deps, body) // Repair 82
+    case 'draft_request': return await draftRequests(deps, body) // Repair 82
+    case 'delete_test_draft': return await deleteTestDraft(deps, body) // Repair 82
     case 'send_missing': {
       if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
       return await sendMissing(deps, month)

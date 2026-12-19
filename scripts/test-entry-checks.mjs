@@ -101,9 +101,36 @@ check('receipt (type) → doc_type warning', codes(run({ expenses: [ex({ id: 't1
   const a = ex({ id: 'd1', d: '2026-05-17', a: 1590, vat: 0, s: 'telegram messenger', no: '42561', acc: 'משרדיות' })
   const b = ex({ id: 'd2', d: '2026-05-18', a: 1590, vat: 0, s: 'telegram messenger', no: '942561', acc: 'משרדיות' })
   const f = run({ expenses: [a, b], movements: [mv({ d: '2026-05-17', a: 1590, desc: 'telegram' })] })
-  check('same supplier + same total within 7 days → error on the later one', [codes(f, 'd1').filter((c) => c.startsWith('dup')), codes(f, 'd2').filter((c) => c.startsWith('dup'))], [[], ['duplicate:error']])
-  const x = f.find((y) => y.code === 'duplicate')
-  check('… evidence has both documents', x.evidence.docs.map((d) => d.id), ['d1', 'd2'])
+  // Repair 82 (deliberate change, Oren 19/12/2026 "כל ספרה משנה לחלוטין את העסקה"): 42561 ≠ 942561 → two documents
+  check('R82: telegram 42561 / 942561 (same total, 1 day) → NOT a duplicate', f.filter((x) => x.code === 'duplicate').length, 0)
+}
+{
+  // Repair 82: the real pairs Oren checked — each must NOT be flagged
+  const pairs = [
+    ['perplexity', '32941', '2026-04-05', '732941', '2026-04-06', 6990],
+    ['ביי מי טכנולוגיות בעמ', '63606', '2026-09-02', '63612', '2026-09-02', 40000],
+    ['ביי מי טכנולוגיות בעמ', '18474', '2026-03-30', '18519', '2026-03-30', 15000],
+    ['telegram messenger', '42561', '2026-05-17', '942561', '2026-05-18', 1590],
+  ]
+  for (const [sup, n1, d1, n2, d2, amt] of pairs) {
+    const f = run({ expenses: [ex({ id: 'p1', d: d1, a: amt, s: sup, no: n1, acc: 'משרדיות' }), ex({ id: 'p2', d: d2, a: amt, s: sup, no: n2, acc: 'משרדיות' })], today: '2026-12-19' })
+    check(`R82: ${sup} ${n1} / ${n2} → not a duplicate`, f.filter((x) => x.code === 'duplicate').length, 0)
+  }
+  // a prefix / suffix / substring / one-digit change is never "the same number"
+  for (const [n1, n2] of [['601', '6010'], ['601', '1601'], ['12345', '1234'], ['12345', '12346'], ['0601', '601']]) {
+    const f = run({ expenses: [ex({ id: 'q1', d: '2026-05-01', a: 5000, s: 'ספק בדיקה', no: n1 }), ex({ id: 'q2', d: '2026-05-01', a: 5000, s: 'ספק בדיקה', no: n2 })], today: '2026-12-19' })
+    check(`R82: ${n1} vs ${n2} → not the same number`, f.filter((x) => x.code === 'duplicate').length, 0)
+  }
+  check('R82: sameDocNumber is exact (spaces around only)', [M.sameDocNumber({ doc_number: ' 601 ' }, { doc_number: '601' }), M.sameDocNumber({ doc_number: '601' }, { doc_number: '6010' }), M.sameDocNumber({ doc_number: null }, { doc_number: null })], [true, false, false])
+  // no number on both + exact same total + exact same date → still flagged; one day apart → not
+  const nn = (id, d) => ({ ...ex({ id, d, a: 5000, s: 'ספק בדיקה' }), doc_number: null })
+  const f1 = run({ expenses: [nn('z1', '2026-05-01'), nn('z2', '2026-05-01')], today: '2026-12-19' })
+  check('R82: no numbers + same total + same date → error', codes(f1, 'z2').filter((c) => c.startsWith('dup')), ['duplicate:error'])
+  const x = f1.find((y) => y.code === 'duplicate')
+  check('… evidence has both documents', x.evidence.docs.map((d) => d.id), ['z1', 'z2'])
+  check('R82: no numbers + same total, one day apart → not flagged', run({ expenses: [nn('z1', '2026-05-01'), nn('z2', '2026-05-02')], today: '2026-12-19' }).filter((y) => y.code === 'duplicate').length, 0)
+  const half = [nn('h1', '2026-05-01'), ex({ id: 'h2', d: '2026-05-01', a: 5000, s: 'ספק בדיקה', no: '77' })]
+  check('R82: only one of the two has a number → not flagged', run({ expenses: half, today: '2026-12-19' }).filter((y) => y.code === 'duplicate').length, 0)
 }
 {
   const a = ex({ id: 'n1', d: '2026-03-01', a: 5000, s: 'חניון', no: '601', acc: 'אחזקת רכב' })
@@ -166,6 +193,23 @@ check('receipt (type) → doc_type warning', codes(run({ expenses: [ex({ id: 't1
   ok('… message "הוצאה פרטית הוזנה כעסקית"', f.find((x) => x.code === 'private').message.startsWith('הוצאה פרטית הוזנה כעסקית'))
   const g = run({ expenses: [e], movements: [m] })
   check('… not marked → no private finding', codes(g, 'pv').filter((x) => x.startsWith('private')), [])
+  // Repair 82: a category the CONSOLE set ("פרטי בכרטיס העסקי" by a rule — even an approved one) is not Oren's mark → no finding
+  const mc = { ...m, category: 'פרטי בכרטיס העסקי', provider_category: 'אופנה' }
+  const rules = [{ id: 'R', pattern: 'אופנה', match_field: 'provider_category', source: null, from_date: null, category: 'פרטי בכרטיס העסקי', priority: 5 }]
+  for (const approvals of [[], [{ kind: 'category_rule', rule_id: 'R' }]]) {
+    const recon = M.reconcileExpenses({ movements: [mc], expenses: [e], decisions: [], aliases: [], categoryRules: rules, approvals })
+    const h = M.runEntryChecks({ expenses: [e], recon, decisions: [], aliases: [], today: TODAY })
+    check(`R82: category "פרטי" by a rule (${approvals.length ? 'approved' : 'unapproved'}) → no private finding`, codes(h, 'pv').filter((x) => x.startsWith('private')), [])
+  }
+}
+// Repair 82: a bank fee waiting for Oren's answer ("הצעה: לא דורש חשבונית?") is not the payment of a small receipt (seen on real data 19/12/2026)
+{
+  const e = ex({ id: 'lock', d: '2026-09-10', a: 1000, s: 'בטחון המפתח והמנעול', no: '299', acc: 'אחזקה' })
+  const fee = { ...mv({ id: 'fee', d: '2026-09-09', a: 400, desc: 'עמלת העברה ברשימה' }), category: 'ריבית ועמלות בנק' }
+  const rules = [{ id: 'RF', pattern: 'עמלת', match_field: 'description', source: null, from_date: null, category: 'ריבית ועמלות בנק', priority: 10 }]
+  const recon = M.reconcileExpenses({ movements: [fee], expenses: [e], decisions: [], aliases: [], categoryRules: rules, approvals: [] })
+  const f = M.runEntryChecks({ expenses: [e], recon, decisions: [], aliases: [], today: TODAY })
+  check('R82: an open fee proposal is not a candidate payment → no_payment (not amount_payment)', codes(f, 'lock'), ['no_payment:warning'])
 }
 
 // ── store plan ──

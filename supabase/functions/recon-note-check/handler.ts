@@ -7,7 +7,7 @@
 //   3. store: recon_notes.intent / status / last_check_result / checked_at. NOTHING is applied here — "אשר והחל" is Oren's click
 //      in the browser (RLS + audit under his own name).
 // Dependency-injected (DB, Claude, the mail search, clock) so scripts/r72/harness.mjs runs this exact code with a MOCK Claude.
-import { coveredMonths, reconcileExpenses, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconMovement, type ReconSeriesRule, type MovementStatus } from './lib/expenseMatch.ts'
+import { coveredMonths, reconcileExpenses, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconMovement, type ReconSeriesRule, type MovementStatus, toCategoryRules, CATEGORY_RULE_COLS, APPROVAL_COLS, type RuleApproval } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import { checkNote, interpretUserText, noteStatusOf, parseInterpretation, INTERPRET_SCHEMA, INTERPRET_SYSTEM, type MailEvidence, type NcMovement, type NoteIntent, type NoteParams } from './lib/noteChecks.ts'
 
@@ -44,8 +44,8 @@ async function page(admin: Sb, table: string, cols: string) {
 type Mov = ReconMovement & NcMovement
 /** the sources + the current matcher result (the same inputs as the tab) */
 export async function loadSources(admin: Sb) {
-  const [movs, cats, exps, decs, aliases, syncs, fps, links, rules] = await Promise.all([
-    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_currency'),
+  const [movs, cats, exps, decs, aliases, syncs, fps, links, rules, catRules, approvals] = await Promise.all([
+    page(admin, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, provider_category, original_currency'),
     admin.from('finance_categories').select('id, name').then(must),
     page(admin, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
     admin.from('expense_recon_decisions').select('*').then(must),
@@ -54,6 +54,8 @@ export async function loadSources(admin: Sb) {
     page(admin, 'private_credit_fingerprints', 'id, txn_date, amount, reference'),
     admin.from('movement_document_links').select('movement_id, paperless_expense_id, revoked_at').is('revoked_at', null).then(must),
     admin.from('recon_series_rules').select('id, paperless_expense_id, merchant_norms, payment_amount, revoked_at').is('revoked_at', null).then(must),
+    admin.from('finance_category_rules').select(CATEGORY_RULE_COLS).then(must), // Repair 82
+    admin.from('recon_rule_approvals').select(APPROVAL_COLS).then(must), // Repair 82
   ])
   const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
   const movements = movs.map((m) => ({ ...m, amount: dec(m.amount), category: catName.get(m.category_id as string) ?? null })) as unknown as Mov[]
@@ -62,7 +64,9 @@ export async function loadSources(admin: Sb) {
   const r = reconcileExpenses({
     movements, expenses, decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
     coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
-    ownerTransferIds: new Set(owner.keys()), links: links as ReconLink[],
+    ownerTransferIds: new Set(owner.keys()),
+    categoryRules: toCategoryRules(catRules as Parameters<typeof toCategoryRules>[0], catName), approvals: approvals as RuleApproval[], // Repair 82
+    links: links as ReconLink[],
     seriesRules: (rules as Record<string, unknown>[]).map((x) => ({ ...x, payment_amount: dec(x.payment_amount) })) as unknown as ReconSeriesRule[],
   })
   const statusOf = new Map<string, MovementStatus>(r.movements.map((x) => [x.m.id, x.status]))

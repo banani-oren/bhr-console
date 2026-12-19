@@ -25,6 +25,8 @@ export type ReconMovement = {
   kind: string
   category: string | null
   original_currency?: string | null
+  /** Repair 82: the card's own category (MAX קטגוריה / Cal ענף) — needed to know which category rule set the category */
+  provider_category?: string | null
 }
 export type ReconExpense = {
   id: string
@@ -43,7 +45,7 @@ export type ReconDecision = {
   movement_id: string | null
   paperless_expense_id: string | null
   group_id?: string | null
-  decision: 'confirm_match' | 'reject_match' | 'private' | 'no_invoice' | 'invoice_requested' | 'uploaded' | 'paid_private' | 'cash' | 'duplicate'
+  decision: 'confirm_match' | 'reject_match' | 'private' | 'no_invoice' | 'invoice_requested' | 'uploaded' | 'paid_private' | 'cash' | 'duplicate' | 'proposal_rejected'
   reason: string | null
   created_at: string
   revoked_at?: string | null
@@ -53,6 +55,13 @@ export type ReconAlias = { merchant_norm: string; supplier_key: string }
 export type ReconLink = { movement_id: string; paperless_expense_id: string; revoked_at?: string | null }
 /** Repair 72: later payments of the same amount (±₪1) of these merchants are linked to the same document while its balance lasts */
 export type ReconSeriesRule = { id: string; paperless_expense_id: string; merchant_norms: string[]; payment_amount: number; revoked_at?: string | null }
+
+/** Repair 82: a category rule (finance_category_rules + its category NAME) */
+export type CategoryRule = { id: string; pattern: string; match_field: string; source: string | null; from_date: string | null; category: string; priority: number }
+/** Repair 82: a rule Oren approved explicitly (recon_rule_approvals) — only these may set a judgement status automatically */
+export type RuleApproval = { id?: string; kind: 'owner_transfer' | 'payroll' | 'category_rule'; rule_id: string | null; approved_at?: string | null; revoked_at?: string | null }
+/** Repair 82: what the console SUGGESTS (never applies): "הצעה: פרטי?" / "הצעה: לא דורש חשבונית?" */
+export type Proposal = { status: 'private' | 'not_required'; why: string; ruleKey: string; ruleLabel: string }
 
 export type MovementStatus = 'documented' | 'suggested' | 'missing' | 'pending_source' | 'not_required' | 'private'
 export type ExpenseStatus = 'matched' | 'suggested' | 'no_payment' | 'paid_private' | 'cash' | 'duplicate' | 'removed'
@@ -69,7 +78,11 @@ export type MovementResult = {
   /** why it needs no invoice: the category or Oren's reason */
   why?: string | null
   /** Repair 71: set when the status came from an automatic rule (owner withdrawal B1 / payroll B6), not from Oren or a category */
-  auto?: 'owner' | 'payroll' | null
+  auto?: 'owner' | 'payroll' | 'rule' | null
+  /** Repair 82: the approved rule that set a judgement status ('owner_transfer' / 'payroll' / 'category:<rule id>') */
+  ruleKey?: string | null
+  /** Repair 82: a judgement the console only suggests (an unapproved rule) — the row keeps its matcher status until Oren decides */
+  proposal?: Proposal | null
   /** Repair 72: covered by a consolidated tax invoice — 'link' = Oren applied it, 'rule' = a later payment of the same series */
   covered?: 'link' | 'rule' | null
   /** Repair 72: a payment of a series whose document is already used up ("התשלומים עברו את סכום חשבונית N") */
@@ -89,6 +102,37 @@ export const PAYROLL_WHY = 'משכורות'
 export const PAYROLL_DESC_RE = /משכורת|משכורות/
 export const EXCLUDED_CATEGORIES = ['מסים ורשויות', 'שכר', 'פנסיה וקופות', 'הלוואות (החזר קרן)', 'ריבית ועמלות בנק', 'חיסכון/קרן כספית']
 export const PRIVATE_CATEGORY = 'פרטי בכרטיס העסקי'
+export const JUDGEMENT_CATEGORIES = [PRIVATE_CATEGORY, ...EXCLUDED_CATEGORIES]
+/** Repair 82: the rule that gave a movement its category — the SAME order as financeImport.categorize (kept here so the edge copy stays self-contained) */
+export function ruleOfMovement(m: Pick<ReconMovement, 'kind' | 'description' | 'merchant_norm' | 'source' | 'txn_date' | 'provider_category'>, rules: CategoryRule[]): CategoryRule | null {
+  if (m.kind !== 'spend' && m.kind !== 'transfer') return null
+  const desc = (m.description ?? '').trim().toLowerCase()
+  const prov = (m.provider_category ?? '').trim().toLowerCase()
+  const sorted = [...rules].sort((a, b) => b.priority - a.priority || (a.match_field === 'provider_category' ? 1 : 0) - (b.match_field === 'provider_category' ? 1 : 0))
+  for (const r of sorted) {
+    if (r.source && r.source !== m.source) continue
+    if (r.from_date && m.txn_date < r.from_date) continue
+    const p = r.pattern.toLowerCase()
+    const hit = r.match_field === 'merchant' ? m.merchant_norm === p : r.match_field === 'provider_category' ? !!prov && prov.includes(p) : desc.includes(p)
+    if (hit) return r
+  }
+  return null
+}
+export const ruleLabel = (r: Pick<CategoryRule, 'pattern' | 'match_field' | 'category'>) =>
+  `${r.match_field === 'provider_category' ? 'קטגוריית הכרטיס' : r.match_field === 'merchant' ? 'בית העסק' : 'התיאור'} "${r.pattern.trim()}" → ${r.category}`
+/** Repair 82: Oren's own merchant assignments ("לא משויך" → קטגוריה, priority 100) are his decisions; seeded rules are not */
+export const OREN_RULE_PRIORITY = 100
+/** Repair 82: is the judgement category of this movement approved by Oren? (rule found + same category + Oren's own rule or an approval) */
+export function categoryApproved(m: ReconMovement, rules: CategoryRule[] | null | undefined, approvals: RuleApproval[] | null | undefined): { approved: boolean; rule: CategoryRule | null } {
+  const rule = rules ? ruleOfMovement(m, rules) : null
+  if (!rule || rule.category !== m.category) return { approved: false, rule: rule && rule.category === m.category ? rule : null }
+  if (rule.priority >= OREN_RULE_PRIORITY && rule.match_field === 'merchant') return { approved: true, rule }
+  return { approved: (approvals ?? []).some((a) => !a.revoked_at && a.kind === 'category_rule' && a.rule_id === rule.id), rule }
+}
+/** Repair 82: the two rules Oren approved on 12/12/2026 stay approved unless revoked (no approvals list = both approved) */
+export const autoApproved = (approvals: RuleApproval[] | null | undefined, kind: 'owner_transfer' | 'payroll') =>
+  approvals == null || approvals.some((a) => !a.revoked_at && a.kind === kind)
+
 export const AMOUNT_TOL = 100 // ₪1
 export const FX_TOL_BP = 300 // 3%
 export const DATE_BEFORE = 20 // document up to 20 days BEFORE the charge
@@ -158,6 +202,9 @@ export function reconcileExpenses(input: {
   /** Repair 72: movements Oren covered with one consolidated tax invoice (+ the supplier rules for later payments) */
   links?: ReconLink[] | null
   seriesRules?: ReconSeriesRule[] | null
+  /** Repair 82: the category rules + Oren's approvals. A judgement (פרטי / לא דורש חשבונית) from a rule Oren did not approve is only a proposal */
+  categoryRules?: CategoryRule[] | null
+  approvals?: RuleApproval[] | null
 }): ReconResult {
   const active = input.decisions.filter((d) => !d.revoked_at).sort((a, b) => a.created_at.localeCompare(b.created_at))
   const movs = input.movements.filter(isCandidate)
@@ -184,21 +231,35 @@ export function reconcileExpenses(input: {
   const usedExp = new Map<string, string[]>() // expense id → movement ids
   const takeExp = (eid: string, mids: string[]) => usedExp.set(eid, [...(usedExp.get(eid) ?? []), ...mids])
 
-  // 1) groups decided by category / Oren
+  // 1) groups decided by Oren — or by a rule Oren approved (Repair 82: "אל תחליט לבד אף פעם" — anything else is only a proposal)
   const open: ReconMovement[] = []
+  const proposals = new Map<string, Proposal>()
+  const rejectedProposal = new Set(active.filter((d) => d.decision === 'proposal_rejected' && d.movement_id).map((d) => d.movement_id!))
+  const ownerOk = autoApproved(input.approvals, 'owner_transfer'), payrollOk = autoApproved(input.approvals, 'payroll')
   for (const m of movs) {
     const fl = flagsOf.get(m.id) ?? []
     const last = [...fl].reverse().find((f) => f.decision === 'private' || f.decision === 'no_invoice')
     if (last?.decision === 'private') { res.set(m.id, { m, status: 'private', expenseIds: [], flags: fl, why: 'סומן כפרטי' }); continue }
     if (last?.decision === 'no_invoice') { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: last.reason }); continue }
-    // Repair 71 B1: a transfer to the owner's private account needs no invoice (auto) — Oren's own confirm of a document wins
-    if (input.ownerTransferIds?.has(m.id) && !active.some((d) => d.decision === 'confirm_match' && d.movement_id === m.id)) {
-      res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: OWNER_WHY, auto: 'owner' }); continue
+    const confirmed = active.some((d) => d.decision === 'confirm_match' && d.movement_id === m.id)
+    // Repair 71 B1: a transfer to the owner's private account needs no invoice (approved by Oren 12/12/2026) — Oren's own confirm of a document wins
+    const isOwner = !!input.ownerTransferIds?.has(m.id) && !confirmed
+    if (isOwner && ownerOk) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: OWNER_WHY, auto: 'owner', ruleKey: 'owner_transfer' }); continue }
+    const judgement = !!m.category && JUDGEMENT_CATEGORIES.includes(m.category)
+    const cat = judgement ? categoryApproved(m, input.categoryRules, input.approvals) : null
+    const catStatus: Proposal['status'] = m.category === PRIVATE_CATEGORY ? 'private' : 'not_required'
+    if (cat?.approved) { res.set(m.id, { m, status: catStatus, expenseIds: [], flags: fl, why: m.category, auto: 'rule', ruleKey: `category:${cat.rule!.id}` }); continue }
+    // Repair 71 B6: "תשלום משכורות" from the bank = salaries (approved by Oren 12/12/2026)
+    const isPayroll = m.source === 'bank' && PAYROLL_DESC_RE.test(m.description)
+    if (isPayroll && payrollOk) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: PAYROLL_WHY, auto: 'payroll', ruleKey: 'payroll' }); continue }
+    // not approved → a proposal only (Oren: "אשר" / "לא"). The row stays open for Oren's own matches (confirm / links / his series
+    // rules) but is kept out of the AUTOMATIC matching — before Repair 82 it was never matched, and amount + date alone paired a ₪10
+    // bank fee with an unrelated ₪10 receipt. "לא" on the proposal makes it an ordinary business charge (matched as usual).
+    if (!rejectedProposal.has(m.id)) {
+      if (isOwner) proposals.set(m.id, { status: 'not_required', why: OWNER_WHY, ruleKey: 'owner_transfer', ruleLabel: 'העברה לחשבון הפרטי (משיכת בעלים)' })
+      else if (judgement) proposals.set(m.id, { status: catStatus, why: m.category!, ruleKey: cat?.rule ? `category:${cat.rule.id}` : `category-name:${m.category}`, ruleLabel: cat?.rule ? ruleLabel(cat.rule) : `הקטגוריה "${m.category}"` })
+      else if (isPayroll) proposals.set(m.id, { status: 'not_required', why: PAYROLL_WHY, ruleKey: 'payroll', ruleLabel: 'תשלום משכורות מהבנק' })
     }
-    if (m.category === PRIVATE_CATEGORY) { res.set(m.id, { m, status: 'private', expenseIds: [], flags: fl, why: m.category }); continue }
-    if (m.category && EXCLUDED_CATEGORIES.includes(m.category)) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: m.category }); continue }
-    // Repair 71 B6: "תשלום משכורות" from the bank = salaries (normally already in the category שכר)
-    if (m.source === 'bank' && PAYROLL_DESC_RE.test(m.description)) { res.set(m.id, { m, status: 'not_required', expenseIds: [], flags: fl, why: PAYROLL_WHY, auto: 'payroll' }); continue }
     open.push(m)
   }
   // 2) Oren's confirmed matches (N movements ↔ 1 document allowed)
@@ -212,6 +273,8 @@ export function reconcileExpenses(input: {
   }
   const freeExp = () => exps.filter((e) => !e.removed_at && !usedExp.has(e.id) && !expDecision.has(e.id))
   const freeMov = () => open.filter((m) => openIds.has(m.id) && !res.has(m.id))
+  /** Repair 82: the rows the automatic steps (3 …) may pair — not the ones waiting for Oren's answer to a proposal */
+  const autoMov = () => freeMov().filter((m) => !proposals.has(m.id))
 
   // 2b) Repair 72: "מכוסה בחשבונית מרוכזת" — Oren's applied links (many movements → one document)
   const seriesNotes = new Map<string, string>()
@@ -242,24 +305,31 @@ export function reconcileExpenses(input: {
     }
   }
 
-  // 3) automatic one-to-one: strongest pairs first
+  // 3) automatic one-to-one: strongest pairs first (Repair 82: proposal rows excluded)
   type Pair = { m: ReconMovement; e: ReconExpense; score: number; dist: number; how: MatchHow }
   const pairs: Pair[] = []
   const fe = freeExp()
   const amtDate = new Map<string, ReconExpense[]>() // movement → amount+date candidates
   const revAmtDate = new Map<string, ReconMovement[]>()
-  for (const m of freeMov()) for (const e of fe) {
+  for (const m of autoMov()) for (const e of fe) {
     if (rejected.has(`${m.id}|${e.id}`) || !dateMatches(m, e.doc_date) || !amountMatches(m, e.amount_total)) continue
     amtDate.set(m.id, [...(amtDate.get(m.id) ?? []), e])
     revAmtDate.set(e.id, [...(revAmtDate.get(e.id) ?? []), m])
   }
-  for (const m of freeMov()) for (const e of amtDate.get(m.id) ?? []) {
+  for (const m of autoMov()) for (const e of amtDate.get(m.id) ?? []) {
     const dist = Math.abs(days(m.txn_date, e.doc_date)) * 100 + Math.abs(m.amount - e.amount_total)
     if (hasAlias(m, e)) pairs.push({ m, e, score: 3, dist, how: 'alias' })
     else if (nameSig(m, e)) pairs.push({ m, e, score: 2, dist, how: 'amount_date_name' })
     // a foreign-currency charge has a 3% tolerance → never matched on amount + date alone (needs a name or an alias)
     // … and without a name the amount must be exact (to the agora): ±₪1 alone paired a ₪64.43 charge with a ₪65 receipt
     else if (!isFx(m) && m.amount === e.amount_total && (amtDate.get(m.id) ?? []).length === 1 && (revAmtDate.get(e.id) ?? []).length === 1) pairs.push({ m, e, score: 1, dist, how: 'unique_amount_date' })
+  }
+  // Repair 82: a proposal row is paired only with its OWN supplier's document (alias / name + amount + date) — never on amount + date alone
+  for (const m of freeMov()) if (proposals.has(m.id)) for (const e of fe) {
+    if (rejected.has(`${m.id}|${e.id}`) || !dateMatches(m, e.doc_date) || !amountMatches(m, e.amount_total)) continue
+    const dist = Math.abs(days(m.txn_date, e.doc_date)) * 100 + Math.abs(m.amount - e.amount_total)
+    if (hasAlias(m, e)) pairs.push({ m, e, score: 3, dist, how: 'alias' })
+    else if (nameSig(m, e)) pairs.push({ m, e, score: 2, dist, how: 'amount_date_name' })
   }
   pairs.sort((a, b) => b.score - a.score || a.dist - b.dist || a.m.txn_date.localeCompare(b.m.txn_date) || a.m.id.localeCompare(b.m.id))
   for (const p of pairs) {
@@ -270,7 +340,7 @@ export function reconcileExpenses(input: {
 
   // 4) N movements ↔ 1 document: same merchant, name signal, inside 60 days, Σ within ₪1
   for (const e of freeExp()) {
-    const pool = freeMov().filter((m) => nameSig(m, e) && !rejected.has(`${m.id}|${e.id}`)
+    const pool = freeMov().filter((m) => nameSig(m, e) && !rejected.has(`${m.id}|${e.id}`) // name-backed: proposal rows included (Repair 82)
       && days(e.doc_date, m.txn_date) >= -DATE_BEFORE && days(e.doc_date, m.txn_date) <= SPLIT_DAYS)
       .sort((a, b) => a.txn_date.localeCompare(b.txn_date) || a.id.localeCompare(b.id))
     const byMerchant = new Map<string, ReconMovement[]>()
@@ -298,7 +368,7 @@ export function reconcileExpenses(input: {
 
   // 4b) Repair 72: a series of payments ↔ 1 document across up to 12 months (Σ within ₪1) — a SUGGESTION only, never automatic
   const seriesSug = new Map<string, string[]>() // expense id → movement ids
-  const fm4 = freeMov()
+  const fm4 = autoMov()
   for (const e of freeExp()) {
     const pool = fm4.filter((m) => !res.has(m.id) && Math.abs(days(e.doc_date, m.txn_date)) <= SERIES_DAYS
       && nameSig(m, e) && !rejected.has(`${m.id}|${e.id}`))
@@ -326,7 +396,7 @@ export function reconcileExpenses(input: {
   // 5) suggestions (below the bar): amount + date without a unique pairing, or name + date with the amount within 20%
   const sugPairs: Pair[] = []
   const fe2 = freeExp()
-  for (const m of freeMov()) for (const e of fe2) {
+  for (const m of autoMov()) for (const e of fe2) {
     if (rejected.has(`${m.id}|${e.id}`) || !dateMatches(m, e.doc_date)) continue
     const amt = amountMatches(m, e.amount_total)
     const near = Math.abs(m.amount - e.amount_total) * 5 <= Math.max(m.amount, e.amount_total)
@@ -342,11 +412,14 @@ export function reconcileExpenses(input: {
     sugUsed.add(p.e.id)
   }
 
-  // 6) the rest: missing (or no Paperless data yet for that month)
+  // 6) the rest: missing (or no Paperless data yet for that month) — proposal rows included
   for (const m of freeMov()) {
     const covered = !input.coveredMonths || input.coveredMonths.has(m.txn_date.slice(0, 7))
     res.set(m.id, { m, status: covered ? 'missing' : 'pending_source', expenseIds: [], flags: flagsOf.get(m.id) ?? [], ...(seriesNotes.has(m.id) ? { seriesNote: seriesNotes.get(m.id) } : {}) })
   }
+
+  // Repair 82: a proposal stays on a row that still needs Oren (missing / suggested / waiting) — a documented row needs none
+  for (const [id, p] of proposals) { const r = res.get(id); if (r && r.status !== 'documented') r.proposal = p }
 
   // reverse list: Paperless documents with no payment found
   const expenses: ExpenseResult[] = exps.map((e) => {
@@ -435,3 +508,14 @@ export function coveredMonths(syncs: { status: string; window_from: string | nul
   }
   return out
 }
+
+// Repair 82: the rule rows as loaded (finance_category_rules + recon_rule_approvals) → the matcher's inputs (shared by the tab + the edge fns)
+export const toCategoryRules = (rows: { id: string; pattern: string; match_field: string; source: string | null; from_date: string | null; category_id: string; priority: number }[], catName: Map<string, string>): CategoryRule[] =>
+  rows.map((r) => ({ id: r.id, pattern: r.pattern, match_field: r.match_field, source: r.source, from_date: r.from_date, category: catName.get(r.category_id) ?? '', priority: Number(r.priority) }))
+export const CATEGORY_RULE_COLS = 'id, pattern, match_field, source, from_date, category_id, priority, created_by, created_at'
+/** Repair 82: "פרטי בכרטיס העסקי" that no approved rule gave and Oren did not mark — shown elsewhere (P&L, "לאן הלך הכסף") only as a suggestion */
+export function unapprovedPrivate(m: ReconMovement, rules: CategoryRule[] | null | undefined, approvals: RuleApproval[] | null | undefined): boolean {
+  return m.category === PRIVATE_CATEGORY && !categoryApproved(m, rules, approvals).approved
+}
+export const PRIVATE_SUGGESTION = `הצעה: ${PRIVATE_CATEGORY}?`
+export const APPROVAL_COLS = 'id, kind, rule_id, label, approved_at, revoked_at'

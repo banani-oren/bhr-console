@@ -6,7 +6,7 @@
 //   digest (admin JWT, preview only) → the e-mail the next Sunday would send — never sends
 //   tick   (cron secret) → run when a Paperless sync finished after the last run (or the last run is > 20 h old) + the
 //          Sunday 09:30 digest to oren@banani-hr.com (Resend), once a week, only when there is something new
-import { coveredMonths, reconcileExpenses, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconMovement, type ReconSeriesRule } from './lib/expenseMatch.ts'
+import { coveredMonths, reconcileExpenses, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconMovement, type ReconSeriesRule, toCategoryRules, CATEGORY_RULE_COLS, APPROVAL_COLS, type RuleApproval } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
 import { EC_FROM, digestDue, digestItems, digestMail, planEntryChecks, runEntryChecks, type DigestLine, type EcExpense, type EcRow } from './lib/entryChecks.ts'
 
@@ -41,8 +41,8 @@ async function page(db: Db, t: string, cols: string): Promise<Record<string, unk
 
 /** The inputs of the checks — the same loading as invoice-mail-search loadRecon (+ the document fields the checks need). */
 export async function loadInputs(db: Db) {
-  const [movs, cats, exps, decs, aliases, syncs, settings, fps, links, rules] = await Promise.all([
-    page(db, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, original_amount, original_currency, reference'),
+  const [movs, cats, exps, decs, aliases, syncs, settings, fps, links, rules, catRules, approvals] = await Promise.all([
+    page(db, 'finance_movements', 'id, source, account_ref, txn_date, charge_date, description, merchant_norm, amount, kind, category_id, provider_category, original_amount, original_currency, reference'),
     db.from('finance_categories').select('id, name').then(must),
     page(db, 'paperless_expenses', 'id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, removed_at'),
     db.from('expense_recon_decisions').select('*').then(must),
@@ -52,6 +52,8 @@ export async function loadInputs(db: Db) {
     page(db, 'private_credit_fingerprints', 'id, txn_date, amount, reference'),
     db.from('movement_document_links').select('movement_id, paperless_expense_id, revoked_at').is('revoked_at', null).then(must),
     db.from('recon_series_rules').select('id, paperless_expense_id, merchant_norms, payment_amount, revoked_at').is('revoked_at', null).then(must),
+    db.from('finance_category_rules').select(CATEGORY_RULE_COLS).then(must), // Repair 82
+    db.from('recon_rule_approvals').select(APPROVAL_COLS).then(must), // Repair 82
   ])
   const catName = new Map((cats as { id: string; name: string }[]).map((c) => [c.id, c.name]))
   const movements = movs.map((m) => ({ ...m, amount: dec(m.amount), original_amount: m.original_amount == null ? null : dec(m.original_amount), category: catName.get(m.category_id as string) ?? null })) as unknown as ReconMovement[]
@@ -61,7 +63,9 @@ export async function loadInputs(db: Db) {
   const recon = reconcileExpenses({
     movements, expenses: expenses as unknown as ReconExpense[], decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[],
     coveredMonths: coveredMonths(syncs as { status: string; window_from: string | null; window_to: string | null }[]),
-    ownerTransferIds: new Set(owner.keys()), links: links as ReconLink[], seriesRules,
+    ownerTransferIds: new Set(owner.keys()),
+    categoryRules: toCategoryRules(catRules as Parameters<typeof toCategoryRules>[0], catName), approvals: approvals as RuleApproval[], // Repair 82
+    links: links as ReconLink[], seriesRules,
   })
   const vatBp = Number((settings as { vat_rate_bp: number }[])[0]?.vat_rate_bp ?? 1800)
   return { expenses, recon, decisions: decs as ReconDecision[], aliases: aliases as ReconAlias[], links: links as ReconLink[], seriesRules, vatBp }
@@ -83,7 +87,7 @@ export async function runChecks(deps: Deps, trigger: 'manual' | 'sync' | 'cron')
     const inp = await loadInputs(db)
     const today = jerusalemDate(deps.now())
     const findings = runEntryChecks({ ...inp, today, from: EC_FROM })
-    const existing = must(await db.from('entry_checks').select('id, paperless_expense_id, check_code, severity, message, fix, evidence, status, fix_reported_at, first_seen_at, closed_at')) as EcRow[]
+    const existing = must(await db.from('entry_checks').select('id, paperless_expense_id, check_code, severity, message, fix, evidence, status, fix_reported_at, first_seen_at, closed_at, dismissed_reason, dismissed_by, dismissed_at')) as EcRow[] // Repair 82: + dismissed_* — the upsert re-sends the whole row and Postgres checks entry_checks_dismiss on the proposed row
     const nowIso = deps.now().toISOString()
     const plan = planEntryChecks(existing, findings, nowIso)
     for (let i = 0; i < plan.insert.length; i += 300) must(await db.from('entry_checks').insert(plan.insert.slice(i, i + 300)))
