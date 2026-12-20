@@ -158,32 +158,34 @@ export default function HoursEntryDialog({
               />
             )}
           </div>
-          <div className="grid grid-cols-4 gap-3">
-            <div className="space-y-1">
-              <Label className="text-xs">תאריך</Label>
-              <DateInput value={visitDate} onChange={(e) => setVisitDate(e.target.value)} />
-            </div>
-            <div className="space-y-1">
+          {/* Repair 84: date gets its own full-width row; the 4-column row
+              squeezed the native date control (min 150px) over משעה. */}
+          <div className="space-y-1">
+            <Label className="text-xs">תאריך</Label>
+            <DateInput value={visitDate} onChange={(e) => setVisitDate(e.target.value)} />
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div className="min-w-0 space-y-1">
               <Label className="text-xs">משעה</Label>
               <Input
                 type="time"
                 dir="ltr"
-                className="w-full min-w-[90px]"
+                className="w-full min-w-0 text-left"
                 value={startTime}
                 onChange={(e) => setStartTime(e.target.value)}
               />
             </div>
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-xs">עד שעה</Label>
               <Input
                 type="time"
                 dir="ltr"
-                className="w-full min-w-[90px]"
+                className="w-full min-w-0 text-left"
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
               />
             </div>
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-xs">שעות</Label>
               <Input
                 type="number"
