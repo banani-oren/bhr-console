@@ -138,7 +138,7 @@ export default function HoursEntryDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent dir="rtl" className="max-w-lg">
+      <DialogContent dir="rtl" className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{mode === 'edit' ? 'עריכת דיווח' : 'דיווח שעות'}</DialogTitle>
         </DialogHeader>
