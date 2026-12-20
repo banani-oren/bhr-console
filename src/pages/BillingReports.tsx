@@ -1127,7 +1127,7 @@ function BillingEventDashRow({
           <div title={sendPlanTooltip(sendPlan)} className="cursor-help" data-testid="planned-send-tip">
             <DateCell value={event.billing_date} empty="—" className={event.billing_date ? undefined : 'text-muted-foreground/60'} />
             {isWithinWarranty(event.transactions.warranty_end_date, today) && (
-              <span className="mt-0.5 block w-fit rounded bg-purple-50 px-1 text-[10px] leading-4 text-purple-700 border border-purple-200" data-testid="within-warranty-badge">
+              <span className="mt-0.5 block w-fit rounded bg-purple-50 px-0.5 text-[10px] leading-[11px] text-purple-700 border border-purple-200" data-testid="within-warranty-badge">
                 בתוך תקופת האחריות
               </span>
             )}
