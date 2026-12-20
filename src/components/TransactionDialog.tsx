@@ -66,6 +66,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { INACTIVE_SUFFIX, isInactive } from '@/lib/userStatus'
+import { eventSendPlan, isWithinWarranty, recommendedLabel, sendPlanTooltip, warrantyCountdown, type SplitSendPlan } from '@/lib/sendDate'
+import { todayIsrael } from '@/lib/attendance'
 
 const MIRRORED_KEYS = new Set([
   'position_name',
@@ -613,6 +615,7 @@ export default function TransactionDialog({
         existingEvents: txnBillingEvents,
         shouldReconcile,
         warrantyEndDate: state.warranty_end_date,
+        warrantyDays: selectedClient?.warranty_days ?? null,
         placementNotCompleted: placement.status === 'not_completed',
       })
 
@@ -752,6 +755,7 @@ export default function TransactionDialog({
       existingEvents: txnBillingEvents,
       shouldReconcile: reconcileNow,
       warrantyEndDate: state.warranty_end_date,
+      warrantyDays: selectedClient?.warranty_days ?? null,
       newId: () => 'preview',
     })
     if (draft.shouldGenerateEvents) previewRows = previewSaveOutcome(editing ? txnBillingEvents : [], draft.events)
@@ -1213,6 +1217,15 @@ export default function TransactionDialog({
                       value={state.warranty_end_date ?? ''}
                       onChange={(e) => setState((s) => ({ ...s, warranty_end_date: e.target.value || null }))}
                     />
+                    {/* Repair 83: how long the guarantee still runs (Asia/Jerusalem today). */}
+                    {!noCandidate && warrantyCountdown(state.warranty_end_date, todayIsrael()) && (
+                      <p
+                        className={`text-[11px] ${isWithinWarranty(state.warranty_end_date, todayIsrael()) ? 'text-purple-700' : 'text-muted-foreground'}`}
+                        data-testid="warranty-countdown"
+                      >
+                        {warrantyCountdown(state.warranty_end_date, todayIsrael())}
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-1.5">
                     <Label>תאריך סגירה</Label>
@@ -1471,6 +1484,7 @@ function BillingEventsPanel({
                 serviceName,
               }}
               previewRow={preview?.find((r) => r.event_index === e.event_index) ?? null}
+              sendPlan={eventSendPlan(e, events, transaction, selectedClient?.payment_split_json, selectedClient?.warranty_days, isGiyusName(serviceName ?? transaction.service_type ?? ''))}
             />
           ))}
           {preview && <PreviewAddedRows rows={preview} />}
@@ -1688,6 +1702,7 @@ function GenerateBillingEventsButton({
         serviceType,
         advanceBillingDate: transaction.entry_date,
         warrantyEndDate: isGiyusName(serviceType) ? transaction.warranty_end_date : null,
+        warrantyDays: isGiyusName(serviceType) ? selectedClient?.warranty_days ?? null : null,
       })
       await upsertBillingEvents(transaction.id, events, controller.signal)
 
@@ -1760,6 +1775,7 @@ function BillingEventRow({
   onDeleted,
   paperless,
   previewRow = null,
+  sendPlan = null,
 }: {
   event: BillingEvent
   paymentTermsSpec: PaymentTermSpec | null
@@ -1779,6 +1795,8 @@ function BillingEventRow({
   }
   /** Repair 74 (D4): what the next save does to this row. */
   previewRow?: PreviewRow | null
+  /** Repair 83: the recommended send date of a גיוס placement event (null = none shown). */
+  sendPlan?: SplitSendPlan | null
 }) {
   // Repair 50: read-only "תזכורות תשלום: n · אחרונה dd/MM/yyyy" (admin only; shown when n > 0)
   const { data: reminderStats } = useReminderStats(paperless.isAdmin)
@@ -1900,6 +1918,15 @@ function BillingEventRow({
           {event.status === 'cancelled' && event.cancelled_reason === 'placement_not_completed' && (
             <span className="text-xs text-red-600" data-testid="cancel-reason">בוטל — ההשמה לא הושלמה</span>
           )}
+          {sendPlan && (
+            <span
+              className={`text-xs cursor-help border-b border-dotted ${sendPlan.clamped ? 'text-amber-700 border-amber-400' : 'text-purple-700 border-purple-300'}`}
+              title={sendPlanTooltip(sendPlan)}
+              data-testid={`send-plan-${event.event_index}`}
+            >
+              {recommendedLabel(sendPlan)}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <Input
@@ -1994,6 +2021,7 @@ function BillingEventRow({
                 link={paperless.link}
                 siblings={paperless.siblings}
                 serviceName={paperless.serviceName}
+                sendPlan={sendPlan}
                 onChanged={onSaved}
                 onError={setRowError}
               />

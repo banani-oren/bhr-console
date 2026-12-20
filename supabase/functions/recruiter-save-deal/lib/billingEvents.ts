@@ -283,6 +283,93 @@ export function buildBillingEventPatch(
 // reason as it: a document date entered by hand, never by a generator.
 export type BillingEventDraft = Omit<BillingEvent, 'id' | 'created_at' | 'updated_at' | 'due_date' | 'due_date_is_manual' | 'invoice_date' | 'invoice_sent' | 'invoice_send_date' | 'invoice_send_date_is_manual'>
 
+// ── Repair 83 (Oren 20/12/2026) — recommended send date = the planned date (billing_date) ─────────────────────────
+// "המערכת תחשב את תום האחריות ותמליץ על תאריך של 10 ימים לפני תפוגת האחריות לשליחת החשבוניות. בחלוקת תשלום,
+// התשלום הראשון יקבל המלצה בהתאם להסכם."
+/** The guarantee-tied payment is sent this many calendar days before the guarantee ends. */
+export const SEND_BEFORE_WARRANTY_END_DAYS = 10
+
+/**
+ * Index of the split entry tied to the END of the guarantee, or -1.
+ * - multi-entry agreement: its LAST entry when that entry has days > 0 (the Repair 40 / D8 condition);
+ * - single-entry agreement: its only entry when days > 0 AND days === the client's warranty_days (the agreement model
+ *   has no explicit flag — equality with the guarantee period is the marker, Repair 83 §A).
+ */
+export function guaranteeTiedSplitIndex(split: PaymentSplit[], warrantyDays?: number | null): number {
+  if (split.length === 0) return -1
+  const last = split.length - 1
+  const s = split[last]
+  if (!(Number(s.days) > 0)) return -1
+  if (split.length > 1) return last
+  return warrantyDays != null && warrantyDays > 0 && Number(s.days) === Number(warrantyDays) ? last : -1
+}
+
+export type SplitSendPlan = {
+  /** the recommended send date = the planned billing_date */
+  date: string
+  /** 'agreement' = work_start_date + split.days · 'guarantee' = warranty_end_date − 10 days */
+  basis: 'agreement' | 'guarantee'
+  /** the split entry's days (tooltip "לפי ההסכם: X ימים מתחילת העבודה") */
+  days: number
+  /** the guarantee end used (guarantee basis only) */
+  warrantyEnd: string | null
+  /** warranty_end − 10 fell before the first payment / the start date → the later date was used */
+  clamped: boolean
+}
+
+const isIsoDate = (v: string | null | undefined): v is string => !!v && /^\d{4}-\d{2}-\d{2}/.test(v)
+
+/**
+ * THE rule for the planned (= recommended send) date of one split event of a placement. Pure.
+ * Guarantee-tied entry with a valid warranty end (≥ start): max(warranty_end − 10, first payment's date, start);
+ * every other entry (and a deal without a warranty date): work_start_date + days — unchanged.
+ */
+export function splitSendPlan(params: {
+  split: PaymentSplit[]
+  splitIndex: number
+  workStartDate: string
+  warrantyEndDate?: string | null
+  warrantyDays?: number | null
+}): SplitSendPlan {
+  const { split, splitIndex, workStartDate } = params
+  const start = workStartDate.slice(0, 10)
+  const s = split[splitIndex]
+  const days = Number(s?.days ?? 0)
+  const agreement: SplitSendPlan = { date: addDays(start, days), basis: 'agreement', days, warrantyEnd: null, clamped: false }
+  const w = params.warrantyEndDate
+  if (splitIndex !== guaranteeTiedSplitIndex(split, params.warrantyDays) || !isIsoDate(w) || w.slice(0, 10) < start) return agreement
+  const warrantyEnd = w.slice(0, 10)
+  const recommended = addDays(warrantyEnd, -SEND_BEFORE_WARRANTY_END_DAYS)
+  const firstPayment = split.length > 1 ? addDays(start, Number(split[0].days ?? 0)) : start
+  const floor = firstPayment > start ? firstPayment : start
+  return recommended < floor
+    ? { date: floor, basis: 'guarantee', days, warrantyEnd, clamped: true }
+    : { date: recommended, basis: 'guarantee', days, warrantyEnd, clamped: false }
+}
+
+/** Whole calendar days from `fromIso` to `toIso` (negative when `toIso` is earlier). */
+export function daysBetween(fromIso: string, toIso: string): number {
+  return Math.round((Date.parse(toIso.slice(0, 10) + 'T00:00:00Z') - Date.parse(fromIso.slice(0, 10) + 'T00:00:00Z')) / 86_400_000)
+}
+
+/**
+ * Which split entry a stored placement event belongs to, or -1 (advance, manual "+ הוסף אירוע", other shapes).
+ * Generated layout: advance at event_index 1 when present, splits at the next indices; the description ends with
+ * the entry's "N%". Both must agree — a manual row never gets a recommendation.
+ */
+export function eventSplitIndex(
+  event: Pick<BillingEvent, 'event_index' | 'description' | 'advance_applied'>,
+  events: Pick<BillingEvent, 'event_index' | 'description' | 'advance_applied'>[],
+  split: PaymentSplit[],
+): number {
+  if (Number(event.advance_applied ?? 0) > 0 || /מקדמה/.test(event.description ?? '')) return -1
+  const eff = split.length > 0 ? split : [{ percent: 100, days: 0 }]
+  const hasAdvance = events.some((e) => e.event_index === 1 && (Number(e.advance_applied ?? 0) > 0 || /מקדמה/.test(e.description ?? '')))
+  const i = event.event_index - 1 - (hasAdvance ? 1 : 0)
+  if (i < 0 || i >= eff.length) return -1
+  return new RegExp(`(^|·\\s*)${eff[i].percent}%\\s*$`).test((event.description ?? '').trim()) ? i : -1
+}
+
 export function generateServiceBillingEvents(params: {
   transactionId: string
   salary: number
@@ -299,12 +386,16 @@ export function generateServiceBillingEvents(params: {
    * warranty_end_date and the client's split has more than one entry whose LAST entry has
    * days > 0, the last split event is due at the end of the guarantee period — it follows
    * warranty_end_date instead of work_start_date + days. Otherwise unchanged.
+   * Repair 83: that event is planned 10 days BEFORE the warranty end (`splitSendPlan`), and a single-entry agreement
+   * whose days equal the client's warranty_days is guarantee-tied too.
    */
   warrantyEndDate?: string | null
+  /** Repair 83: the client's warranty_days — marks a single-entry agreement as guarantee-tied. */
+  warrantyDays?: number | null
 }): BillingEventDraft[] {
   const { transactionId, salary, commissionPercent, workStartDate,
           paymentSplit, advanceAmount, supplierPercent, candidateName, serviceType,
-          advanceBillingDate, warrantyEndDate } = params
+          advanceBillingDate, warrantyEndDate, warrantyDays } = params
 
   const totalCommission = salary * (commissionPercent / 100)
 
@@ -350,10 +441,7 @@ export function generateServiceBillingEvents(params: {
     const gross = remaining * (s.percent / 100)
     const supplierAmt = Math.round(gross * (supplierPercent / 100) * 100) / 100
     const amount = Math.round(gross * 100) / 100
-    const followsGuarantee =
-      si === split.length - 1 && split.length > 1 && s.days > 0 &&
-      !!warrantyEndDate && /^\d{4}-\d{2}-\d{2}/.test(warrantyEndDate) && warrantyEndDate.slice(0, 10) >= workStartDate
-    const billingDate = followsGuarantee ? warrantyEndDate!.slice(0, 10) : addDays(workStartDate, s.days)
+    const billingDate = splitSendPlan({ split, splitIndex: si, workStartDate, warrantyEndDate, warrantyDays }).date
     const description = [serviceType, candidateName, `${s.percent}%`].filter(Boolean).join(' · ')
 
     events.push({
@@ -564,11 +652,13 @@ export function reconcileFinalSalaryBillingEvents(params: {
   serviceType: string
   /** Repair 40 / D8 — passed through so a reconcile keeps the same dates a fresh generation would. */
   warrantyEndDate?: string | null
+  /** Repair 83 — the client's warranty_days (single-entry guarantee-tied agreements). */
+  warrantyDays?: number | null
 }): { toUpsert: BillingEventDraft[]; warning: string | null } {
   const {
     transactionId, existingEvents, finalSalary, commissionPercent,
     workStartDate, paymentSplit, advanceAmount, supplierPercent,
-    candidateName, serviceType, warrantyEndDate,
+    candidateName, serviceType, warrantyEndDate, warrantyDays,
   } = params
 
   // Repair 45: an event whose Paperless issue is in progress / unknown / done is as fixed as a billed one —
@@ -599,6 +689,7 @@ export function reconcileFinalSalaryBillingEvents(params: {
     candidateName,
     serviceType,
     warrantyEndDate,
+    warrantyDays,
   })
   const toRegen = fresh.filter((e) => !lockedIndices.has(e.event_index))
 

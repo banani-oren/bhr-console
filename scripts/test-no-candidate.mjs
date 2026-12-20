@@ -52,7 +52,7 @@ check('no candidate, no advance → NO event at all', noCandNoAdv.events.length,
 const numOnly = M.buildDealEvents(input({ workStartDate: '2026-12-10', warrantyEndDate: '2027-01-24', custom: { salary: 45000, commission_percent: 120, position_number: '1639', candidate_number: '88' } }))
 check('candidate NUMBER only counts as a candidate → advance + 30/70', numOnly.events.map((e) => e.amount), [5000, 14700, 34300])
 const withCand = M.buildDealEvents(input({ workStartDate: '2026-12-10', warrantyEndDate: '2027-01-24', custom: { salary: 45000, commission_percent: 120, position_number: '1639', candidate_name: 'דנה' } }))
-check('with candidate + start → unchanged: advance + (fee − advance) 30/70, Σ = fee', [withCand.events.map(slim), withCand.events.reduce((s, e) => s + e.amount, 0), !!withCand.placementBlocked], [[[1, 5000, '2026-12-10', 'גיוס · דנה · מקדמה'], [2, 14700, '2026-12-10', 'גיוס · דנה · 30%'], [3, 34300, '2027-01-24', 'גיוס · דנה · 70%']], 54000, false])
+check('with candidate + start → unchanged: advance + (fee − advance) 30/70, Σ = fee', [withCand.events.map(slim), withCand.events.reduce((s, e) => s + e.amount, 0), !!withCand.placementBlocked], [[[1, 5000, '2026-12-10', 'גיוס · דנה · מקדמה'], [2, 14700, '2026-12-10', 'גיוס · דנה · 30%'], [3, 34300, '2027-01-14', 'גיוס · דנה · 70%']], 54000, false]) // Repair 83: warranty end − 10
 const plain = M.buildDealEvents(input({ advanceType: '', advanceAmount: '', workStartDate: '2027-02-01', custom: { salary: 10000, commission_percent: 100, candidate_name: 'x' } }))
 check('with candidate, no advance → unchanged 30/70 of the fee', plain.events.map((e) => e.amount), [3000, 7000])
 

@@ -30,7 +30,8 @@
     "test:tax-rows": "node scripts/test-tax-rows.mjs",
     "test:payroll": "node scripts/test-payroll.mjs",
     "test:entry-checks": "node scripts/test-entry-checks.mjs",
-    "test:supplier-contact": "node scripts/test-supplier-contact.mjs"
+    "test:supplier-contact": "node scripts/test-supplier-contact.mjs",
+    "test:send-date": "node scripts/test-send-date.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

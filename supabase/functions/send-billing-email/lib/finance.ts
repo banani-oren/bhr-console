@@ -130,6 +130,26 @@ export const isGiyus = (t: { service_type?: string | null }, resolvedName?: stri
   isGiyusName(resolvedName ?? t.service_type)
 
 /**
+ * Repair 83 (Oren 20/12/2026) — the Transactions "שכר" column: "הסכום של השכר בפועל שנסגר עם העובדים".
+ * גיוס → custom_fields.final_salary (שכר סופי); none → the expected salary flagged `estimated` ("(משוער)");
+ * neither → null ("—"). Other service deals keep the expected salary; hours deals have none. The sort uses `value`.
+ */
+export function dealSalaryDisplay(
+  t: { kind?: string | null; salary?: number | string | null; custom_fields?: Record<string, unknown> | null },
+  giyus: boolean,
+): { value: number | null; estimated: boolean } {
+  if (t.kind !== 'service') return { value: null, estimated: false }
+  const num = (v: unknown) => (v == null || v === '' || !Number.isFinite(Number(v)) || Number(v) <= 0 ? null : Number(v))
+  const cf = t.custom_fields ?? {}
+  // unchanged for other service deals: the stored expected salary as is
+  if (!giyus) return { value: t.salary == null || t.salary === '' ? null : Number(t.salary), estimated: false }
+  const final = num(cf.final_salary)
+  if (final != null) return { value: final, estimated: false }
+  const expected = num(t.salary) ?? num(cf.salary)
+  return expected != null ? { value: expected, estimated: true } : { value: null, estimated: false }
+}
+
+/**
  * The date a deal "happened" (shared by Repairs 22/23).
  * גיוס → close_date (null = still-open placement → excluded, returns null).
  * Any other service → entry_date ?? period_start.

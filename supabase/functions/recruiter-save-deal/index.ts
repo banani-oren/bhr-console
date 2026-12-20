@@ -86,7 +86,7 @@ Deno.serve(async (req) => {
     if (payload.client_id) {
       const { data } = await admin
         .from('clients')
-        .select('payment_split_json, advance_type, advance_amount')
+        .select('payment_split_json, advance_type, advance_amount, warranty_days')
         .eq('id', payload.client_id as string)
         .maybeSingle()
       client = data
@@ -123,6 +123,8 @@ Deno.serve(async (req) => {
       existingEvents,
       shouldReconcile: finalSalaryChanged && existingEvents.length > 0,
       warrantyEndDate: (payload.warranty_end_date as string | null) || null,
+      // Repair 83: single-entry agreements tied to the end of the guarantee
+      warrantyDays: (client?.warranty_days as number | null) ?? null,
       placementNotCompleted,
     })
 

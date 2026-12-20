@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/lib/auth'
 import { cn } from '@/lib/utils'
-import { toAgorot, txInvoicedAgorot, txSupplierAgorot, txIncomeAgorot, txSupplierAmount, txIncome, jerusalemYearMonth } from '@/lib/finance'
+import { dealSalaryDisplay, isGiyusName, toAgorot, txInvoicedAgorot, txSupplierAgorot, txIncomeAgorot, txSupplierAmount, txIncome, jerusalemYearMonth } from '@/lib/finance'
 import { fmtIsoDate } from '@/lib/placement'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { normalizeLead } from '@/lib/bonus'
@@ -333,6 +333,8 @@ export default function Transactions() {
     : key === 'supplier_amount_calc' ? txSupplierAmount(t)
     : key === 'income_calc' ? txIncome(t)
     : key === 'net_invoice_amount' ? invoicedAgorot(t)
+    // Repair 83: sort by the displayed value (final salary, else the estimate)
+    : key === 'salary' ? dealSalaryDisplay(t, isGiyusName(resolveServiceName(t))).value
     : (t as Record<string, unknown>)[key]
 
   const sorted = useMemo(() => {
@@ -617,8 +619,17 @@ export default function Transactions() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="text-right">
-                        {t.kind === 'service' ? formatCurrency(t.salary) : '—'}
+                      <TableCell className="text-right" data-testid="salary-cell">
+                        {/* Repair 83: גיוס → שכר סופי (the actual salary); without it the expected salary, greyed "(משוער)" */}
+                        {(() => {
+                          const sal = dealSalaryDisplay(t, isGiyusName(resolveServiceName(t)))
+                          if (sal.value == null) return '—'
+                          return sal.estimated ? (
+                            <span className="text-muted-foreground" title="שכר משוער — טרם הוזן שכר סופי" data-testid="salary-estimated">
+                              {formatCurrency(sal.value)} <span className="text-[11px]">(משוער)</span>
+                            </span>
+                          ) : formatCurrency(sal.value)
+                        })()}
                       </TableCell>
                       <TableCell className="text-right">
                         {t.kind === 'service' && t.commission_percent ? `${t.commission_percent}%` : '—'}

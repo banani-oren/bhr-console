@@ -83,6 +83,8 @@ export type DealEventsInput = {
   newId?: () => string
   /** Repair 40 / D8: the deal's תקופת אחריות מסתיימת — the last split event of a גיוס deal follows it. */
   warrantyEndDate?: string | null
+  /** Repair 83: the client's warranty_days — a single-entry agreement with days = warranty_days is guarantee-tied. */
+  warrantyDays?: number | null
   /** Repair 40 / D6: placement_status = 'not_completed' → no event is created or re-amounted by a save. */
   placementNotCompleted?: boolean
 }
@@ -242,6 +244,7 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
         candidateName: String(custom.candidate_name ?? ''),
         serviceType: serviceTypeName,
         warrantyEndDate: isGiyusNow ? input.warrantyEndDate ?? null : null,
+        warrantyDays: isGiyusNow ? input.warrantyDays ?? null : null,
       })
       events = toUpsert
       reconcileWarning = warning
@@ -258,6 +261,7 @@ export function buildDealEvents(input: DealEventsInput): DealEventsResult {
         serviceType: serviceTypeName,
         advanceBillingDate: entryDate,
         warrantyEndDate: isGiyusNow ? input.warrantyEndDate ?? null : null,
+        warrantyDays: isGiyusNow ? input.warrantyDays ?? null : null,
       })
     }
   }

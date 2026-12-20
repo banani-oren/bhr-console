@@ -79,7 +79,7 @@ check('… and the save flips it to to_bill (shouldGenerateEvents)', a1.shouldGe
 const a0 = M.buildDealEvents(input({ custom: { commission_percent: 120 } }))
 check('advance deal with NO salary still gets the ₪5,000 advance', a0.events.map(slim), [{ i: 1, amount: 5000, date: '2026-12-10', adv: 5000, d: 'גיוס · מקדמה' }])
 const a2 = M.buildDealEvents(input({ workStartDate: '2027-02-01', warrantyEndDate: '2027-03-18', custom: { salary: 45000, commission_percent: 120, candidate_name: 'מועמד', position_number: '1639' } }))
-check('candidate + start later → advance + (fee − advance) split 30/70', a2.events.map((e) => [e.event_index, e.amount, e.billing_date]), [[1, 5000, '2026-12-10'], [2, 14700, '2027-02-01'], [3, 34300, '2027-03-18']])
+check('candidate + start later → advance + (fee − advance) split 30/70', a2.events.map((e) => [e.event_index, e.amount, e.billing_date]), [[1, 5000, '2026-12-10'], [2, 14700, '2027-02-01'], [3, 34300, '2027-03-08']]) // Repair 83: warranty end − 10
 check('Σ = the full fee ₪54,000', a2.events.reduce((s, e) => s + e.amount, 0), 54000)
 const p1 = M.buildDealEvents(input({ advanceType: '', advanceAmount: '', workStartDate: '2027-02-01', custom: { salary: 45000, commission_percent: 120, candidate_name: 'x' } }))
 check('placement without advance — unchanged (30/70 of the fee)', p1.events.map((e) => e.amount), [16200, 37800])

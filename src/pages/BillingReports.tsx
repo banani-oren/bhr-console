@@ -11,7 +11,8 @@ import { HOURS_SERVICE_NAME } from '@/lib/hoursService'
 import { BILL_BUCKETS } from '@/lib/billingBuckets'
 import { formatDate } from '@/lib/dates'
 import { cn } from '@/lib/utils'
-import { jerusalemYearMonth, toAgorot, fromAgorot, billableRemainderAgorot, isFallenDeal } from '@/lib/finance'
+import { jerusalemYearMonth, toAgorot, fromAgorot, billableRemainderAgorot, isFallenDeal, isGiyusName } from '@/lib/finance'
+import { eventSendPlan, isWithinWarranty, sendPlanTooltip, type SplitSendPlan } from '@/lib/sendDate'
 import {
   buildBillingEventPatch,
   isDueToInvoice,
@@ -22,6 +23,7 @@ import {
 import type {
   BillingEvent,
   BillingEventStatus,
+  PaymentSplit,
   Transaction,
 } from '@/lib/types'
 import type { ServiceType } from '@/lib/serviceTypes'
@@ -63,7 +65,10 @@ type EventWithTxn = BillingEvent & {
   transactions: Pick<
     Transaction,
     'client_name' | 'client_id' | 'service_type' | 'service_type_id' | 'needs_approval' | 'approved_at' | 'custom_fields' | 'placement_status' | 'placement_status_date'
-  >
+  > & Partial<Pick<Transaction, 'work_start_date' | 'warranty_end_date'>> & {
+    /** Repair 83: the client's agreement — for the recommended send date of a גיוס event */
+    clients?: { payment_split_json: PaymentSplit[] | null; warranty_days: number | null } | null
+  }
 }
 
 // Repair 29: a deal with a positive net_invoice_amount − Σ non-cancelled events
@@ -269,7 +274,7 @@ export default function BillingReports() {
     queryFn: async () => {
       let q = supabase
         .from('billing_events')
-        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at, custom_fields, placement_status, placement_status_date)')
+        .select('*, transactions!inner(client_name, client_id, service_type, service_type_id, needs_approval, approved_at, custom_fields, placement_status, placement_status_date, work_start_date, warranty_end_date, clients(payment_split_json, warranty_days))')
         .order('billing_date', { ascending: true })
       if (clientId) q = q.eq('transactions.client_id', clientId)
       if (!includeCancelled) q = q.neq('status', 'cancelled')
@@ -318,6 +323,20 @@ export default function BillingReports() {
     siblings: dealById.get(e.transaction_id)?.billing_events ?? [],
     serviceName: e.transactions.service_type_id ? serviceNameById.get(e.transactions.service_type_id) ?? null : null,
   })
+
+  // Repair 83: the recommended send date (= the planned billing_date) of an UN-INVOICED גיוס placement event — its
+  // tooltip explains the date (agreement / 10 days before the guarantee ends). The deal's own events tell whether an
+  // advance occupies index 1; without them (deal not loaded yet) no tooltip rather than a wrong one.
+  const sendPlanFor = (e: EventWithTxn): SplitSendPlan | null => {
+    if (e.invoice_number || e.receipt_number || e.status === 'cancelled') return null
+    const deal = dealById.get(e.transaction_id)
+    if (!deal) return null
+    const svc = (e.transactions.service_type_id && serviceNameById.get(e.transactions.service_type_id)) || e.transactions.service_type || ''
+    const hasAdvance = deal.billing_events.some((x) => Number(x.advance_applied ?? 0) > 0 || /מקדמה/.test(String((x as { description?: string | null }).description ?? '')))
+    const siblings = hasAdvance ? [{ event_index: 1, advance_applied: 1, description: 'מקדמה', status: 'pending' as const }] : []
+    return eventSendPlan(e, siblings, { work_start_date: e.transactions.work_start_date ?? null, warranty_end_date: e.transactions.warranty_end_date ?? null },
+      e.transactions.clients?.payment_split_json, e.transactions.clients?.warranty_days, isGiyusName(svc))
+  }
 
   // Repair 41: open the full deal from a billing-event row. The deal is normally
   // already in `deals` (same client/service filters, no date filter); if not
@@ -779,6 +798,7 @@ export default function BillingReports() {
                     onToggleSelect={() => toggleSelect(r.event.id)}
                     onOpenDeal={() => openDealForEvent(r.event)}
                     paperless={paperlessCtx(r.event)}
+                    sendPlan={sendPlanFor(r.event)}
                   />
                 ) : (
                   <RemainderDashRow
@@ -922,6 +942,7 @@ function BillingEventDashRow({
   onToggleSelect,
   onOpenDeal,
   paperless,
+  sendPlan = null,
 }: {
   event: EventWithTxn
   today: string
@@ -930,6 +951,8 @@ function BillingEventDashRow({
   onToggleSelect: () => void
   onOpenDeal: () => Promise<void>
   paperless: PaperlessRowCtx
+  /** Repair 83: un-invoiced גיוס placement event → the recommended-send tooltip (+ the guarantee badge) */
+  sendPlan?: SplitSendPlan | null
 }) {
   const [opening, setOpening] = useState(false)
   const [invoice, setInvoice] = useState(event.invoice_number ?? '')
@@ -1100,7 +1123,18 @@ function BillingEventDashRow({
         </div>
       </TableCell>
       <TableCell className={cn(CELL, 'tabular-nums', billingRed ? 'text-red-600 font-medium' : '')}>
-        <DateCell value={event.billing_date} empty="—" className={event.billing_date ? undefined : 'text-muted-foreground/60'} />
+        {sendPlan ? (
+          <div title={sendPlanTooltip(sendPlan)} className="cursor-help" data-testid="planned-send-tip">
+            <DateCell value={event.billing_date} empty="—" className={event.billing_date ? undefined : 'text-muted-foreground/60'} />
+            {isWithinWarranty(event.transactions.warranty_end_date, today) && (
+              <span className="mt-0.5 block w-fit rounded bg-purple-50 px-1 text-[10px] leading-4 text-purple-700 border border-purple-200" data-testid="within-warranty-badge">
+                בתוך תקופת האחריות
+              </span>
+            )}
+          </div>
+        ) : (
+          <DateCell value={event.billing_date} empty="—" className={event.billing_date ? undefined : 'text-muted-foreground/60'} />
+        )}
       </TableCell>
       <TableCell className={CELL_DOC}>
         <Input
@@ -1129,6 +1163,7 @@ function BillingEventDashRow({
           reminder={paperless.reminder}
           allocationRow
           extra={reportBtn}
+          sendPlan={sendPlan}
         />
         ) : (
           <div className="mt-1 flex h-6 items-center" data-testid="row-actions-plain">{reportBtn}</div>

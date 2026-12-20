@@ -38,7 +38,7 @@ type Phase =
   | 'rec_idle' | 'rec_searching' | 'rec_results' | 'rec_error'
 
 export default function PaperlessIssueDialog({
-  open, onOpenChange, mode, event, clientName, cardName, taxId, itemLine, amountAgorot, onChanged, onSendToClient,
+  open, onOpenChange, mode, event, clientName, cardName, taxId, itemLine, amountAgorot, onChanged, onSendToClient, warrantyLine = null,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
@@ -53,6 +53,8 @@ export default function PaperlessIssueDialog({
   /** Repair 46: after a successful issue, "שלח ללקוח" opens the e-mail dialog (needs the stored PDF).
    *  Repair 58: allocationAcked = the admin already ticked "בדקתי בפייפרלס" here (the send dialog does not ask again). */
   onSendToClient?: (invoiceNumber: string, allocationAcked?: boolean) => void
+  /** Repair 83: guarantee-tied event → "תום אחריות: dd/MM/yyyy (בעוד N ימים)" in the confirm step */
+  warrantyLine?: string | null
 }) {
   const [phase, setPhase] = useState<Phase>(mode === 'issue' ? 'previewing' : 'rec_idle')
   const [preview, setPreview] = useState<PreviewData | null>(null)
@@ -165,6 +167,9 @@ export default function PaperlessIssueDialog({
           <div className="flex justify-between gap-3"><span className="text-muted-foreground">סכום לפני מע&quot;מ</span><span className="font-medium">{money(amountAgorot)}</span></div>
           <div className="flex justify-between gap-3"><span className="text-muted-foreground">מע&quot;מ 18%</span><span>{money(vat)}</span></div>
           <div className="flex justify-between gap-3 border-t pt-1.5"><span className="font-medium">סה&quot;כ כולל מע&quot;מ</span><span className="font-semibold">{money(amountAgorot + vat)}</span></div>
+          {mode === 'issue' && warrantyLine && (
+            <div className="flex justify-between gap-3 text-purple-800" data-testid="paperless-warranty-line"><span>{warrantyLine}</span></div>
+          )}
           <p className="text-xs text-muted-foreground pt-1">המסמך יופק בפייפרלס ולא יישלח ללקוח</p>
           {mode === 'issue' && allocationMissing(amountAgorot, null) && (
             <p className="text-xs text-muted-foreground" data-testid="paperless-allocation-hint">{MSG_ALLOCATION_AFTER_ISSUE}</p>

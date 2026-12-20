@@ -9,6 +9,8 @@ import { allocationMissing, billEligibility, chargeTypeOf, dealItemLine, isStale
 import { callPaperlessInvoice, downloadStoredInvoice } from '@/lib/paperlessInvoice'
 import { toAgorot } from '@/lib/finance'
 import PaperlessIssueDialog from '@/components/PaperlessIssueDialog'
+import { warrantyConfirmLine, type SplitSendPlan } from '@/lib/sendDate'
+import { todayIsrael } from '@/lib/attendance'
 import { AllocationRowAction } from '@/components/AllocationNumber'
 import ReleaseIssueDialog from '@/components/ReleaseIssueDialog'
 import SendBillingEmailDialog from '@/components/SendBillingEmailDialog'
@@ -53,6 +55,7 @@ export type PaperlessLink = { paperless_client_id: string | null; paperless_clie
 
 export default function PaperlessEventActions({
   isAdmin, event, deal, link, siblings, serviceName, onChanged, onError, showLabels = false, reminder, allocationRow = false, extra,
+  sendPlan = null,
 }: {
   isAdmin: boolean
   event: PaperlessActionEvent
@@ -71,6 +74,8 @@ export default function PaperlessEventActions({
   allocationRow?: boolean
   /** Repair 57: extra compact buttons rendered at the END of the same icon row (דוחות חיוב passes "הורד דוח"). */
   extra?: ReactNode
+  /** Repair 83: the event's recommended-send plan — a guarantee-tied event shows the guarantee end in the issue confirm. */
+  sendPlan?: SplitSendPlan | null
 }) {
   const qc = useQueryClient()
   const [pdOpen, setPdOpen] = useState(false)
@@ -206,6 +211,7 @@ export default function PaperlessEventActions({
           taxId={link?.company_id ?? null}
           itemLine={itemLineText}
           amountAgorot={toAgorot(event.amount)}
+          warrantyLine={sendPlan?.basis === 'guarantee' && sendPlan.warrantyEnd ? warrantyConfirmLine(sendPlan.warrantyEnd, todayIsrael()) : null}
           onChanged={changed}
           onSendToClient={(n, acked) => { setPdOpen(false); openSend(n, !!acked) }}
         />
