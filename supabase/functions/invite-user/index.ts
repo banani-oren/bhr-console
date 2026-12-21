@@ -114,6 +114,8 @@ serve(async (req) => {
           email,
           role: role || 'recruiter',
           password_set: false,
+          // Repair 85b: handle_new_user now creates every login inactive (public sign-up is off) — the invite activates it
+          status: 'active',
         },
         { onConflict: 'id' },
       )
