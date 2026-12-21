@@ -178,15 +178,18 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     if (mo) for (const k of Object.values(mo.rows)) for (const x of k) if (!focus || rowDone(x, null) == null) s.add(x.m.source === 'bank' ? 'bank' : ckey(x.m))
     return [...s].sort()
   }, [mo, focus])
+  const imAll = useInvoiceMail(ym)
   const openByMonth = useMemo(() => {
+    // the same rule as the rows: a charge forwarded to Paperless and ingested is done (forwards are global — every month)
+    const ingested = new Set((imAll.forwardsQ.data ?? []).filter((f) => f.graph_status === 'sent' && f.result === 'ingested').map((f) => f.movement_id))
     const out = new Map<string, number>()
-    for (const x of result?.movements ?? []) if (x.status === 'missing' || x.status === 'pending_source' || x.status === 'suggested') out.set(x.m.txn_date.slice(0, 7), (out.get(x.m.txn_date.slice(0, 7)) ?? 0) + 1)
+    for (const x of result?.movements ?? []) if (rowDone(x, ingested.has(x.m.id) ? { kind: 'forwarded', result: 'ingested' } : null) == null) out.set(x.m.txn_date.slice(0, 7), (out.get(x.m.txn_date.slice(0, 7)) ?? 0) + 1)
     return out
-  }, [result])
+  }, [result, imAll.forwardsQ.data])
   const portals = useMemo(() => portalGroups(result?.movements ?? [], contactMap), [result, contactMap])
   // Repair 85: the mailbox is searched on its own when the tab opens and the last automatic run is older than 6 h (the server
   // re-checks; one call, never repeated by the page), then Paperless's answers are read (5-minute guard on the server)
-  const imSettings = useInvoiceMail(ym).settingsQ.data
+  const imSettings = imAll.settingsQ.data
   const [autoStarted, setAutoStarted] = useState(false)
   useEffect(() => {
     if (autoStarted || imSettings === undefined) return
