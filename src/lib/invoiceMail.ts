@@ -1,6 +1,6 @@
 // Repair 70 — missing invoices ↔ Oren's mailbox. PURE (no I/O, integer agorot, 'YYYY-MM-DD' strings), shared by the browser
 // and the edge function `invoice-mail-search` (copied by scripts/sync-edge-shared.mjs). Contents:
-//   • the search: window (txn −30 … +45 days), terms per merchant (name words, learned aliases, known sender domains), the KQL
+//   • the search: window (txn −30 … +60 days, Repair 85), terms per merchant (name words, learned aliases, known sender domains), the KQL
 //   • the scoring of a message against a missing charge + the one-to-one pick (≥ FOUND_SCORE → "נמצאה במייל")
 //   • the working-hours rule (Sun–Thu 09:00–17:00 Asia/Jerusalem) and the monthly run time (the 5th 09:30 → next Sun–Thu)
 //   • the suggested action per missing line and the e-mail bodies (to Oren: the not-found list; to עידית: the month's draft)
@@ -12,7 +12,7 @@ export const PAPERLESS_INBOX_RE = /^[a-z0-9._-]+@mail\.paperless\.tax$/i
 export const OREN_EMAIL = 'oren@banani-hr.com'
 export const APP_URL = 'https://app.banani-hr.com'
 export const WINDOW_BEFORE_DAYS = 30
-export const WINDOW_AFTER_DAYS = 45
+export const WINDOW_AFTER_DAYS = 60 // Repair 85 (Oren 21/12/2026): −30/+60 (was +45)
 export const FOUND_SCORE = 60
 export const DOUBLE_CLICK_MS = 30_000
 export const MAX_FORWARDS_PER_CLICK = 40
@@ -25,7 +25,7 @@ export function addDaysIso(iso: string, n: number): string {
   const d = new Date((dayNum(iso) + n) * 86400000)
   return d.toISOString().slice(0, 10)
 }
-/** the mail window of one charge: txn_date −30 … +45 days (inclusive) */
+/** the mail window of one charge: txn_date −30 … +60 days (inclusive; Repair 85 — was +45) */
 export const searchWindow = (txnDate: string) => ({ from: addDaysIso(txnDate, -WINDOW_BEFORE_DAYS), to: addDaysIso(txnDate, WINDOW_AFTER_DAYS) })
 export const inWindow = (txnDate: string, receivedIso: string) => {
   const d = daysBetween(txnDate, receivedIso.slice(0, 10))
@@ -204,7 +204,7 @@ export function hasWord(hay: string, n: string): boolean {
  * 0…100. supplier: the sender's domain is the supplier's 45, or its name as a word in sender name / subject / file names 40 ·
  * amount in subject / preview / file names, or found by the mailbox index in the message incl. its PDF (indexAmounts) 35 ·
  * an invoice word 10 · a PDF / image attached 5 · date: ≤3 days 10, ≤10 days 6, ≤30 days 3. No attachment → 0.
- * Outside the −30/+45 window → 0.
+ * Outside the −30/+60 window → 0.
  */
 export function scoreMessage(item: MailItem, t: SearchTerms, msg: MailMessage, vatBp = 1800): Scored {
   const reasons: string[] = []

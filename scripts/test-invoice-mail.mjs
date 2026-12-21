@@ -6,11 +6,11 @@ const check = (name, got, want) => { if (eq(got, want)) { pass++; console.log('P
 const J = (d) => M.stampJerusalem(d)
 
 // ── time window ──
-check('window = txn −30 … +45', M.searchWindow('2026-11-10'), { from: '2026-10-11', to: '2026-12-25' })
+check('window = txn −30 … +60 (Repair 85)', M.searchWindow('2026-11-10'), { from: '2026-10-11', to: '2027-01-09' })
 check('inWindow: −30 yes', M.inWindow('2026-11-10', '2026-10-11T08:00:00Z'), true)
 check('inWindow: −31 no', M.inWindow('2026-11-10', '2026-10-10T08:00:00Z'), false)
-check('inWindow: +45 yes', M.inWindow('2026-11-10', '2026-12-25T08:00:00Z'), true)
-check('inWindow: +46 no', M.inWindow('2026-11-10', '2026-12-26T08:00:00Z'), false)
+check('inWindow: +60 yes', M.inWindow('2026-11-10', '2027-01-09T08:00:00Z'), true)
+check('inWindow: +61 no', M.inWindow('2026-11-10', '2027-01-10T08:00:00Z'), false)
 
 // ── working hours (Asia/Jerusalem) ──
 const jt = (iso, h, m) => M.jerusalemTime(iso, h, m)

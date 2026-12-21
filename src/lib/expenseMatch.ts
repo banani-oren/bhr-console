@@ -45,7 +45,7 @@ export type ReconDecision = {
   movement_id: string | null
   paperless_expense_id: string | null
   group_id?: string | null
-  decision: 'confirm_match' | 'reject_match' | 'private' | 'no_invoice' | 'invoice_requested' | 'uploaded' | 'paid_private' | 'cash' | 'duplicate' | 'proposal_rejected'
+  decision: 'confirm_match' | 'reject_match' | 'private' | 'no_invoice' | 'invoice_requested' | 'uploaded' | 'paid_private' | 'cash' | 'duplicate' | 'proposal_rejected' | 'portal_downloaded'
   reason: string | null
   created_at: string
   revoked_at?: string | null
@@ -59,7 +59,7 @@ export type ReconSeriesRule = { id: string; paperless_expense_id: string; mercha
 /** Repair 82: a category rule (finance_category_rules + its category NAME) */
 export type CategoryRule = { id: string; pattern: string; match_field: string; source: string | null; from_date: string | null; category: string; priority: number }
 /** Repair 82: a rule Oren approved explicitly (recon_rule_approvals) — only these may set a judgement status automatically */
-export type RuleApproval = { id?: string; kind: 'owner_transfer' | 'payroll' | 'category_rule'; rule_id: string | null; approved_at?: string | null; revoked_at?: string | null }
+export type RuleApproval = { id?: string; kind: 'owner_transfer' | 'payroll' | 'category_rule' | 'auto_forward'; rule_id: string | null; supplier_key?: string | null; approved_at?: string | null; revoked_at?: string | null }
 /** Repair 82: what the console SUGGESTS (never applies): "הצעה: פרטי?" / "הצעה: לא דורש חשבונית?" */
 export type Proposal = { status: 'private' | 'not_required'; why: string; ruleKey: string; ruleLabel: string }
 
@@ -221,7 +221,7 @@ export function reconcileExpenses(input: {
   }
   const rejected = new Set(active.filter((d) => d.decision === 'reject_match').map((d) => `${d.movement_id}|${d.paperless_expense_id}`))
   const flagsOf = new Map<string, MovementResult['flags']>()
-  for (const d of active) if (d.movement_id && ['private', 'no_invoice', 'invoice_requested', 'uploaded'].includes(d.decision)) {
+  for (const d of active) if (d.movement_id && ['private', 'no_invoice', 'invoice_requested', 'uploaded', 'portal_downloaded'].includes(d.decision)) {
     const a = flagsOf.get(d.movement_id) ?? []; a.push({ decision: d.decision, reason: d.reason, id: d.id }); flagsOf.set(d.movement_id, a)
   }
   const expDecision = new Map<string, ReconDecision>()
@@ -518,4 +518,4 @@ export function unapprovedPrivate(m: ReconMovement, rules: CategoryRule[] | null
   return m.category === PRIVATE_CATEGORY && !categoryApproved(m, rules, approvals).approved
 }
 export const PRIVATE_SUGGESTION = `הצעה: ${PRIVATE_CATEGORY}?`
-export const APPROVAL_COLS = 'id, kind, rule_id, label, approved_at, revoked_at'
+export const APPROVAL_COLS = 'id, kind, rule_id, label, approved_at, revoked_at, supplier_key' // Repair 85: + supplier_key (auto_forward)

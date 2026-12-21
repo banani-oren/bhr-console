@@ -23,7 +23,8 @@ const stamp = (ts: string) => {
   return `${p.day}/${p.month}/${p.year} ${p.hour}:${p.minute}`
 }
 
-export default function EntryChecksSection({ month, monthLabel, docsById }: { month: string; monthLabel: string; docsById: Map<string, Doc> }) {
+/** Repair 85: `focus` = "רק מה שחסר" — the settled findings ("לא בעיה" / תוקנו) are hidden; the open ones stay */
+export default function EntryChecksSection({ month, monthLabel, docsById, focus = false }: { month: string; monthLabel: string; docsById: Map<string, Doc>; focus?: boolean }) {
   const qc = useQueryClient()
   const [params] = useSearchParams()
   const checksQ = useEntryChecks()
@@ -168,7 +169,7 @@ export default function EntryChecksSection({ month, monthLabel, docsById }: { mo
                 </div>
               </>
             )}
-            {dismissed.length > 0 && (
+            {!focus && dismissed.length > 0 && (
               <div className="text-xs">
                 <button type="button" className="flex cursor-pointer items-center gap-1 text-muted-foreground" onClick={() => setShowDismissed(!showDismissed)} aria-expanded={showDismissed} data-testid="entry-checks-dismissed-toggle">
                   {showDismissed ? <ChevronDown className="size-3.5" /> : <ChevronLeft className="size-3.5" />} סומנו "לא בעיה" ({dismissed.length})

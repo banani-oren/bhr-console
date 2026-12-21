@@ -257,7 +257,7 @@ export function ApprovedRulesSection({ approvals, categoryRules, cats, seriesRul
   const items = useMemo(() => {
     const out: { key: string; kind: string; label: string; date: string; undo: () => Promise<void> }[] = []
     for (const a of approvals) if (!a.revoked_at) out.push({
-      key: `a:${a.id}`, kind: a.kind === 'owner_transfer' ? 'משיכות בעלים' : a.kind === 'payroll' ? 'משכורות' : 'כלל קטגוריה',
+      key: `a:${a.id}`, kind: a.kind === 'owner_transfer' ? 'משיכות בעלים' : a.kind === 'payroll' ? 'משכורות' : a.kind === 'auto_forward' ? 'העברה אוטומטית לפייפרלס' : 'כלל קטגוריה', // Repair 85
       label: a.label ?? (a.kind === 'owner_transfer' ? 'העברה לחשבון הפרטי = לא דורש חשבונית' : a.kind === 'payroll' ? 'תשלום משכורות = לא דורש חשבונית' : 'כלל קטגוריה'), date: a.approved_at, undo: () => revokeApproval(a.id),
     })
     for (const r of categoryRules) {

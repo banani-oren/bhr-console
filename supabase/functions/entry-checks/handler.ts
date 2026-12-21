@@ -8,7 +8,7 @@
 //          Sunday 09:30 digest to oren@banani-hr.com (Resend), once a week, only when there is something new
 import { coveredMonths, reconcileExpenses, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconMovement, type ReconSeriesRule, toCategoryRules, CATEGORY_RULE_COLS, APPROVAL_COLS, type RuleApproval } from './lib/expenseMatch.ts'
 import { ownerTransfers, type EvMovement, type Fingerprint } from './lib/movementEvidence.ts'
-import { EC_FROM, digestDue, digestItems, digestMail, planEntryChecks, runEntryChecks, type DigestLine, type EcExpense, type EcRow } from './lib/entryChecks.ts'
+import { EC_FROM, digestDue, digestItems, digestMail, planEntryChecks, runEntryChecks, type AutoForwardLine, type DigestLine, type EcExpense, type EcRow } from './lib/entryChecks.ts'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the Supabase client (Deno import) is untyped here
 export type Db = { from: (t: string) => any }
@@ -116,7 +116,14 @@ export async function buildDigest(deps: Deps) {
   const rows = must(await deps.db.from('entry_checks').select('id, paperless_expense_id, check_code, severity, message, fix, status, first_seen_at, notified_at').eq('status', 'open')) as
     { id: string; paperless_expense_id: string; check_code: string; severity: 'warning' | 'error'; message: string; fix: string | null; status: string; first_seen_at: string; notified_at: string | null }[]
   const items = digestItems(rows, deps.now().toISOString())
-  if (!items.length) return { items, mail: null }
+  // Repair 85: the forwards made this week by a per-supplier rule Oren approved (invoice-mail-search, auto = true), not yet listed
+  const since = new Date(deps.now().getTime() - 7 * 86400000).toISOString()
+  const autoRows = must(await deps.db.from('invoice_forwards').select('id, subject, created_at, finance_movements!inner(txn_date, description, amount)').eq('auto', true).eq('graph_status', 'sent').is('digest_at', null).gte('created_at', since).order('created_at')) as
+    { id: string; subject: string | null; created_at: string; finance_movements: { txn_date: string; description: string; amount: string } }[]
+  const autoForwards: AutoForwardLine[] = autoRows.map((f) => ({ date: f.finance_movements.txn_date, supplier: f.finance_movements.description.trim(), amount: dec(f.finance_movements.amount), subject: f.subject, forwarded_at: f.created_at }))
+  const autoIds = autoRows.map((f) => f.id)
+  if (!items.length && !autoForwards.length) return { items, mail: null, autoIds }
+  if (!items.length) return { items, autoIds, mail: digestMail([], `${deps.appUrl ?? APP_URL}/cashflow?tab=recon`, autoForwards) }
   const docs = must(await deps.db.from('paperless_expenses').select('id, doc_date, supplier, doc_number, amount_total').in('id', [...new Set(items.map((i) => i.paperless_expense_id))])) as
     { id: string; doc_date: string; supplier: string; doc_number: string | null; amount_total: string }[]
   const docOf = new Map(docs.map((d) => [d.id, d]))
@@ -126,7 +133,7 @@ export async function buildDigest(deps: Deps) {
   })
   const newest = lines.map((l) => l.doc_date).sort().reverse()[0] ?? jerusalemDate(deps.now())
   const link = `${deps.appUrl ?? APP_URL}/cashflow?tab=recon&rm=${newest.slice(0, 7)}&ec=1`
-  return { items, mail: digestMail(lines, link) }
+  return { items, autoIds, mail: digestMail(lines, link, autoForwards) }
 }
 
 export async function tick(deps: Deps): Promise<Result> {
@@ -141,7 +148,7 @@ export async function tick(deps: Deps): Promise<Result> {
   const st = (must(await db.from('entry_check_settings').select('*').eq('id', 1)) as { last_digest_week: string | null }[])[0]
   const due = digestDue(now, st?.last_digest_week ?? null)
   if (!due.due) return { status: 200, json: { ok: true, ran: ran?.json ?? null, digest: 'not_due' } }
-  const { items, mail } = await buildDigest(deps)
+  const { items, mail, autoIds } = await buildDigest(deps)
   if (!mail) {
     must(await db.from('entry_check_settings').update({ last_digest_week: due.week, last_digest_at: now.toISOString(), last_digest_count: 0, last_digest_error: null }).eq('id', 1))
     return { status: 200, json: { ok: true, ran: ran?.json ?? null, digest: 'nothing_new' } }
@@ -157,8 +164,9 @@ export async function tick(deps: Deps): Promise<Result> {
   }
   const ids = items.map((i) => i.id)
   for (let i = 0; i < ids.length; i += 300) must(await db.from('entry_checks').update({ notified_at: now.toISOString() }).in('id', ids.slice(i, i + 300)))
+  if (autoIds.length) must(await db.from('invoice_forwards').update({ digest_at: now.toISOString() }).in('id', autoIds)) // Repair 85
   must(await db.from('entry_check_settings').update({ last_digest_count: items.length, last_digest_error: null }).eq('id', 1))
-  return { status: 200, json: { ok: true, ran: ran?.json ?? null, digest: 'sent', count: items.length, subject: mail.subject } }
+  return { status: 200, json: { ok: true, ran: ran?.json ?? null, digest: 'sent', count: items.length, auto_forwards: autoIds.length, subject: mail.subject } }
 }
 
 export async function handle(body: { action?: string; trigger?: string } | null, deps: Deps): Promise<Result> {

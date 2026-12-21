@@ -484,22 +484,35 @@ export function digestDue(now: Date, lastWeek: string | null): { due: boolean; w
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!))
 export type DigestLine = { severity: EcSeverity; code: EcCode; doc_date: string; supplier: string; doc_number: string | null; amount_total: number; message: string; fix: string | null }
-/** subject + RTL HTML of the weekly e-mail (no emoji) */
-export function digestMail(lines: DigestLine[], link: string): { subject: string; html: string } {
+/** Repair 85: a forward made by a per-supplier rule Oren approved ("העבר אוטומטית") — listed in the weekly e-mail */
+export type AutoForwardLine = { date: string; supplier: string; amount: number; subject: string | null; forwarded_at: string }
+/** subject + RTL HTML of the weekly e-mail (no emoji). Repair 85: + the automatic forwards of the week (additive; without any → unchanged) */
+export function digestMail(lines: DigestLine[], link: string, autoForwards: AutoForwardLine[] = []): { subject: string; html: string } {
   const errors = lines.filter((l) => l.severity === 'error').length
-  const subject = `בדיקת הזנות — ${lines.length} חדשות${errors ? ` (${errors} שגיאות)` : ''}`
+  const subject = lines.length
+    ? `בדיקת הזנות — ${lines.length} חדשות${errors ? ` (${errors} שגיאות)` : ''}${autoForwards.length ? ` · ${autoForwards.length} הועברו אוטומטית לפייפרלס` : ''}`
+    : `הועברו אוטומטית לפייפרלס — ${autoForwards.length}`
   const rows = [...lines].sort((a, b) => (a.severity === b.severity ? b.doc_date.localeCompare(a.doc_date) : a.severity === 'error' ? -1 : 1)).map((l) =>
     `<tr><td style="padding:4px 6px;border-bottom:1px solid #eee;color:${l.severity === 'error' ? '#b91c1c' : '#92400e'}">${l.severity === 'error' ? 'שגיאה' : 'אזהרה'}</td>`
     + `<td style="padding:4px 6px;border-bottom:1px solid #eee;white-space:nowrap">${dmy(l.doc_date)}</td>`
     + `<td style="padding:4px 6px;border-bottom:1px solid #eee">${esc(l.supplier)}${l.doc_number ? ` · ${esc(l.doc_number)}` : ''}</td>`
     + `<td style="padding:4px 6px;border-bottom:1px solid #eee;white-space:nowrap">${ils(l.amount_total)}</td>`
     + `<td style="padding:4px 6px;border-bottom:1px solid #eee">${esc(EC_TITLE[l.code])}: ${esc(l.message)}${l.fix ? `<br><span style="color:#555">${esc(l.fix)}</span>` : ''}</td></tr>`).join('')
+  const checks = lines.length
+    ? `<p style="margin:0 0 10px 0">בדיקת ההוצאות שהוזנו לפייפרלס מצאה ${lines.length} ממצאים חדשים בשבוע האחרון${errors ? ` — ${errors} מהם שגיאות` : ''}.</p>`
+      + `<table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr style="background:#f3f0ff">`
+      + `<th style="padding:4px 6px;text-align:right">חומרה</th><th style="padding:4px 6px;text-align:right">תאריך</th><th style="padding:4px 6px;text-align:right">ספק · מסמך</th><th style="padding:4px 6px;text-align:right">סכום</th><th style="padding:4px 6px;text-align:right">הבעיה · תיקון מוצע</th>`
+      + `</tr></thead><tbody>${rows}</tbody></table>`
+    : ''
+  const auto = autoForwards.length
+    ? `<p style="margin:${lines.length ? '14px' : '0'} 0 6px 0">הועברו אוטומטית לפייפרלס השבוע (לפי הכללים שאישרת — "העבר אוטומטית חשבוניות מ-…"): ${autoForwards.length}</p>`
+      + `<table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr style="background:#eef6ff"><th style="padding:4px 6px;text-align:right">תאריך חיוב</th><th style="padding:4px 6px;text-align:right">ספק</th><th style="padding:4px 6px;text-align:right">סכום</th><th style="padding:4px 6px;text-align:right">המייל שהועבר</th></tr></thead><tbody>`
+      + autoForwards.map((f) => `<tr><td style="padding:4px 6px;border-bottom:1px solid #eee;white-space:nowrap">${dmy(f.date)}</td><td style="padding:4px 6px;border-bottom:1px solid #eee">${esc(f.supplier)}</td><td style="padding:4px 6px;border-bottom:1px solid #eee;white-space:nowrap">${ils(f.amount)}</td><td style="padding:4px 6px;border-bottom:1px solid #eee">${esc(f.subject ?? '')}</td></tr>`).join('')
+      + `</tbody></table>`
+    : ''
   const html = `<div dir="rtl" style="font-family:Arial,sans-serif;font-size:14px;color:#111">`
-    + `<p style="margin:0 0 10px 0">בדיקת ההוצאות שהוזנו לפייפרלס מצאה ${lines.length} ממצאים חדשים בשבוע האחרון${errors ? ` — ${errors} מהם שגיאות` : ''}.</p>`
-    + `<table style="border-collapse:collapse;width:100%;font-size:13px"><thead><tr style="background:#f3f0ff">`
-    + `<th style="padding:4px 6px;text-align:right">חומרה</th><th style="padding:4px 6px;text-align:right">תאריך</th><th style="padding:4px 6px;text-align:right">ספק · מסמך</th><th style="padding:4px 6px;text-align:right">סכום</th><th style="padding:4px 6px;text-align:right">הבעיה · תיקון מוצע</th>`
-    + `</tr></thead><tbody>${rows}</tbody></table>`
-    + `<p style="margin:12px 0 0 0"><a href="${esc(link)}">פתח את "בדיקת הזנות" בקונסול</a></p>`
+    + checks + auto
+    + `<p style="margin:12px 0 0 0"><a href="${esc(link)}">${lines.length ? 'פתח את "בדיקת הזנות" בקונסול' : 'פתח את התאמת ההוצאות בקונסול'}</a></p>`
     + `<p style="margin:8px 0 0 0;color:#888;font-size:11px">BHR Console · נשלח אוטומטית בימי ראשון. הקונסול לא משנה דבר בפייפרלס.</p></div>`
   return { subject, html }
 }

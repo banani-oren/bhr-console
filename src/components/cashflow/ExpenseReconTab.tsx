@@ -15,6 +15,10 @@
 // approved — otherwise the row shows "הצעה: …?" + אשר / לא / אשר ככלל; "כללים שאישרת" lists every approved rule with "בטל כלל".
 // "בקש חשבונית מהספק" finds the supplier's contact and prepares a DRAFT in Oren's Outlook (never sent by the console); a batch
 // action prepares one draft per supplier for every missing row of the month.
+// Repair 85 (additive): switch "רק מה שחסר" (default, remembered per user) / "הכל" — hides what is done (documented, Oren's
+// decisions, forwarded + ingested, settled findings) in every list, the month picker and the card filter; the mailbox is searched
+// on its own when the tab opens (server: every 6 h at most), evidence on "נמצא במייל", "העבר אוטומטית חשבוניות מ-<ספק>" (a rule
+// Oren switches on, listed in "כללים שאישרת"), the portal line + "הורדתי והעברתי", "פייפרלס — נדחו לאחרונה" and "פורטלים".
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -47,6 +51,11 @@ import { callInvoiceMail } from '@/lib/invoiceMailData'
 import { cn } from '@/lib/utils'
 import EntryChecksSection from '@/components/cashflow/EntryChecksSection'
 import { EC_KEYS, runEntryChecks } from '@/lib/entryChecksData'
+import { applyView, DEFAULT_VIEW, focusCount, focusLine, portalGroups, portalOf, rowDone, type PortalContact, type ReconView, type RowMailState } from '@/lib/reconFocus'
+import { enableAutoForward, RECON_KEYS, saveReconView, useReconView, useSupplierContactRows } from '@/lib/expenseReconData'
+import { autoForwardLabel, OPEN_TAB_STALE_MS } from '@/lib/mailAutomation'
+import { useInvoiceMail } from '@/lib/invoiceMailData'
+import { PaperlessRejectsCard, PortalsCard } from '@/components/cashflow/ReconInbox'
 
 const ILS = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const ILS0 = new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 })
@@ -68,7 +77,8 @@ const CHIP: Record<string, string> = {
   documented: 'bg-green-100 text-green-800', suggested: 'bg-amber-100 text-amber-800', missing: 'bg-red-100 text-red-800',
   pending_source: 'bg-slate-100 text-slate-700 border border-dashed border-slate-400', not_required: 'bg-slate-100 text-slate-700', private: 'bg-violet-100 text-violet-800',
 }
-const FLAG_LABEL: Record<string, string> = { invoice_requested: 'התבקשה חשבונית', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא' }
+const FLAG_LABEL: Record<string, string> = { invoice_requested: 'התבקשה חשבונית', uploaded: 'הועלה לפייפרלס — ייבדק בסנכרון הבא',
+  portal_downloaded: 'הורד מהאזור האישי והועבר — ממתין לקליטה בפייפרלס' } // Repair 85
 const HOW_LABEL: Record<string, string> = {
   confirmed: 'אושר ידנית', amount_date_name: 'סכום + תאריך + שם', alias: 'לפי כינוי ספק', unique_amount_date: 'סכום + תאריך (יחיד)', installments: 'כמה חיובים ↔ מסמך אחד', suggested: 'מוצע',
   covered_series: 'חשבונית מס מרוכזת', series: 'סדרת תשלומים ↔ מסמך אחד (עד 12 חודשים)', // Repair 72
@@ -91,6 +101,16 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [noteFilter, setNoteFilter] = useState<'all' | 'with' | 'failed'>('all') // Repair 72
   const [batchOpen, setBatchOpen] = useState(false) // Repair 82
+  // Repair 85: "רק מה שחסר" / "הכל" (recon_user_prefs, per user)
+  const viewQ = useReconView()
+  const [viewLocal, setViewLocal] = useState<ReconView | null>(null)
+  const view: ReconView = viewLocal ?? viewQ.data ?? DEFAULT_VIEW
+  const focus = view === 'missing'
+  const setView = (v: ReconView) => { setViewLocal(v); void saveReconView(v).then(() => qc.setQueryData(RECON_KEYS.view, v)).catch(() => undefined) }
+  const contactsQ = useSupplierContactRows()
+  const contactMap = useMemo(() => new Map<string, PortalContact>((contactsQ.data ?? []).map((c) => [c.supplier_key, c])), [contactsQ.data])
+  const [afConfirm, setAfConfirm] = useState<string | null>(null)
+  const [autoMsg, setAutoMsg] = useState<string | null>(null)
 
   const cats = useMemo(() => new Map((data.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [data.categoriesQ.data])
   const expensesById = useMemo(() => new Map((data.expensesQ.data ?? []).map((e) => [e.id, e])), [data.expensesQ.data])
@@ -150,11 +170,38 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     const el = document.querySelector(`[data-testid="recon-row"][data-id="${CSS.escape(focusRow)}"]`)
     if (el) el.scrollIntoView({ block: 'center' })
   }, [focusRow, mo])
+  // Repair 85: what is done — Paperless matched / covered / Oren's decision, or forwarded and ingested
+  const mailOf = (id: string): RowMailState => { const ms = mailRows.get(id); return ms ? (ms.kind === 'forwarded' ? { kind: 'forwarded', result: ms.f.result ?? null } : { kind: ms.kind }) : null }
+  const isDone = (x: MovementResult) => rowDone(x, mailOf(x.m.id)) != null
   const cardsInMonth = useMemo(() => {
     const s = new Set<string>()
-    if (mo) for (const k of Object.values(mo.rows)) for (const x of k) s.add(x.m.source === 'bank' ? 'bank' : ckey(x.m))
+    if (mo) for (const k of Object.values(mo.rows)) for (const x of k) if (!focus || rowDone(x, null) == null) s.add(x.m.source === 'bank' ? 'bank' : ckey(x.m))
     return [...s].sort()
-  }, [mo])
+  }, [mo, focus])
+  const openByMonth = useMemo(() => {
+    const out = new Map<string, number>()
+    for (const x of result?.movements ?? []) if (x.status === 'missing' || x.status === 'pending_source' || x.status === 'suggested') out.set(x.m.txn_date.slice(0, 7), (out.get(x.m.txn_date.slice(0, 7)) ?? 0) + 1)
+    return out
+  }, [result])
+  const portals = useMemo(() => portalGroups(result?.movements ?? [], contactMap), [result, contactMap])
+  // Repair 85: the mailbox is searched on its own when the tab opens and the last automatic run is older than 6 h (the server
+  // re-checks; one call, never repeated by the page), then Paperless's answers are read (5-minute guard on the server)
+  const imSettings = useInvoiceMail(ym).settingsQ.data
+  const [autoStarted, setAutoStarted] = useState(false)
+  useEffect(() => {
+    if (autoStarted || imSettings === undefined) return
+    setAutoStarted(true)
+    const last = imSettings?.last_auto_search_at ? Date.parse(imSettings.last_auto_search_at) : 0
+    const tasks: Promise<unknown>[] = []
+    if (Date.now() - last >= OPEN_TAB_STALE_MS) {
+      setAutoMsg('מחפש חשבוניות חסרות במייל…')
+      tasks.push(callInvoiceMail<{ ran?: boolean; searchedGroups?: number; partial?: boolean }>({ action: 'auto_search' }, 150000).then((r) => {
+        setAutoMsg(!r.ok ? null : r.data.ran ? (r.data.partial ? 'החיפוש במייל ימשיך בהמשך היום' : 'החיפוש במייל הסתיים') : null)
+      }))
+    }
+    tasks.push(callInvoiceMail({ action: 'inbox_scan' }, 120000))
+    void Promise.all(tasks).then(() => { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }) })
+  }, [autoStarted, imSettings, qc])
 
   const refresh = () => { for (const k of RECON_INVALIDATE) void qc.invalidateQueries({ queryKey: k }) }
   const act = async (key: string, fn: () => Promise<void>) => {
@@ -168,7 +215,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     await addAlias(x.m.merchant_norm, supplierKey(e), e.supplier)
   })
   const reject = (x: MovementResult) => act(`r:${x.m.id}`, () => addDecision({ movement_id: x.m.id, paperless_expense_id: x.expenseIds[0], decision: 'reject_match' }))
-  const decide = (m: ReconMovement, decision: 'private' | 'invoice_requested' | 'uploaded') => act(`${decision}:${m.id}`, () => addDecision({ movement_id: m.id, decision }))
+  const decide = (m: ReconMovement, decision: 'private' | 'invoice_requested' | 'uploaded' | 'portal_downloaded') => act(`${decision}:${m.id}`, () => addDecision({ movement_id: m.id, decision }))
   const revoke = (id: string) => act(`v:${id}`, () => revokeDecision(id))
   /** Repair 71: "זה זה" — a Paperless candidate (±₪10, ±30 days) confirmed by Oren = confirm_match + the alias is learned */
   const thisIsIt = (m: ReconMovement, expenseId: string) => act(`z:${m.id}`, async () => {
@@ -232,7 +279,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     return best ? expensesById.get(best.id) ?? null : null
   }
 
-  const filt = (rows: MovementResult[]) => {
+  const filt = (rows0: MovementResult[]) => {
+    const rows = applyView(rows0, isDone, view) // Repair 85
     const f0 = card === 'all' ? rows : rows.filter((x) => (x.m.source === 'bank' ? 'bank' : ckey(x.m)) === card)
     // Repair 72: "עם הערה" / "בדיקה נכשלה"
     const f = noteFilter === 'all' ? f0 : f0.filter((x) => { const ns = notesOf(x.m); return noteFilter === 'with' ? ns.length > 0 : ns.some(noteFailed) })
@@ -321,6 +369,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                       <Button size="xs" variant="outline" onClick={() => setReasonFor(x.m)} disabled={busy != null} data-testid="recon-no-invoice">לא דורש חשבונית</Button>
                       <Button size="xs" variant="outline" onClick={() => setRequestFor(x.m)} disabled={busy != null} data-testid="recon-request">בקש חשבונית מהספק</Button>
                       {!x.flags.some((f) => f.decision === 'uploaded') && <Button size="xs" variant="outline" onClick={() => void decide(x.m, 'uploaded')} disabled={busy != null} data-testid="recon-uploaded">הועלה לפייפרלס</Button>}
+                      {portalOf(x.m, contactMap) && !x.flags.some((f) => f.decision === 'portal_downloaded') && <Button size="xs" variant="outline" onClick={() => void decide(x.m, 'portal_downloaded')} disabled={busy != null} data-testid="recon-portal-done">הורדתי והעברתי</Button>}
                     </>}
                     {(x.status === 'private' || x.status === 'not_required') && (() => {
                       const d = [...x.flags].reverse().find((f) => f.decision === (x.status === 'private' ? 'private' : 'no_invoice'))
@@ -362,6 +411,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                   {x.status !== 'documented' && draftOf.get(x.m.id) && (() => { const d = draftOf.get(x.m.id)!; return (
                     <span className="me-1 mt-0.5 inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 text-[11px] text-sky-800" data-testid="recon-draft-waiting">טיוטה מחכה באאוטלוק{d.to ? ` · ${d.to}` : ''}
                       {d.web_link && <a href={d.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח <ExternalLink className="size-3" /></a>}</span>) })()}
+                  {(x.status === 'missing' || x.status === 'pending_source') && !x.flags.some((f) => f.decision === 'portal_downloaded') && (() => {
+                    const p = portalOf(x.m, contactMap)
+                    return p && <span className="mt-0.5 block text-[11px] text-teal-900" data-testid="recon-portal-line">
+                      <a href={p.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium underline">הורד מהאזור האישי — {p.name} <ExternalLink className="size-3" /></a>
+                      {p.steps.length > 0 && <span className="block text-muted-foreground">{p.steps.map((st, i) => `${i + 1}. ${st}`).join(' · ')}</span>}
+                      <span className="block text-muted-foreground">הורד את החשבונית, העבר אותה לפייפרלס ולחץ "הורדתי והעברתי"</span></span>
+                  })()}
                   {x.status === 'missing' && (() => {
                     const ms = mailRows.get(x.m.id)
                     if (!ms) return null
@@ -379,7 +435,23 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
                     }
                     if (ms.kind === 'no_document') return <span className="mt-0.5 block text-[11px] text-amber-900" data-testid="recon-mail-nodoc">נמצא מייל, אבל החשבונית לא מצורפת · {ms.c.subject}{ms.c.supplier_link && <> · <a href={ms.c.supplier_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium underline">פתח באתר הספק <ExternalLink className="size-3" /></a></>}</span>
                     if (ms.kind === 'already') return <span className="mt-0.5 block text-[11px] text-muted-foreground" data-testid="recon-mail-already">כבר הועבר לפייפרלס ב-{dmy(ms.c.prior_forward_at!.slice(0, 10))}</span>
-                    if (ms.kind === 'found') return <span className="mt-0.5 block text-[11px] text-sky-800" data-testid="recon-mail-found">נמצאה במייל · {ms.c.subject}{ms.c.web_link && <> · <a href={ms.c.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח באאוטלוק <ExternalLink className="size-3" /></a></>}</span>
+                    if (ms.kind === 'found') {
+                      // Repair 85: the evidence (sender · date · attachment · amount) + the per-supplier auto-forward rule (Oren's click)
+                      const rs = ms.c.match_reasons ?? []
+                      const ruleOn = (data.approvalsQ.data ?? []).some((a) => !a.revoked_at && a.kind === 'auto_forward' && a.supplier_key === x.m.merchant_norm)
+                      const sup = x.m.description.trim()
+                      return <span className="mt-0.5 block text-[11px] text-sky-800" data-testid="recon-mail-found">נמצאה במייל · {ms.c.subject}{ms.c.web_link && <> · <a href={ms.c.web_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 underline">פתח באאוטלוק <ExternalLink className="size-3" /></a></>}
+                        <span className="block text-sky-900/80" data-testid="recon-mail-evidence">{[ms.c.sender && `מאת ${ms.c.sender}`, ms.c.received_at && dmy(new Date(ms.c.received_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' })),
+                          ms.c.attachment_names?.length ? `קובץ: ${ms.c.attachment_names.slice(0, 2).join(', ')}` : 'ללא קובץ מצורף',
+                          rs.includes('exact_amount') ? 'סכום תואם' : rs.includes('amount') ? 'סכום דומה' : null, ms.c.found_by && ms.c.found_by !== 'manual' ? 'נמצא אוטומטית' : null].filter(Boolean).join(' · ')}</span>
+                        {ruleOn ? <span className="block text-muted-foreground" data-testid="recon-af-on">העברה אוטומטית מ-{sup} פעילה — התאמה מדויקת (ספק + סכום ±₪1 + PDF) תועבר בלי לחיצה</span>
+                          : afConfirm === x.m.id
+                            ? <span className="mt-0.5 flex flex-wrap items-center gap-1 text-foreground" data-testid="recon-af-confirm">מעכשיו: חשבונית מ-{sup} שתואמת בדיוק (ספק + סכום ±₪1 + PDF) תועבר לפייפרלס בלי לחיצה, ותופיע בסיכום השבועי.
+                              <Button size="xs" disabled={busy != null} onClick={() => void act(`af:${x.m.id}`, async () => { await enableAutoForward(x.m.merchant_norm, autoForwardLabel(sup)); setAfConfirm(null) })} data-testid="recon-af-yes">הפעל</Button>
+                              <Button size="xs" variant="ghost" onClick={() => setAfConfirm(null)}>ביטול</Button></span>
+                            : <button type="button" className="mt-0.5 block cursor-pointer text-muted-foreground underline" onClick={() => setAfConfirm(x.m.id)} data-testid="recon-af-enable">{autoForwardLabel(sup)}</button>}
+                      </span>
+                    }
                     return <span className="mt-0.5 block text-[11px] text-muted-foreground" data-testid="recon-mail-not-found">לא נמצאה במייל</span>
                   })()}
                 </td>
@@ -410,7 +482,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
               </Fragment>
             )
           })}
-          {filt(rows).length === 0 && <tr><td colSpan={7} className="px-2 py-4 text-center text-sm text-muted-foreground" data-testid={`recon-empty-${kind}`}>אין תנועות</td></tr>}
+          {filt(rows).length === 0 && <tr><td colSpan={7} className="px-2 py-4 text-center text-sm text-muted-foreground" data-testid={`recon-empty-${kind}`}>{focus && rows.length > 0 ? 'הכל טופל ✓' : 'אין תנועות'}</td></tr>}
         </tbody>
       </table>
     </div>
@@ -431,6 +503,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     )
   }
   const missingRows = [...mo.rows.missing, ...mo.rows.pending_source]
+  // Repair 85: the header line — every charge of the month + every Paperless document without payment
+  const allMonthRows = Object.values(mo.rows).flat()
+  const fc = focusCount(allMonthRows, isDone, view)
+  const ec = focusCount([...mo.noPayment, ...mo.expenseResolved], (e) => e.status !== 'no_payment', view)
+  const fcAll = { total: fc.total + ec.total, shown: fc.shown + ec.shown, hidden: fc.hidden + ec.hidden }
+  const shownOf = (rows: MovementResult[]) => applyView(rows, isDone, view)
+  const sumOf = (rows: MovementResult[]) => rows.reduce((s, x) => s + x.m.amount, 0)
   // Repair 82: rows a request can go out for (no proposal waiting, no Oren decision yet)
   const requestable = missingRows.filter((x) => !x.proposal)
   const batchSuppliers = new Set(requestable.map((x) => x.m.merchant_norm)).size
@@ -442,9 +521,13 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
         <CardContent className="space-y-3 py-4">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-semibold">התאמת הוצאות</h2>
+            <div className="inline-flex rounded-md border p-0.5" role="group" aria-label="תצוגה" data-testid="recon-view">
+              <button type="button" className={cn('cursor-pointer rounded px-2 py-0.5 text-sm', focus ? 'bg-primary text-primary-foreground' : 'text-muted-foreground')} aria-pressed={focus} onClick={() => setView('missing')} data-testid="recon-view-missing">רק מה שחסר</button>
+              <button type="button" className={cn('cursor-pointer rounded px-2 py-0.5 text-sm', !focus ? 'bg-primary text-primary-foreground' : 'text-muted-foreground')} aria-pressed={!focus} onClick={() => setView('all')} data-testid="recon-view-all">הכל</button>
+            </div>
             <select value={ym} onChange={(e) => setYm(e.target.value)} data-testid="recon-month" aria-label="חודש" className="h-8 rounded-md border bg-background px-2 text-sm">
               {!months.includes(ym) && <option value={ym}>{ymLabel(ym)}</option>}
-              {months.map((m) => <option key={m} value={m}>{ymLabel(m)}</option>)}
+              {months.map((m) => <option key={m} value={m}>{ymLabel(m)}{focus ? (openByMonth.get(m) ? ` · ${openByMonth.get(m)} פתוחים` : ' · ✓') : ''}</option>)}
             </select>
             <select value={card} onChange={(e) => setCard(e.target.value)} data-testid="recon-card" aria-label="כרטיס" className="h-8 rounded-md border bg-background px-2 text-sm">
               <option value="all">כל הכרטיסים והבנק</option>
@@ -470,6 +553,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
             <div className="rounded-lg border-2 border-red-300 bg-red-50 p-3"><p className="text-xs font-medium text-red-800">מע״מ תשומות בסיכון</p><p className="text-2xl font-bold tabular-nums text-red-700" data-testid="recon-vat-risk">{money0(mo.vatAtRisk)}</p>
               <p className="text-[11px] text-red-800/80">18/118 מהחסר</p></div>
           </div>
+          <p className="text-xs text-muted-foreground" data-testid="recon-focus-line">{focusLine(fcAll)}{autoMsg && <span className="ms-2 text-sky-800" data-testid="recon-auto-msg">· {autoMsg}</span>}
+            {imSettings?.last_auto_search_at && <span className="ms-2" data-testid="recon-auto-last">· חיפוש אוטומטי במייל: {stamp(imSettings.last_auto_search_at)}</span>}</p>
           <p className="text-xs text-muted-foreground" data-testid="recon-rhythm">סגירה מומלצת עד ה-10 בחודש העוקב (לפני דיווח המע״מ ב-15)</p>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="recon-sync">
             <span>הוצאות מפייפרלס: {lastOk?.finished_at ? `עודכן לאחרונה ${stamp(lastOk.finished_at)}` : 'טרם סונכרן'}</span>
@@ -487,21 +572,26 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       </Card>
 
       <InvoiceMailPanel month={ym} monthLabel={ymLabel(ym)} missing={mo.rows.missing} buildPdfData={pdfData} onChanged={refresh} onIngested={onIngested} />
+      <PaperlessRejectsCard onEntryChecks={() => setParams((p) => { const n = new URLSearchParams(p); n.set('ec', '1'); return n }, { replace: true })} />
+      <PortalsCard groups={portals} />
 
-      {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: missingRows.length, sum: mo.missing + mo.pending, tone: 'text-red-700', children: <>
+      {sectionEl({ id: 'missing', title: 'חסרה חשבונית', rows: shownOf(missingRows).length, sum: focus ? sumOf(shownOf(missingRows)) : mo.missing + mo.pending, tone: 'text-red-700', children: <>
         {batchSuppliers > 0 && <div className="flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" onClick={() => setBatchOpen(true)} disabled={busy != null} data-testid="recon-batch-request">הכן בקשות לכל החסרות ({batchSuppliers} ספקים)</Button>
           <span className="text-[11px] text-muted-foreground">טיוטה אחת לכל ספק בתיקיית הטיוטות באאוטלוק — אתה שולח</span></div>}
         {rowsEl({ rows: missingRows, kind: 'missing' })}</> })}
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}
-      {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
+      {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={focus ? [] : mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
           onRevoke={(id) => void revoke(id)} onManual={(e) => setManualFor(expensesById.get(e.id) ?? null)} /></> })}
       {/* Repair 81: "בדיקת הזנות" — above "מתועד" */}
-      <EntryChecksSection month={ym} monthLabel={ymLabel(ym)} docsById={expensesById} />
-      {sectionEl({ id: 'documented', title: 'מתועד', rows: mo.rows.documented.length, sum: mo.documented, tone: 'text-green-800', collapsed: true, children: rowsEl({ rows: mo.rows.documented, kind: 'documented' }) })}
-      {sectionEl({ id: 'not_required', title: 'לא דורש חשבונית', rows: mo.rows.not_required.length, sum: mo.notRequired, collapsed: true, children: rowsEl({ rows: mo.rows.not_required, kind: 'not_required' }) })}
-      {sectionEl({ id: 'private', title: 'פרטי', rows: mo.rows.private.length, sum: mo.privateSum, tone: 'text-violet-800', collapsed: true, children: rowsEl({ rows: mo.rows.private, kind: 'private' }) })}
+      <EntryChecksSection month={ym} monthLabel={ymLabel(ym)} docsById={expensesById} focus={focus} />
+      {!focus && sectionEl({ id: 'documented', title: 'מתועד', rows: mo.rows.documented.length, sum: mo.documented, tone: 'text-green-800', collapsed: true, children: rowsEl({ rows: mo.rows.documented, kind: 'documented' }) })}
+      {!focus && sectionEl({ id: 'not_required', title: 'לא דורש חשבונית', rows: mo.rows.not_required.length, sum: mo.notRequired, collapsed: true, children: rowsEl({ rows: mo.rows.not_required, kind: 'not_required' }) })}
+      {!focus && sectionEl({ id: 'private', title: 'פרטי', rows: mo.rows.private.length, sum: mo.privateSum, tone: 'text-violet-800', collapsed: true, children: rowsEl({ rows: mo.rows.private, kind: 'private' }) })}
       <ApprovedRulesSection approvals={data.approvalsQ.data ?? []} categoryRules={data.categoryRulesQ.data ?? []} cats={cats} seriesRules={data.rulesQ.data ?? []}
         aliases={data.aliasesQ.data ?? []} expensesById={expensesById} busy={busy != null} act={act} />
+      {focus && (mo.rows.documented.length + mo.rows.not_required.length + mo.rows.private.length) > 0 && <p className="text-center text-xs text-muted-foreground" data-testid="recon-hidden-note">
+        מתועד ({mo.rows.documented.length}) · לא דורש חשבונית ({mo.rows.not_required.length}) · פרטי ({mo.rows.private.length}) מוסתרים —{' '}
+        <button type="button" className="cursor-pointer underline" onClick={() => setView('all')} data-testid="recon-show-all">הצג הכל</button></p>}
 
       <ReasonDialog m={reasonFor} onClose={() => setReasonFor(null)} busy={busy != null}
         onSave={(m, reason) => void act(`n:${m.id}`, async () => { await addDecision({ movement_id: m.id, decision: 'no_invoice', reason }); setReasonFor(null) })} />

@@ -258,5 +258,15 @@ check('receipt (type) → doc_type warning', codes(run({ expenses: [ex({ id: 't1
   check('same formula as finance.computeHoursInvoiceAmount (0.1 × 3 hours, rate 333.33)', H.hoursByClient([{ client_id: 'r', hours: 0.1 }, { client_id: 'r', hours: 0.2 }], [{ id: 'r', name: 'r', hourly_rate: 333.33 }])[0].amount, 10000)
 }
 
+// Repair 85: the automatic forwards of the week join the Sunday e-mail (additive)
+{
+  const L = [{ severity: 'warning', code: 'vat', doc_date: '2026-05-18', supplier: 'x', doc_number: '1', amount_total: 1000, message: 'm', fix: null }]
+  const A = [{ date: '2026-12-01', supplier: 'ANTHROPIC', amount: 33547, subject: 'Your receipt', forwarded_at: '2026-12-02T08:00:00Z' }]
+  check('digest without auto-forwards = unchanged subject', M.digestMail(L, 'https://x').subject, 'בדיקת הזנות — 1 חדשות')
+  check('digest + auto-forwards: subject', M.digestMail(L, 'https://x', A).subject, 'בדיקת הזנות — 1 חדשות · 1 הועברו אוטומטית לפייפרלס')
+  check('only auto-forwards: subject', M.digestMail([], 'https://x', A).subject, 'הועברו אוטומטית לפייפרלס — 1')
+  check('only auto-forwards: the line is in the html', /ANTHROPIC/.test(M.digestMail([], 'https://x', A).html) && !/בדיקת ההוצאות שהוזנו/.test(M.digestMail([], 'https://x', A).html), true)
+}
+
 console.log(`\n${pass} passed, ${fail} failed`)
 if (fail) process.exit(1)

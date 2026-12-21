@@ -7,6 +7,8 @@
 //   send_missing  D: ONE message to oren@banani-hr.com with what was NOT found (Sun–Thu 09:00–17:00, else queued)
 //   status        the month's summary
 //   feedback      Repair 73: read Paperless's answers (notifications@paperless.tax, READ-ONLY) → invoice_forwards.result
+//   auto_search   Repair 85: the automatic search (also on every cron tick when due) + new-mail scan + the per-supplier auto-forward rule
+//   inbox_scan / inbox_fix / inbox_done   Repair 85: every Paperless answer (any sender) → paperless_inbox_events + the one-click fixes
 // Every log row is stamped with deps.now() (the guards compare against the same clock).
 // Cron (shared secret, no user): tick = dispatch the queue + advance the monthly run (E): sync → search → notify.
 // Dependency-injected (DB client, fetch, clock, the call to the sibling functions) so scripts/r70/harness.mjs runs this exact
@@ -20,7 +22,10 @@ import {
 } from './lib/invoiceMail.ts'
 import { decryptText, encryptText } from './lib/tokenCrypto.ts'
 import { MsError, refreshMailRwTokens, type Fetch, type MsCfg } from './lib/msGraph.ts'
-import { attachmentMeta, attachmentNames, createDraft, deleteMessage, forwardMessage, GraphError, messageBody, searchContacts, searchMessages, sendToSelf, sentTo } from './lib/msMail.ts'
+import { attachmentBytes, attachmentMeta, attachmentNames, attachmentRefs, createDraft, createReplyDraft, deleteMessage, forwardMessage, GraphError, messageBody, searchContacts, searchMessages, sendFileTo, sendToSelf, sentTo } from './lib/msMail.ts'
+import {
+  ASK_PDF_HTML, AUTO_RESEARCH_MS, autoForwardCheck, autoSearchable, autoSearchDue, chooseFix, exactAmountIn, inboxResultOf, notificationSender, originalKql, pickOriginal, senderMerchants,
+} from './lib/mailAutomation.ts' // Repair 85
 import { chooseContact, contactKql, isEmail, isForeignSupplier, isNoReply, rankContacts, requestHtml, requestSubject, senderMatches, siteContacts, sitePages, supplierDomains, TEST_PREFIX, type RequestLine, type SupplierContact } from './lib/supplierContact.ts'
 import {
   classifyAttachment, correlate, documentStatus, htmlToText, invoiceLink, parseNotification, priorForward, PAPERLESS_NOTIFY_FROM,
@@ -39,6 +44,8 @@ export type Deps = {
   budgetMs?: number
   /** QA only: use this profile's connection row (the deployed entry never sets it → the newest connection = Oren's) */
   connProfileId?: string | null
+  /** QA only (Repair 85): the automatic run / scan / auto-forward see only these charges (the deployed entry never sets it → all) */
+  autoScope?: (m: { id: string; merchant_norm: string; txn_date: string }) => boolean
 }
 export type HandlerResult = { status: number; json: Record<string, unknown> }
 const ok = (json: Record<string, unknown>): HandlerResult => ({ status: 200, json: { ok: true, ...json } })
@@ -168,21 +175,27 @@ async function access(deps: Deps): Promise<{ token: string } | { error: HandlerR
 
 // ── A: search ──
 const RESEARCH_MS = 2 * 3600 * 1000
-export async function runSearch(deps: Deps, month: string, opts: { runId: string; fresh?: boolean; t0: number }) {
-  const st = await monthState(deps.admin, month)
-  const a = await access(deps)
+export async function runSearch(deps: Deps, month: string, opts: { runId: string; fresh?: boolean; t0: number
+  /** Repair 85 (the automatic run): one recon + one token for all months, its own resume window, only the charges it searches */
+  recon?: Recon; token?: string; reSearchMs?: number; foundBy?: 'manual' | 'auto'; only?: (m: Mov, c: Cand | undefined) => boolean
+  /** stop (partial) after this many searched groups — the edge CPU budget (~2 s) is spent mostly on the HTTPS calls */
+  maxGroups?: number }) {
+  const st = await monthState(deps.admin, month, opts.recon)
+  const a = opts.token ? { token: opts.token } : await access(deps)
   if ('error' in a) return { st, error: a.error, expired: a.expired, partial: false, searchedGroups: 0 }
   const budget = deps.budgetMs ?? 110_000
   const now = deps.now()
-  const todo = st.missing.filter((m) => !st.sentFwd.has(m.id))
+  const todo = st.missing.filter((m) => !st.sentFwd.has(m.id) && (!opts.only || opts.only(m, st.candOf.get(m.id))))
+  const reSearch = opts.reSearchMs ?? RESEARCH_MS
   const groups = new Map<string, Mov[]>()
   for (const m of todo) groups.set(m.merchant_norm, [...(groups.get(m.merchant_norm) ?? []), m])
   let partial = false, searchedGroups = 0
   const sent = new SentCache(deps.admin) // Repair 73: what Oren already sent to the Paperless inbox (read lazily, once per run)
   for (const [merchant, ms] of [...groups].sort((x, y) => y[1].reduce((s, m) => s + m.amount, 0) - x[1].reduce((s, m) => s + m.amount, 0))) {
     // resume: a group searched in the last 2 hours is skipped (unless fresh)
-    if (!opts.fresh && ms.every((m) => { const c = st.candOf.get(m.id); return c && now.getTime() - Date.parse(c.searched_at) < RESEARCH_MS })) continue
+    if (!opts.fresh && ms.every((m) => { const c = st.candOf.get(m.id); return c && now.getTime() - Date.parse(c.searched_at) < reSearch })) continue
     if (Date.now() - opts.t0 > budget) { partial = true; break }
+    if (opts.maxGroups != null && searchedGroups >= opts.maxGroups) { partial = true; break }
     const items = ms.map(toItem)
     const terms = termsFor(items[0], st.r.aliasNames.get(merchant) ?? [])
     const from = items.map((i) => searchWindow(i.txn_date).from).sort()[0]
@@ -225,15 +238,24 @@ export async function runSearch(deps: Deps, month: string, opts: { runId: string
     const at = deps.now().toISOString()
     const extra = new Map<string, Record<string, unknown>>()
     for (const p of picks) if (p.msg && p.score >= FOUND_SCORE) extra.set(p.itemId, await readability(deps, a.token, p.msg, terms.domains, sent))
+    const itemOf = new Map(items.map((i) => [i.id, i]))
+    const foundBy = opts.foundBy ?? 'manual'
     const rows = picks.map((p) => p.msg && p.score >= FOUND_SCORE
-      ? { movement_id: p.itemId, month, run_id: opts.runId, status: 'found', score: p.score, message_id: p.msg.id, sender: p.msg.fromAddress, sender_name: p.msg.fromName, subject: p.msg.subject.slice(0, 500), received_at: p.msg.receivedAt || null, attachment_names: p.msg.attachmentNames.slice(0, 10), web_link: p.msg.webLink ?? null, searched_at: at, ...extra.get(p.itemId) }
-      : { movement_id: p.itemId, month, run_id: opts.runId, status: 'not_found', score: p.score, message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: at, ...NO_EXTRA })
+      ? { movement_id: p.itemId, month, run_id: opts.runId, status: 'found', score: p.score, message_id: p.msg.id, sender: p.msg.fromAddress, sender_name: p.msg.fromName, subject: p.msg.subject.slice(0, 500), received_at: p.msg.receivedAt || null, attachment_names: p.msg.attachmentNames.slice(0, 10), web_link: p.msg.webLink ?? null, searched_at: at, ...extra.get(p.itemId),
+          match_reasons: reasonsOf(itemOf.get(p.itemId)!, p.msg, p.reasons), found_by: foundBy } // Repair 85
+      : { movement_id: p.itemId, month, run_id: opts.runId, status: 'not_found', score: p.score, message_id: null, sender: null, sender_name: null, subject: null, received_at: null, attachment_names: [], web_link: null, searched_at: at, ...NO_EXTRA, match_reasons: [], found_by: foundBy })
     must(await deps.admin.from('invoice_candidates').upsert(rows, { onConflict: 'movement_id' }))
     searchedGroups++
   }
   return { st: await monthState(deps.admin, month, st.r), error: null, expired: false, partial, searchedGroups }
 }
 
+/** Repair 85: the evidence of a found message (scoreMessage reasons) + 'exact_amount' when the charge's amount (±₪1, with agorot) is in it */
+function reasonsOf(item: MailItem, msg: MailMessage, reasons: string[]): string[] {
+  const out = reasons.filter((r) => !r.startsWith('days:')).slice(0, 8)
+  if (exactAmountIn(item, `${msg.subject} ${msg.bodyPreview} ${msg.attachmentNames.join(' ')}`, msg.indexAmounts ?? [])) out.push('exact_amount')
+  return out
+}
 /**
  * Repair 73 follow-up: one extra search per distinct amount of the group not already seen in a message (≤ 3) — the supplier search narrowed to the amount. The
  * mailbox index reads PDF text, so the messages it returns carry that amount (indexAmounts); messages the main search missed are
@@ -287,7 +309,7 @@ export async function searchOne(deps: Deps, body: Record<string, unknown>): Prom
   const found = !!pick?.msg && pick.score >= FOUND_SCORE
   const extra = found ? await readability(deps, a.token, pick.msg!, terms.domains, new SentCache(deps.admin)) : {} // Repair 73
   const row = found
-    ? { movement_id: id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: pick.msg!.id, sender: pick.msg!.fromAddress, sender_name: pick.msg!.fromName, subject: pick.msg!.subject.slice(0, 500), received_at: pick.msg!.receivedAt || null, attachment_names: pick.msg!.attachmentNames.slice(0, 10), web_link: pick.msg!.webLink ?? null, searched_at: at, ...extra }
+    ? { movement_id: id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: pick.msg!.id, sender: pick.msg!.fromAddress, sender_name: pick.msg!.fromName, subject: pick.msg!.subject.slice(0, 500), received_at: pick.msg!.receivedAt || null, attachment_names: pick.msg!.attachmentNames.slice(0, 10), web_link: pick.msg!.webLink ?? null, searched_at: at, ...extra, match_reasons: reasonsOf(item, pick.msg!, pick.reasons), found_by: 'manual' } // Repair 85
     : null
   // a found message is stored like the monthly search (references only); a not-found result never overwrites an earlier "found"
   if (row) must(await deps.admin.from('invoice_candidates').upsert(row, { onConflict: 'movement_id' }))
@@ -728,6 +750,235 @@ export async function monthNotes(admin: Sb, month: string): Promise<{ date: stri
       result: n.status === 'applied' ? `הוחל · ${n.last_check_result?.answer ?? ''}`.trim() : n.last_check_result?.answer ?? 'טרם נבדק' }))
 }
 
+// ── Repair 85 B: the mailbox is searched on its own (every sync, at least daily Sun–Thu, + on opening the tab after 6 h) ──
+const AUTO_STALE_RUN_MS = 3 * 60_000
+/** supplier groups searched per invocation (measured 21/12/2026: all months in one call → "CPU Time exceeded"); the next tick resumes */
+const AUTO_GROUPS_PER_CALL = 15
+const AUTO_FORWARD_MAX = 10
+const SCAN_MAX = 50
+async function lastSyncAt(admin: Sb): Promise<string | null> {
+  const [fin, pap] = await Promise.all([
+    admin.from('finance_sync_runs').select('finished_at').not('finished_at', 'is', null).order('finished_at', { ascending: false }).limit(1),
+    admin.from('paperless_expense_syncs').select('finished_at').eq('status', 'ok').order('finished_at', { ascending: false }).limit(1),
+  ])
+  return [fin.data?.[0]?.finished_at, pap.data?.[0]?.finished_at].filter(Boolean).sort().reverse()[0] ?? null
+}
+/**
+ * The automatic run: every open "חסרה חשבונית" charge whose mail window is still open (or never searched in 12 months), all months,
+ * newest first; resumes on the next tick (a group searched in the last 20 h is skipped). Then: new mail from known supplier domains
+ * since the last scan, and the forwards Oren approved per supplier (exact matches only). READ-ONLY on the mailbox except those forwards.
+ */
+export async function autoSearch(deps: Deps, t0: number, trigger: 'cron' | 'open_tab', force = false): Promise<Record<string, unknown>> {
+  const now = deps.now()
+  const { data: st } = await deps.admin.from('invoice_mail_settings').select('last_auto_search_at, last_mail_scan_at').limit(1).maybeSingle()
+  const last = (must(await deps.admin.from('invoice_mail_runs').select('id, status, started_at, error').eq('kind', 'auto').order('started_at', { ascending: false }).limit(1)) as { id: string; status: string; started_at: string; error: string | null }[])[0]
+  if (last?.status === 'running' && now.getTime() - Date.parse(last.started_at) < AUTO_STALE_RUN_MS && now.getTime() >= Date.parse(last.started_at)) return { ran: false, why: 'running' }
+  const partial = last?.status === 'partial' || last?.status === 'running' || (last?.status === 'error' && last.error === 'worker_stopped') // resume on the next tick
+  if (!force && !autoSearchDue({ now, lastAutoAt: st?.last_auto_search_at ?? null, lastSyncAt: await lastSyncAt(deps.admin), partial, trigger })) return { ran: false, why: 'not_due' }
+  const today = jerusalemDate(now)
+  // a run the worker never finished (CPU / wall-clock limit) is closed as such
+  await deps.admin.from('invoice_mail_runs').update({ status: 'error', error: 'worker_stopped', finished_at: now.toISOString() }).eq('kind', 'auto').eq('status', 'running').lt('started_at', new Date(now.getTime() - AUTO_STALE_RUN_MS).toISOString())
+  const run = must(await deps.admin.from('invoice_mail_runs').insert({ kind: 'auto', month: today.slice(0, 7), trigger: deps.trigger, created_by: deps.userId, started_at: now.toISOString() }).select('id').single()) as { id: string }
+  const finish = async (patch: Record<string, unknown>) => { await deps.admin.from('invoice_mail_runs').update({ finished_at: deps.now().toISOString(), ...patch }).eq('id', run.id) }
+  const a = await access(deps)
+  if ('error' in a) { await finish({ status: a.expired ? 'ms_expired' : 'error', error: String(a.error.json.code) }); return { ran: true, error: a.error.json.code } }
+  const recon = await loadRecon(deps.admin)
+  const inScope = (m: { id: string; merchant_norm: string; txn_date: string }) => !deps.autoScope || deps.autoScope(m)
+  const months = [...new Set(recon.movements.filter((x) => x.status === 'missing' && inScope(x.m)).map((x) => x.m.txn_date.slice(0, 7)))].sort().reverse()
+  let searchedGroups = 0, found = 0
+  for (const month of months) {
+    const r = await runSearch(deps, month, { runId: run.id, t0, recon, token: a.token, reSearchMs: force ? 0 : AUTO_RESEARCH_MS, foundBy: 'auto', only: (m, c) => inScope(m) && autoSearchable(m, c?.searched_at, today),
+      maxGroups: AUTO_GROUPS_PER_CALL - searchedGroups })
+    if (r.error) { await finish({ status: r.expired ? 'ms_expired' : 'error', error: String(r.error.json.code), summary: { searchedGroups } }); return { ran: true, error: r.error.json.code } }
+    searchedGroups += r.searchedGroups
+    found += r.st.found.length
+    if (r.partial) { await finish({ status: 'partial', summary: { searchedGroups, months: months.length } }); return { ran: true, partial: true, searchedGroups } }
+  }
+  const scan = await scanNewMail(deps, a.token, recon, st?.last_mail_scan_at ?? null).catch((e) => ({ error: String(e).slice(0, 200) }))
+  const fwd = await autoForward(deps, a.token, recon).catch((e) => ({ error: String(e).slice(0, 200) }))
+  await deps.admin.from('invoice_mail_settings').update({ last_auto_search_at: deps.now().toISOString(), updated_at: deps.now().toISOString() }).eq('singleton', true)
+  const summary = { searchedGroups, months: months.length, foundWaiting: found, scan, autoForward: fwd }
+  await finish({ status: 'ok', summary })
+  return { ran: true, ...summary }
+}
+/** new mail since the last scan from a known supplier domain → attached to that supplier's open charge (one message ↔ one charge) */
+async function scanNewMail(deps: Deps, token: string, recon: Recon, since: string | null) {
+  const now = deps.now()
+  const from = (since ? new Date(Math.min(Date.parse(since), now.getTime()) - 86400000) : new Date(now.getTime() - 2 * 86400000)).toISOString().slice(0, 10)
+  let msgs: MailMessage[] = []
+  try { msgs = await searchMessages(deps.f, token, `hasattachment:true AND received>=${from}`, SCAN_MAX) } catch { return { scanned: 0, attached: 0, error: 'search' } }
+  const open = recon.movements.filter((x) => x.status === 'missing' && (!deps.autoScope || deps.autoScope(x.m))).map((x) => x.m as Mov)
+  const byMerchant = new Map<string, Mov[]>()
+  for (const m of open) byMerchant.set(m.merchant_norm, [...(byMerchant.get(m.merchant_norm) ?? []), m])
+  const termsOf = new Map([...byMerchant].map(([k, ms]) => [k, termsFor(toItem(ms[0]), recon.aliasNames.get(k) ?? [])]))
+  const merchants = [...termsOf].filter(([, t]) => t.domains.length).map(([merchant_norm, t]) => ({ merchant_norm, domains: t.domains }))
+  const ids = msgs.map((m) => m.id)
+  const held = new Set(ids.length ? (must(await deps.admin.from('invoice_candidates').select('message_id').eq('status', 'found').in('message_id', ids)) as { message_id: string }[]).map((x) => x.message_id) : [])
+  const fwd = new Set(ids.length ? (must(await deps.admin.from('invoice_forwards').select('message_id').eq('graph_status', 'sent').in('message_id', ids)) as { message_id: string }[]).map((x) => x.message_id) : [])
+  const sent = new SentCache(deps.admin)
+  let attached = 0
+  for (const msg of msgs) {
+    if (held.has(msg.id) || fwd.has(msg.id)) continue
+    for (const mk of senderMerchants(msg.fromAddress, merchants)) {
+      const ms = byMerchant.get(mk) ?? []
+      const openIds = ms.map((m) => m.id)
+      const cands = openIds.length ? must(await deps.admin.from('invoice_candidates').select('movement_id, status').in('movement_id', openIds)) as { movement_id: string; status: string }[] : []
+      const taken = new Set(cands.filter((c) => c.status === 'found').map((c) => c.movement_id))
+      const items = ms.filter((m) => !taken.has(m.id)).map(toItem)
+      if (!items.length) continue
+      msg.attachmentNames = await attachmentNames(deps.f, token, msg.id)
+      const t = termsOf.get(mk)!
+      const pick = pickBest(items, t, [msg], recon.vatBp).find((p) => p.msg && p.score >= FOUND_SCORE)
+      if (!pick || !pick.msg) continue
+      const item = items.find((i) => i.id === pick.itemId)!
+      const extra = await readability(deps, token, pick.msg, t.domains, sent)
+      must(await deps.admin.from('invoice_candidates').upsert({ movement_id: item.id, month: item.txn_date.slice(0, 7), status: 'found', score: pick.score, message_id: msg.id, sender: msg.fromAddress, sender_name: msg.fromName,
+        subject: msg.subject.slice(0, 500), received_at: msg.receivedAt || null, attachment_names: msg.attachmentNames.slice(0, 10), web_link: msg.webLink ?? null, searched_at: deps.now().toISOString(), ...extra,
+        match_reasons: reasonsOf(item, msg, pick.reasons), found_by: 'scan' }, { onConflict: 'movement_id' }))
+      held.add(msg.id); attached++
+      break
+    }
+  }
+  await deps.admin.from('invoice_mail_settings').update({ last_mail_scan_at: now.toISOString() }).eq('singleton', true)
+  return { scanned: msgs.length, attached }
+}
+/**
+ * The per-supplier rule "העבר אוטומטית חשבוניות מ-<ספק>" (recon_rule_approvals kind auto_forward, switched on by Oren, revocable):
+ * only an exact match (supplier + amount ±₪1 + a real PDF), never forwarded before, still missing — logged (auto) and listed in the
+ * Sunday digest. No rule → nothing is forwarded.
+ */
+async function autoForward(deps: Deps, token: string, recon: Recon) {
+  const rules = must(await deps.admin.from('recon_rule_approvals').select('supplier_key').eq('kind', 'auto_forward').is('revoked_at', null)) as { supplier_key: string }[]
+  const on = new Set(rules.map((r) => r.supplier_key))
+  if (!on.size) return { rules: 0, sent: 0 }
+  const { data: settings } = await deps.admin.from('invoice_mail_settings').select('paperless_inbox').limit(1).maybeSingle()
+  const to = String(settings?.paperless_inbox ?? '')
+  if (!PAPERLESS_INBOX_RE.test(to)) return { rules: on.size, sent: 0, error: 'bad_inbox' }
+  const rows = recon.movements.filter((x) => x.status === 'missing' && on.has(x.m.merchant_norm) && (!deps.autoScope || deps.autoScope(x.m))).map((x) => x.m)
+  if (!rows.length) return { rules: on.size, sent: 0 }
+  const ids = rows.map((m) => m.id)
+  const cands = must(await deps.admin.from('invoice_candidates').select('movement_id, status, message_id, subject, attachment_names, attachments, doc_kind, prior_forward_at, match_reasons').in('movement_id', ids)) as (Cand & { attachments: { name: string; contentType?: string; size?: number; isInline?: boolean }[]; match_reasons: string[]; subject: string | null })[]
+  const prior = new Set((must(await deps.admin.from('invoice_forwards').select('movement_id, message_id').eq('graph_status', 'sent').in('movement_id', ids)) as { movement_id: string; message_id: string }[]).flatMap((x) => [x.movement_id, x.message_id]))
+  let sent = 0, failed = 0
+  for (const c of cands) {
+    if (sent + failed >= AUTO_FORWARD_MAX) break
+    if (!autoForwardCheck(c, { ruleOn: true, alreadyForwarded: prior.has(c.movement_id) || (!!c.message_id && prior.has(c.message_id)) }).ok) continue
+    let graphStatus = 'sent'
+    try { const r = await forwardMessage(deps.f, token, c.message_id!, to); if (!r.ok) graphStatus = `failed:${r.status}` } catch { graphStatus = 'failed:network' }
+    await deps.admin.from('invoice_forwards').insert({ movement_id: c.movement_id, message_id: c.message_id, to_address: to, subject: c.subject, graph_status: graphStatus, created_by: null, created_at: deps.now().toISOString(),
+      attachment_names: (c.attachment_names ?? []).slice(0, 10), result: graphStatus === 'sent' ? 'pending' : null, auto: true })
+    prior.add(c.movement_id); if (c.message_id) prior.add(c.message_id)
+    if (graphStatus === 'sent') sent++; else failed++
+  }
+  return { rules: on.size, sent, failed }
+}
+
+// ── Repair 85 C: every answer of notifications@paperless.tax — whoever sent the original (READ-ONLY on the mailbox) ──
+const INBOX_LOOKBACK_DAYS = 14
+const ORIGINAL_LOOKUPS = 8
+export async function scanInbox(deps: Deps, opts: { force?: boolean; token?: string } = {}): Promise<HandlerResult> {
+  const now = deps.now()
+  const { data: st } = await deps.admin.from('invoice_mail_settings').select('last_inbox_scan_at').limit(1).maybeSingle()
+  const lastAt = st?.last_inbox_scan_at ? Date.parse(st.last_inbox_scan_at) : null
+  if (!opts.force && lastAt != null && now.getTime() - lastAt < 5 * 60_000 && now.getTime() >= lastAt) return ok({ skipped: true })
+  const a = opts.token ? { token: opts.token } : await access(deps)
+  if ('error' in a) return a.error
+  const sinceMs = Math.max(now.getTime() - INBOX_LOOKBACK_DAYS * 86400000, lastAt != null ? lastAt - 86400000 : 0)
+  let msgs: MailMessage[]
+  try { msgs = await searchMessages(deps.f, a.token, `from:${PAPERLESS_NOTIFY_FROM} AND received>=${new Date(sinceMs).toISOString().slice(0, 10)}`, 50) } catch (e) {
+    if (e instanceof GraphError && e.code === 'graph_forbidden') return fail('needs_consent', MSG.consent)
+    if (e instanceof GraphError && e.code === 'throttled') return fail('busy', MSG.busy)
+    return fail('ms_unavailable', 'לא ניתן לקרוא את תשובות פייפרלס כרגע — נסה שוב בעוד רגע')
+  }
+  msgs = msgs.filter((m) => m.fromAddress.toLowerCase() === PAPERLESS_NOTIFY_FROM)
+  const known = new Set(msgs.length ? (must(await deps.admin.from('paperless_inbox_events').select('notification_id').in('notification_id', msgs.map((m) => m.id))) as { notification_id: string }[]).map((x) => x.notification_id) : [])
+  const fwdOf = new Map(msgs.length ? (must(await deps.admin.from('invoice_forwards').select('id, movement_id, notification_id').in('notification_id', msgs.map((m) => m.id))) as { id: string; movement_id: string; notification_id: string }[]).map((f) => [f.notification_id, f]) : [])
+  let added = 0, lookups = 0
+  const counts: Record<string, number> = {}
+  for (const m of msgs.sort((x, y) => x.receivedAt.localeCompare(y.receivedAt))) {
+    if (known.has(m.id)) continue
+    const b = await messageBody(deps.f, a.token, m.id).catch(() => null)
+    const text = b ? htmlToText(b.html) : m.bodyPreview
+    const parsed = parseNotification(m.subject, text)
+    const result = inboxResultOf(parsed.kind)
+    const sender = notificationSender(text)
+    const f = fwdOf.get(m.id)
+    const row: Record<string, unknown> = { notification_id: m.id, received_at: m.receivedAt, subject: m.subject.slice(0, 300), result, files: parsed.files.slice(0, 20), original_sender: sender, web_link: m.webLink ?? null,
+      forward_id: f?.id ?? null, movement_id: f?.movement_id ?? null, created_at: now.toISOString() }
+    if (result === 'no_document') {
+      // find the original e-mail (same sender / time / file names) and the one-click fix
+      const kql = originalKql({ sender, files: parsed.files.map((x) => x.name), notifiedAt: m.receivedAt })
+      let orig: MailMessage | null = null
+      if (kql && lookups < ORIGINAL_LOOKUPS) {
+        lookups++
+        const cands = await searchMessages(deps.f, a.token, kql, 15).catch(() => [] as MailMessage[])
+        for (const c of cands.slice(0, 6)) c.attachmentNames = await attachmentNames(deps.f, a.token, c.id).catch(() => [])
+        orig = pickOriginal(cands, { files: parsed.files.map((x) => x.name), sender, notifiedAt: m.receivedAt }) as MailMessage | null
+      }
+      if (orig) {
+        const meta = await attachmentMeta(deps.f, a.token, orig.id).catch(() => [])
+        const ob = await messageBody(deps.f, a.token, orig.id).catch(() => null)
+        const fix = chooseFix({ found: true, attachments: meta, html: ob?.html ?? '', domains: [], sender: orig.fromAddress })
+        Object.assign(row, { original_message_id: orig.id, original_subject: orig.subject.slice(0, 500), original_received_at: orig.receivedAt || null, original_web_link: orig.webLink ?? null,
+          fix_kind: fix.kind, fix_detail: { ...fix, attachments: meta.slice(0, 10).map((x) => ({ name: x.name, contentType: x.contentType, size: x.size, isInline: x.isInline })) } })
+      } else Object.assign(row, { fix_kind: 'not_found', fix_detail: { searched: !!kql } })
+    }
+    const ins = await deps.admin.from('paperless_inbox_events').upsert(row, { onConflict: 'notification_id', ignoreDuplicates: true })
+    if (!ins.error) { added++; counts[result] = (counts[result] ?? 0) + 1 }
+  }
+  // a forward whose answer was correlated after the event was stored (Repair 73 feedback) → link the event to its charge
+  const loose = must(await deps.admin.from('paperless_inbox_events').select('id, notification_id').is('forward_id', null).gte('received_at', new Date(now.getTime() - INBOX_LOOKBACK_DAYS * 86400000).toISOString())) as { id: string; notification_id: string }[]
+  if (loose.length) {
+    const fs = must(await deps.admin.from('invoice_forwards').select('id, movement_id, notification_id').in('notification_id', loose.map((l) => l.notification_id))) as { id: string; movement_id: string; notification_id: string }[]
+    for (const f of fs) await deps.admin.from('paperless_inbox_events').update({ forward_id: f.id, movement_id: f.movement_id }).eq('notification_id', f.notification_id).is('forward_id', null)
+  }
+  await deps.admin.from('invoice_mail_settings').update({ last_inbox_scan_at: now.toISOString() }).eq('singleton', true)
+  return ok({ scanned: msgs.length, added, counts })
+}
+const FILE_MAX = 3 * 1024 * 1024
+/** inbox_fix { event_id, kind: forward_file | ask_pdf } — Oren's click only; one attempt; 30-second guard */
+async function inboxFix(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const id = String(body.event_id ?? '')
+  const kind = String(body.kind ?? '')
+  if (!UUID.test(id) || !['forward_file', 'ask_pdf'].includes(kind)) return fail('bad_request', 'בקשה לא תקינה')
+  const since = new Date(deps.now().getTime() - DOUBLE_CLICK_MS).toISOString()
+  const { data: recent } = await deps.admin.from('paperless_inbox_events').select('id').gte('fix_at', since).lte('fix_at', deps.now().toISOString()).limit(1)
+  if (recent && recent.length) return fail('too_soon', 'פעולה בוצעה זה עתה — המתן רגע')
+  const { data: ev } = await deps.admin.from('paperless_inbox_events').select('*').eq('id', id).maybeSingle()
+  if (!ev) return fail('not_found', 'התשובה לא נמצאה')
+  if (ev.result !== 'no_document' || ev.fix_status) return fail('not_open', 'הדחייה הזו כבר טופלה')
+  if (!ev.original_message_id) return fail('no_original', 'המייל המקורי לא נמצא בתיבה')
+  const a = await access(deps)
+  if ('error' in a) return a.error
+  const stamp = { fix_at: deps.now().toISOString(), fix_by: deps.userId }
+  if (kind === 'forward_file') {
+    const want = String((ev.fix_detail as { attachment?: string } | null)?.attachment ?? '')
+    const { data: settings } = await deps.admin.from('invoice_mail_settings').select('paperless_inbox').limit(1).maybeSingle()
+    const to = String(settings?.paperless_inbox ?? '')
+    if (!PAPERLESS_INBOX_RE.test(to)) return fail('bad_inbox', 'כתובת תיבת ההוצאות של פייפרלס אינה תקינה')
+    const refs = await attachmentRefs(deps.f, a.token, ev.original_message_id)
+    const ref = refs.find((r) => r.name === want && classifyAttachment(r) === 'document')
+    if (!ref) return fail('no_file', 'הקובץ כבר לא נמצא במייל המקורי')
+    if (ref.size > FILE_MAX) return fail('too_big', 'הקובץ גדול מדי להעברה (מעל 3MB) — העלה אותו לפייפרלס ידנית')
+    const file = await attachmentBytes(deps.f, a.token, ev.original_message_id, ref.id)
+    if (!file) return fail('no_file', 'לא ניתן לקרוא את הקובץ מהמייל')
+    const r = await sendFileTo(deps.f, a.token, { to, subject: `${ev.original_subject ?? 'חשבונית'}`.slice(0, 250), file }).catch(() => ({ ok: false, status: 0 }))
+    await deps.admin.from('paperless_inbox_events').update({ ...stamp, fix_result: r.ok ? `sent:${ref.name}`.slice(0, 200) : `failed:${r.status}`, ...(r.ok ? { fix_status: 'done' } : {}) }).eq('id', id)
+    return r.ok ? ok({ sent: true, file: ref.name }) : fail('send_failed', r.status === 0 ? 'לא התקבלה תשובה מאאוטלוק — בדוק בפריטים שנשלחו לפני ניסיון נוסף' : 'השליחה נכשלה')
+  }
+  const d = await createReplyDraft(deps.f, a.token, ev.original_message_id, ASK_PDF_HTML).catch(() => ({ ok: false, status: 0, id: null, webLink: null }))
+  await deps.admin.from('paperless_inbox_events').update({ ...stamp, fix_result: d.ok ? 'drafted' : `failed:${d.status}`, ...(d.ok ? { fix_status: 'done', fix_detail: { ...(ev.fix_detail ?? {}), draft_link: d.webLink } } : {}) }).eq('id', id)
+  return d.ok ? ok({ drafted: true, web_link: d.webLink }) : fail('draft_failed', 'יצירת הטיוטה נכשלה')
+}
+/** inbox_done { event_id, status: done | dismissed | reopen } — "טופל" / "לא רלוונטי" / "החזר" */
+async function inboxDone(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
+  const id = String(body.event_id ?? '')
+  const status = String(body.status ?? '')
+  if (!UUID.test(id) || !['done', 'dismissed', 'reopen'].includes(status)) return fail('bad_request', 'בקשה לא תקינה')
+  const r = must(await deps.admin.from('paperless_inbox_events').update(status === 'reopen' ? { fix_status: null } : { fix_status: status, fix_by: deps.userId, fix_result: status === 'done' ? 'marked_done' : 'dismissed' }).eq('id', id).select('id')) as unknown[]
+  return r.length ? ok({ updated: true }) : fail('not_found', 'התשובה לא נמצאה')
+}
+
 // ── E: the cron tick ──
 async function dispatchQueue(deps: Deps) {
   if (!isWorkingTime(deps.now())) return { sent: 0, failed: 0 }
@@ -807,7 +1058,13 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     const monthly = await advanceMonthly(deps, t0)
     // Repair 73: "again on the next sync" — Paperless's answers to forwards still pending (cheap: nothing to do → no Graph call)
     const feedback = await checkFeedback(deps, {}).then((r) => r.json).catch(() => ({ ok: false }))
-    return ok({ queue, monthly, feedback })
+    // Repair 85: every Paperless answer (any sender) at most every 30 minutes, then the automatic mailbox search (if due)
+    const { data: ist } = await deps.admin.from('invoice_mail_settings').select('last_inbox_scan_at').limit(1).maybeSingle()
+    const inboxDue = !ist?.last_inbox_scan_at || deps.now().getTime() - Date.parse(ist.last_inbox_scan_at) >= 30 * 60_000
+    // one of the two per tick (the edge CPU budget): the inbox scan when due, otherwise the automatic search
+    const inbox = inboxDue ? await scanInbox(deps, { force: true }).then((r) => r.json).catch((e) => ({ ok: false, error: String(e).slice(0, 200) })) : { skipped: true }
+    const auto = !inboxDue && Date.now() - t0 < 60_000 ? await autoSearch(deps, t0, 'cron').catch((e) => ({ ok: false, error: String(e).slice(0, 200) })) : { skipped: inboxDue ? 'inbox_tick' : 'budget' }
+    return ok({ queue, monthly, feedback, inbox, auto })
   }
   if (action === 'tick') return { status: 403, json: { ok: false, error: 'forbidden' } }
   const month = String(body.month ?? '')
@@ -839,6 +1096,10 @@ export async function handle(body: Record<string, unknown>, deps: Deps): Promise
     case 'contacts': return await resolveContacts(deps, body) // Repair 82
     case 'draft_request': return await draftRequests(deps, body) // Repair 82
     case 'delete_test_draft': return await deleteTestDraft(deps, body) // Repair 82
+    case 'auto_search': return ok(await autoSearch(deps, t0, 'open_tab', body.force === true)) // Repair 85
+    case 'inbox_scan': return await scanInbox(deps, { force: body.force === true }) // Repair 85
+    case 'inbox_fix': return await inboxFix(deps, body) // Repair 85
+    case 'inbox_done': return await inboxDone(deps, body) // Repair 85
     case 'send_missing': {
       if (!YM.test(month)) return fail('bad_request', 'חודש לא תקין')
       return await sendMissing(deps, month)

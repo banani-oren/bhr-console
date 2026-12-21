@@ -5,6 +5,7 @@ import { CF_KEYS, useFinanceCategories, useFinanceMovements } from '@/lib/cashfl
 import { APPROVAL_COLS, CATEGORY_RULE_COLS, supplierKey, type RuleApproval, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconSeriesRule } from '@/lib/expenseMatch'
 import type { CheckApply, CheckResult } from '@/lib/noteChecks'
 import type { Fingerprint, MovementLabel } from '@/lib/movementEvidence'
+import { DEFAULT_VIEW, type PortalContact, type ReconView } from '@/lib/reconFocus'
 
 export const RECON_KEYS = {
   expenses: ['recon', 'paperless-expenses'] as const,
@@ -21,6 +22,8 @@ export const RECON_KEYS = {
   approvals: ['recon', 'rule-approvals'] as const, // Repair 82
   contacts: ['recon', 'supplier-contacts'] as const, // Repair 82
   requests: ['recon', 'invoice-requests'] as const, // Repair 82
+  view: ['recon', 'view-pref'] as const, // Repair 85
+  contactRows: ['recon', 'supplier-contact-rows'] as const, // Repair 85
 }
 const must = <T,>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data }
 /** "1234.56" → 123456 agorot without floating point */
@@ -79,7 +82,7 @@ export function useReconData() {
     refetchAll: () => Promise.all(all.map((q) => q.refetch())),
   }
 }
-export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements, RECON_KEYS.labels, RECON_KEYS.fingerprints, RECON_KEYS.notes, RECON_KEYS.links, RECON_KEYS.rules, RECON_KEYS.categoryRules, RECON_KEYS.approvals, RECON_KEYS.contacts, RECON_KEYS.requests]
+export const RECON_INVALIDATE = [RECON_KEYS.decisions, RECON_KEYS.aliases, RECON_KEYS.months, RECON_KEYS.expenses, RECON_KEYS.syncs, CF_KEYS.movements, RECON_KEYS.labels, RECON_KEYS.fingerprints, RECON_KEYS.notes, RECON_KEYS.links, RECON_KEYS.rules, RECON_KEYS.categoryRules, RECON_KEYS.approvals, RECON_KEYS.contacts, RECON_KEYS.requests, RECON_KEYS.contactRows]
 
 // ── Repair 82: "אל תחליט לבד" — rules Oren approved + the real invoice request ──
 export type CategoryRuleRow = { id: string; pattern: string; match_field: string; source: string | null; from_date: string | null; category_id: string; priority: number; created_by: string | null; created_at: string }
@@ -247,4 +250,28 @@ export async function approveBuiltIn(kind: 'owner_transfer' | 'payroll', label: 
 export async function deleteCategoryRule(id: string) {
   const r = await supabase.from('finance_category_rules').delete().eq('id', id).select('id')
   if (r.error) throw new Error(r.error.message)
+}
+
+// ── Repair 85: "רק מה שחסר" / "הכל" (remembered per user) · supplier portals · the per-supplier auto-forward rule ──
+export const useReconView = () => useQuery({
+  queryKey: RECON_KEYS.view,
+  queryFn: async (): Promise<ReconView> => {
+    const { data: u } = await supabase.auth.getUser()
+    if (!u.user) return DEFAULT_VIEW
+    const r = await supabase.from('recon_user_prefs').select('recon_view').eq('profile_id', u.user.id).maybeSingle()
+    return (r.data?.recon_view as ReconView | undefined) ?? DEFAULT_VIEW
+  },
+})
+export async function saveReconView(view: ReconView) {
+  const { data: u } = await supabase.auth.getUser()
+  if (!u.user) return
+  const r = await supabase.from('recon_user_prefs').upsert({ profile_id: u.user.id, recon_view: view, updated_at: new Date().toISOString() }, { onConflict: 'profile_id' })
+  if (r.error) throw new Error(r.error.message)
+}
+export type SupplierContactRow = PortalContact & { address: string | null }
+export const useSupplierContactRows = () => useQuery({ queryKey: RECON_KEYS.contactRows, queryFn: async () => must(await supabase.from('supplier_contacts').select('supplier_key, supplier_name, channel, url, steps, address')) as SupplierContactRow[] })
+/** "העבר אוטומטית חשבוניות מ-<ספק>" — Oren switches it on (recon_rule_approvals kind auto_forward); "בטל כלל" = revokeApproval */
+export async function enableAutoForward(supplierKey: string, label: string) {
+  const r = await supabase.from('recon_rule_approvals').insert({ kind: 'auto_forward', supplier_key: supplierKey.slice(0, 200), label: label.slice(0, 300) }).select('id')
+  if (r.error && !/duplicate|23505/.test(r.error.message)) throw new Error(r.error.message)
 }
