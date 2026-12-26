@@ -139,6 +139,12 @@ check('a generic first word identifies nobody alone (real errors of the first ru
   check('client domains: never a private mailbox domain', M.clientDomainsOf(['a@paz.co.il; b@gmail.com', '']), ['paz.co.il'])
   check('a 200 "not found" page is no contact page', [M.isContactPage('https://www.netflix.com/NotFound?prev=contact-us'), M.isContactPage('https://a.co.il/contact-us'), M.isContactPage('https://a.co.il/')], [false, true, false])
 }
+{
+  const v = (d) => M.contactTerms({ names: [], domains: [] }, d).variants
+  check('a name of generic words only → the whole phrase; a transfer / Bit → nothing', [v('קפה לו'), v('בי אר אן'), v('העברה באינטרנט (י)'), v('BIT'), v('העברה ב BIT בנה"פ')], [['קפה לו', 'קפהלו'], ['בי אר אן', 'ביאראן'], [], [], []])
+  const t = M.contactTerms({ names: [], domains: [] }, 'קפה לו')
+  check('… and only that phrase matches', [sm('a@b.co.il', 'קפה לו', t), sm('a@b.co.il', 'קפה לואיז', t), sm('a@b.co.il', 'קפה', t)], [true, false, false])
+}
 check('a mailing in the supplier name is the supplier', sm('news@isrotel-digital.co.il', 'מלונות ישרוטל', { names: ['ישרוטל', 'מעדונים'], domains: [] }), true)
 check('escaped page text (\\u003e, \\n) is decoded', M.pageAddresses('{"a":"\\u003eorit@shop.co.il\\u003c","b":"\\ninfo@shop.co.il"}'), ['orit@shop.co.il', 'info@shop.co.il'])
 check('dont-reply@ is no-reply; a netflix mailing sub-domain is automatic', [M.isNoReply('dont-reply@cellcom.co.il'), M.isAutomaticSender('info@account.netflix.com')], [true, true])

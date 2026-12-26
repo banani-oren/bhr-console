@@ -27,7 +27,7 @@ const GUARD = `(() => {
       let body = {}
       try { body = JSON.parse(o && o.body) } catch (e) {}
       st.reqs.push({ fn, body })
-      if ((window.__r87_real || []).includes(fn)) return orig(u, o).then(async (r) => { st.reqs.push({ fn, answer: await r.clone().json().catch(() => null) }); return r })
+      if ((window.__r87_real || []).includes(fn) && body.action === 'contacts') return orig(u, o).then(async (r) => { st.reqs.push({ fn, answer: await r.clone().json().catch(() => null) }); return r })
       if (fn === 'paperless-expenses' && body.action === 'sync') { const c = JSON.parse(localStorage.getItem('r87_clock') || '{}'); const q0 = (st.queue[fn] || [])[0]; c.call = new Date().toISOString(); if (q0 && q0.json && q0.json.ok) c.ok = c.call; localStorage.setItem('r87_clock', JSON.stringify(c)) }
       if (fn === 'ms-oauth-start') { st.stubs++; return Promise.resolve(resp({ ok: true, url: location.origin + '/profile?qa_stub=1' })) }
       const q = (st.queue[fn + ':' + (body.action || '')] && st.queue[fn + ':' + (body.action || '')].length) ? st.queue[fn + ':' + (body.action || '')] : st.queue[fn]

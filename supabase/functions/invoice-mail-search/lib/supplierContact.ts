@@ -398,7 +398,11 @@ export function domainsInName(description: string): string[] {
 export function contactTerms(t: { names: string[]; domains: string[] }, description: string): ContactTerms {
   const own = domainsInName(description)
   const names = t.names.length ? t.names : own.map((d) => d.split('.')[0])
-  return { names, domains: [...new Set([...t.domains, ...own])], variants: nameVariants(description), words: toks(description.replace(/\(י\)/g, ' ')).filter((w) => /^[a-zא-ת]{2,}$/.test(w)) }
+  // a name made only of generic words ("קפה לו", "בי אר אן") is searched as the whole phrase; never a transfer / cheque / Bit line
+  const all = toks(description.replace(/\(י\)/g, ' ')).filter((w) => /^[a-zא-ת]+$/.test(w))
+  const whole = !names.length && !t.domains.length && all.length >= 2 && webName(description) ? [all.join(' '), all.join('')] : []
+  const numbered = nameVariants(description)
+  return { names, domains: [...new Set([...t.domains, ...own])], variants: numbered.length ? numbered : whole, words: toks(description.replace(/\(י\)/g, ' ')).filter((w) => /^[a-zא-ת]{2,}$/.test(w)) }
 }
 const phrase = (s: string) => `"${s.replace(/["\\]/g, '')}"`
 /** pass 1 — KQL: any way to write the supplier's name OR a known sender domain, received in the last 24 months */
