@@ -26,7 +26,11 @@ import { attachmentBytes, attachmentMeta, attachmentNames, attachmentRefs, creat
 import {
   ASK_PDF_HTML, AUTO_RESEARCH_MS, autoForwardCheck, autoSearchable, autoSearchDue, chooseFix, exactAmountIn, inboxResultOf, notificationSender, originalKql, pickOriginal, senderMerchants,
 } from './lib/mailAutomation.ts' // Repair 85
-import { chooseContact, contactKql, isEmail, isForeignSupplier, isNoReply, rankContacts, requestHtml, requestSubject, senderMatches, siteContacts, sitePages, supplierDomains, TEST_PREFIX, type RequestLine, type SupplierContact } from './lib/supplierContact.ts'
+import {
+  addressOnPage, chooseContact, clientDomainsOf, contactFresh, contactKql, contactKql2, contactKqlTo, contactTerms, domainOf, hasUsable, isContactPage, isEmail, isForeignSupplier, isJobBoard, isManualContact, isNoReply, isOurs, personalAreaFor, publicHttps, rankContacts,
+  requestHtml, requestSubject, sameSite, senderMatches, SITE_MAX_PAGES, siteContacts, siteLinks, sitePages, supplierDomains, TEST_PREFIX, WEB_MAX_SUPPLIERS, webName,
+  type ContactChecked, type RequestLine, type SupplierContact, type WebAnswer,
+} from './lib/supplierContact.ts' // Repair 87: two mail passes, the supplier's site, the web
 import {
   classifyAttachment, correlate, documentStatus, htmlToText, invoiceLink, parseNotification, priorForward, PAPERLESS_NOTIFY_FROM,
   type FwdRow, type NotifyMsg, type SentMessage,
@@ -46,7 +50,10 @@ export type Deps = {
   connProfileId?: string | null
   /** QA only (Repair 85): the automatic run / scan / auto-forward see only these charges (the deployed entry never sets it → all) */
   autoScope?: (m: { id: string; merchant_norm: string; txn_date: string }) => boolean
+  /** Repair 87: ONE Claude call with the server-side web search. Gets ONLY the supplier's name + domain. Missing = no key → the step is skipped */
+  webSearch?: (q: { name: string; domain: string | null }) => Promise<WebSearchResult>
 }
+export type WebSearchResult = { ok: true; answer: WebAnswer } | { ok: false; /** the account refuses every call (no credit / bad key / not enabled) */ off: boolean; error: string }
 export type HandlerResult = { status: number; json: Record<string, unknown> }
 const ok = (json: Record<string, unknown>): HandlerResult => ({ status: 200, json: { ok: true, ...json } })
 const fail = (code: string, error: string, extra: Record<string, unknown> = {}): HandlerResult => ({ status: 200, json: { ok: false, code, error, ...extra } })
@@ -589,86 +596,206 @@ async function draftIdit(deps: Deps, body: Record<string, unknown>): Promise<Han
 
 // ── Repair 82 Part B: "בקש חשבונית מהספק" — the right contact per supplier + a DRAFT in Oren's Outlook (never sent by the console) ──
 const CONTACT_MAX = 40
-const CONTACT_FRESH_DAYS = 30
 const PAGE_MS = 6000
-/** GET one page of the supplier's own site (https only, ≤ 6 s, ≤ 400 KB of text) — best effort, never throws */
-async function fetchPage(f: Fetch, url: string): Promise<string> {
+const PAGE_CHARS = 300_000
+/** Repair 87 (edge CPU ~2 s): at most this many suppliers are really searched per invocation; the page asks again for the rest */
+const CONTACT_SEARCHES_PER_CALL = 8
+/** GET one public page (https only, ≤ 6 s, ≤ 300 KB of text). Redirects are followed by hand (≤ 3), each hop checked: a public https
+ *  host, and with `site` the same site. Best effort, never throws. */
+async function fetchPage(f: Fetch, url: string, site?: string): Promise<{ html: string; url: string }> {
+  const none = { html: '', url }
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), PAGE_MS)
   try {
-    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), PAGE_MS)
-    const r = await f(url, { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; BHR-Console)' }, signal: ctl.signal } as RequestInit)
-    clearTimeout(t)
-    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('html')) return ''
-    return (await r.text()).slice(0, 400_000)
-  } catch { return '' }
+    let at = url
+    for (let hop = 0; hop <= 3; hop++) {
+      const u = publicHttps(at)
+      if (!u || (site && !sameSite(u.hostname, site))) return none
+      const r = await f(u.href, { method: 'GET', redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; BHR-Console)', 'Accept-Language': 'he,en;q=0.8' }, signal: ctl.signal } as RequestInit)
+      if (r.status >= 300 && r.status < 400) { const to = r.headers.get('location'); await r.body?.cancel(); if (!to) return none; at = new URL(to, u).href; continue }
+      if (!r.ok || !(r.headers.get('content-type') ?? '').includes('html')) { await r.body?.cancel(); return none }
+      return { html: (await r.text()).slice(0, PAGE_CHARS), url: u.href }
+    }
+    return none
+  } catch { return none } finally { clearTimeout(t) }
+}
+type WebHit = { address: string; score: number; url: string }
+/** the supplier's own site: the home page, then the "צור קשר" links found on it, then the usual paths — ≤ 5 pages, same site only */
+async function searchSite(f: Fetch, domain: string, stop: () => boolean): Promise<{ hits: WebHit[]; personal: string | null; contactPage: string | null; opened: number }> {
+  const seen = new Set<string>(), found = new Map<string, WebHit>()
+  const [home, homeWww, ...paths] = sitePages(domain)
+  let queue = [home], personal: string | null = null, contactPage: string | null = null, opened = 0, tried = 0
+  while (queue.length && tried < SITE_MAX_PAGES && !stop()) {
+    const url = queue.shift()!
+    if (seen.has(url)) continue
+    seen.add(url); tried++
+    const p = await fetchPage(f, url, domain)
+    if (!p.html) { if (url === home) queue = [homeWww, ...paths]; continue }
+    opened++; seen.add(p.url)
+    for (const h of siteContacts(p.html, domain)) if ((found.get(h.address)?.score ?? 0) < h.score) found.set(h.address, { ...h, url: p.url })
+    const links = siteLinks(p.html, p.url)
+    personal ??= links.personal
+    if (url === home || url === homeWww) queue = [...links.contact, ...paths]
+    else if (isContactPage(p.url)) contactPage ??= p.url
+    if ([...found.values()].some((h) => h.score >= 65)) break // a billing address: nothing better to find
+    if (found.size && url !== home && url !== homeWww) break
+  }
+  return { hits: [...found.values()].sort((a, b) => b.score - a.score || a.address.localeCompare(b.address)), personal, contactPage, opened }
 }
 type MovRow = { id: string; source: string; account_ref: string; txn_date: string; description: string; merchant_norm: string; amount: unknown; kind: string; original_currency: string | null; original_amount: unknown; reference: string | null }
 async function movementsOf(admin: Sb, keys: string[]): Promise<MovRow[]> {
   if (!keys.length) return []
   return must(await admin.from('finance_movements').select('id, source, account_ref, txn_date, description, merchant_norm, amount, kind, original_currency, original_amount, reference').in('merchant_norm', keys).order('txn_date', { ascending: false }).limit(2000)) as MovRow[]
 }
-/** contacts { supplier_keys, refresh?, preview? } — per supplier (merchant_norm): saved → portal list → mailbox (24 months) → the site → none */
+/** the web step is off for a while after the API refused a call (no credit): one refusal, not one per supplier */
+const WEB_OFF_MS = 6 * 3600_000
+/** contacts { supplier_keys, refresh?, preview?, stage?, web_budget? } — per supplier (merchant_norm): saved → portal list → mailbox (24 months, then
+ *  by sender without a date limit) → the supplier's site → the web (one Claude search, verified on the page) → none.
+ *  stage 'mail' | 'site' | 'web' (one supplier — the dialog shows the stage that really runs): `checked.next` says what is left. Without it: all. */
 export async function resolveContacts(deps: Deps, body: Record<string, unknown>): Promise<HandlerResult> {
   const keys = [...new Set((Array.isArray(body.supplier_keys) ? body.supplier_keys : []).map((k) => String(k ?? '').trim()).filter((k) => k && k.length <= 200))]
   if (!keys.length || keys.length > CONTACT_MAX) return fail('bad_request', `בחר בין 1 ל-${CONTACT_MAX} ספקים`)
   const refresh = body.refresh === true, preview = body.preview === true
-  const t0 = Date.now(), budget = deps.budgetMs ?? 100_000
+  const stage = body.stage === 'mail' || body.stage === 'site' || body.stage === 'web' ? body.stage : null
+  if (stage && (keys.length !== 1 || preview)) return fail('bad_request', 'חיפוש בשלבים הוא לספק אחד')
+  let webLeft = Math.min(WEB_MAX_SUPPLIERS, Math.max(0, Number.isInteger(body.web_budget) ? Number(body.web_budget) : WEB_MAX_SUPPLIERS))
+  const t0 = Date.now(), budget = deps.budgetMs ?? 60_000
+  const over = () => Date.now() - t0 > budget
+  const nowMs = deps.now().getTime()
   const today = jerusalemDate(deps.now())
   const saved = must(await deps.admin.from('supplier_contacts').select('*').in('supplier_key', keys)) as (SupplierContact & { last_verified: string })[]
   const savedOf = new Map(saved.map((c) => [c.supplier_key, c]))
   const movs = await movementsOf(deps.admin, keys)
   const { data: aliasRows } = await deps.admin.from('supplier_aliases').select('merchant_norm, supplier_name, supplier_key').in('merchant_norm', keys)
-  const out: (SupplierContact & { cached?: boolean })[] = []
-  let token: string | null = null, mailError: string | null = null, partial = false
+  const out: (SupplierContact & { cached?: boolean; trace?: unknown })[] = []
+  // the companies that are also our clients (a person there is the client contact, not the supplier's billing)
+  const { data: clientRows } = await deps.admin.from('clients').select('email').not('email', 'is', null)
+  const clientDomains = clientDomainsOf(((clientRows ?? []) as { email: string | null }[]).map((x) => x.email))
+  let token: string | null = null, mailError: string | null = null, partial = false, searched = 0, webUsed = 0
+  let webOff: boolean | null = deps.webSearch ? null : true
+  const webAvailable = async () => {
+    if (webOff === null) {
+      const { data } = refresh ? { data: null } : await deps.admin.from('supplier_contacts').select('supplier_key').eq('checked->>web_off', 'true').gte('last_verified', new Date(nowMs - WEB_OFF_MS).toISOString()).limit(1)
+      webOff = !!data?.length
+    }
+    return !webOff && webLeft > 0
+  }
   for (const key of keys) {
     const s = savedOf.get(key)
-    const fresh = s && (s.source === 'manual' || Date.now() - Date.parse(s.last_verified) < CONTACT_FRESH_DAYS * 86400_000)
-    if (s && (fresh && !refresh || s.source === 'manual')) { out.push({ ...s, cached: true }); continue }
-    if (Date.now() - t0 > budget) { partial = true; continue }
+    const going = (stage === 'site' || stage === 'web') && s?.checked?.next === stage // the next stage of a search that already started
+    if (s && (isManualContact(s) || (!refresh && !going && contactFresh(s, nowMs)))) { out.push({ ...s, cached: true }); continue }
+    if (over() || searched >= CONTACT_SEARCHES_PER_CALL) { partial = true; continue }
     const mine = movs.filter((m) => m.merchant_norm === key)
     const desc = mine[0]?.description?.trim() || key
     const aliasNames = ((aliasRows ?? []) as { merchant_norm: string; supplier_name: string | null; supplier_key: string }[]).filter((a) => a.merchant_norm === key).map((a) => a.supplier_name ?? a.supplier_key)
     // a QA tag ("[TEST-R82] …") is not a supplier word
     const untag = (x: string) => x.replace(/\[test-[a-z0-9]+\]\s*/gi, '')
-    const terms = termsFor({ description: untag(desc), merchant_norm: untag(key) }, aliasNames)
+    const terms = contactTerms(termsFor({ description: untag(desc), merchant_norm: untag(key) }, aliasNames), untag(desc))
     const currency = mine.find((m) => m.original_currency && m.original_currency !== 'ILS')?.original_currency ?? null
-    let ranked: ReturnType<typeof rankContacts> = []
-    let domains = [...terms.domains]
-    const kql = contactKql(terms, today)
+    const base = { supplier_key: key, supplier_name: desc, text: `${key} ${desc}`, foreign: !!currency }
+    const trace: Record<string, unknown> = {}
     // the portal list needs no mailbox
-    let c = chooseContact({ supplier_key: key, supplier_name: desc, text: `${key} ${desc}`, ranked: [], foreign: !!currency })
-    if (c.channel !== 'portal' && kql && !mailError) {
-      if (!token) { const a = await access(deps); if ('error' in a) { mailError = String(a.error.json.error ?? 'mail'); } else token = a.token }
-      if (token) {
-        try {
-          const msgs = (await searchContacts(deps.f, token, kql, 40)).filter((m) => senderMatches(m, terms))
-          domains = [...new Set([...domains, ...supplierDomains(msgs)])]
-          ranked = rankContacts(msgs, { domains: domains.length ? domains : undefined, today })
-        } catch (e) { if (e instanceof GraphError && (e.status === 401 || e.status === 403)) mailError = MSG.consent; else if (e instanceof GraphError && e.code === 'throttled') { partial = true; break } }
-      }
-      let web: { address: string; score: number; url: string }[] = []
-      if (!ranked.length && domains.length) {
-        for (const d of domains.slice(0, 2)) {
-          for (const url of sitePages(d).slice(0, 3)) {
-            if (Date.now() - t0 > budget) break
-            const found = siteContacts(await fetchPage(deps.f, url), d)
-            if (found.length) { web = found.map((x) => ({ ...x, url })); break }
+    let c = chooseContact({ ...base, ranked: [] })
+    if (c.channel !== 'portal') {
+      searched++
+      const before: ContactChecked = going ? (s?.checked ?? {}) : {}
+      const checked: ContactChecked = { ...before, next: null }
+      let ranked: ReturnType<typeof rankContacts> = going ? (s?.candidates ?? []).filter((x) => x.source !== 'web').map((x) => ({ ...x, detail: x.detail ?? '' })) : []
+      let web: WebHit[] = going ? (s?.candidates ?? []).filter((x) => x.source === 'web').map((x) => ({ address: x.address, score: x.score, url: x.detail ?? '' })) : []
+      let domains = [...new Set([...terms.domains, ...(before.domains ?? [])])]
+      let personal = personalAreaFor(`${key} ${desc} ${domains.join(' ')}`) ?? (going ? s?.personal_area_url ?? null : null)
+      let contactPage = going ? s?.contact_page_url ?? null : null
+      const kql = contactKql(terms, today)
+      const usable = () => hasUsable(ranked) || web.length > 0
+      let interrupted = false
+      const jobBoard = isJobBoard(`${key} ${desc}`)
+      if (!going && kql) {
+        if (!token && !mailError) { const a = await access(deps); if ('error' in a) mailError = String(a.error.json.error ?? 'mail'); else token = a.token }
+        if (token && !mailError) {
+          try {
+            const seen = (m: { fromAddress: string; fromName: string; receivedAt: string }) => `${m.fromAddress} (${m.fromName}) ${m.receivedAt.slice(0, 10)}`
+            const pass1 = await searchContacts(deps.f, token, kql, 40)
+            const isTheirs = (m: { fromAddress: string; fromName: string; subject: string }) => senderMatches(m, terms)
+            let msgs = pass1.filter((m) => isTheirs(m) || isOurs(m.fromAddress))
+            const learn = () => { domains = [...new Set([...domains, ...supplierDomains(msgs.filter((m) => !isOurs(m.fromAddress)))])] }
+            learn(); ranked = rankContacts(msgs, { domains, today, jobBoard, clientDomains }); checked.mail = true
+            trace.kql1 = kql; trace.hits1 = pass1.length; trace.matched1 = msgs.filter((m) => !isOurs(m.fromAddress)).map(seen).slice(0, 12)
+            if (!hasUsable(ranked)) {
+              const kql2 = contactKql2(terms, domains)
+              if (kql2) {
+                const pass2 = await searchContacts(deps.f, token, kql2, 50)
+                const byId = new Map([...msgs, ...pass2.filter((m) => isOurs(m.fromAddress) || isTheirs(m) || domains.some((d) => sameSite(domainOf(m.fromAddress), d)))].map((m) => [m.id, m]))
+                msgs = [...byId.values()]
+                learn(); ranked = rankContacts(msgs, { domains, today, jobBoard, clientDomains })
+                trace.kql2 = kql2; trace.hits2 = pass2.length; trace.matched2 = msgs.filter((m) => !isOurs(m.fromAddress)).map(seen).slice(0, 20)
+              }
+            } else {
+              // an address is there: did Oren ever write to somebody at this supplier? (a real person goes above an invoice sender)
+              const kqlTo = contactKqlTo(domains)
+              if (kqlTo) { msgs = [...msgs, ...(await searchContacts(deps.f, token, kqlTo, 15)).filter((m) => isOurs(m.fromAddress))]; ranked = rankContacts(msgs, { domains, today, jobBoard, clientDomains }) }
+            }
+            personal ??= personalAreaFor(domains.join(' '))
+          } catch (e) {
+            if (e instanceof GraphError && (e.status === 401 || e.status === 403)) mailError = MSG.consent
+            else if (e instanceof GraphError && e.code === 'throttled') { partial = true; break }
+            else if (!(e instanceof GraphError)) throw e
+            else interrupted = true
           }
-          if (web.length) break
         }
       }
-      c = chooseContact({ supplier_key: key, supplier_name: desc, text: `${key} ${desc}`, ranked, web, foreign: !!currency })
+      checked.domains = domains.slice(0, 5)
+      if (mailError || interrupted) checked.mail = ranked.length > 0 || !!before.mail
+      // the site
+      const siteDomains = domains.slice(0, 2)
+      if (!usable() && siteDomains.length && !checked.site && stage !== 'web') {
+        if (stage === 'mail') checked.next = 'site'
+        else {
+          for (const d of siteDomains) {
+            const r = await searchSite(deps.f, d, over)
+            if (r.opened) checked.site = true // a site that did not open was not searched
+            personal ??= r.personal; contactPage ??= r.contactPage
+            if (r.hits.length) { web = r.hits; break }
+          }
+        }
+      }
+      // the web: one Claude call, and the address counts only when the server finds it on the page itself
+      const name = webName(untag(desc))
+      if (!usable() && !checked.next && !checked.web && name && await webAvailable()) {
+        if (stage === 'mail' || stage === 'site') checked.next = 'web'
+        else if (over()) { partial = true; continue }
+        else {
+          webLeft--; webUsed++
+          const r = await deps.webSearch!({ name, domain: siteDomains[0] ?? null })
+          if (!r.ok) { if (r.off) { webOff = true; checked.web_off = true }; trace.web = r.error }
+          else {
+            checked.web = true
+            const a = r.answer
+            if (a.address && a.page_url) {
+              const p = await fetchPage(deps.f, a.page_url)
+              if (addressOnPage(p.html, a.address)) web = [{ address: a.address, score: 45, url: p.url }]
+              else trace.web_rejected = 'not on the page'
+            }
+            if (!personal && a.personal_area_url) { const p = await fetchPage(deps.f, a.personal_area_url); if (p.html) personal = p.url } // a link that opens
+          }
+        }
+      }
+      c = chooseContact({ ...base, ranked, web, checked, personalArea: personal, contactPage })
     }
     c.foreign_supplier = isForeignSupplier({ name: desc, currency, address: c.address ?? null })
-    out.push(c)
-    if (!preview) {
-      await deps.admin.from('supplier_contacts').upsert({
+    out.push(preview ? { ...c, trace } : c)
+    // nothing is remembered when the mailbox could not be searched (a "none" then says nothing about the supplier)
+    if (!preview && !(c.channel === 'none' && !c.checked?.mail && mailError)) {
+      const { error } = await deps.admin.from('supplier_contacts').upsert({
         supplier_key: key, supplier_name: desc.slice(0, 200), channel: c.channel, address: c.address ?? null, url: c.url ?? null, steps: c.steps ?? null,
         source: c.source, source_detail: c.source_detail?.slice(0, 500) ?? null, source_date: c.source_date ?? null, confidence: c.confidence,
+        automatic: !!c.automatic, candidates: c.candidates ?? null, checked: c.checked ?? null,
+        personal_area_url: c.personal_area_url && c.personal_area_url.length <= 500 ? c.personal_area_url : null, contact_page_url: c.contact_page_url && c.contact_page_url.length <= 500 ? c.contact_page_url : null,
         foreign_supplier: !!c.foreign_supplier, last_verified: deps.now().toISOString(), updated_at: deps.now().toISOString(), updated_by: deps.userId,
       }, { onConflict: 'supplier_key' })
+      if (error) console.error('supplier_contacts:', error.message)
     }
   }
-  return ok({ contacts: out, partial, mail_error: mailError })
+  const done = new Set(out.map((x) => x.supplier_key))
+  return ok({ contacts: out, partial, mail_error: mailError, web_used: webUsed, web_off: webOff === true, remaining: keys.filter((k) => !done.has(k)) })
 }
 const DRAFT_MAX = 30
 const LAST4 = /^\d{4}$/
@@ -720,7 +847,7 @@ export async function draftRequests(deps: Deps, body: Record<string, unknown>): 
     if (!r.ok) { res({ ok: false, code: 'draft_failed', error: 'יצירת הטיוטה נכשלה — לא נוצרה טיוטה', request_id: row.id }); continue }
     if (g.to && !test && (!c || c.address !== to)) {
       // the address Oren chose is remembered for the next request (source: manual)
-      await deps.admin.from('supplier_contacts').upsert({ supplier_key: key, supplier_name: name.slice(0, 200), channel: 'email', address: to, url: null, steps: null, source: 'manual', source_detail: null, source_date: null, confidence: 100, foreign_supplier: lang === 'en', last_verified: deps.now().toISOString(), updated_at: deps.now().toISOString(), updated_by: deps.userId }, { onConflict: 'supplier_key' })
+      await deps.admin.from('supplier_contacts').upsert({ supplier_key: key, supplier_name: name.slice(0, 200), channel: 'email', address: to, url: null, steps: null, source: 'manual', source_detail: null, source_date: null, confidence: 100, automatic: false, candidates: null, checked: null, foreign_supplier: lang === 'en', last_verified: deps.now().toISOString(), updated_at: deps.now().toISOString(), updated_by: deps.userId }, { onConflict: 'supplier_key' })
     }
     res({ ok: true, request_id: row.id, web_link: r.webLink, to, subject, lang })
   }

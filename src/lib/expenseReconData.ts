@@ -108,15 +108,17 @@ export async function deleteAlias(id: string) {
   const r = await supabase.from('supplier_aliases').delete().eq('id', id).select('id')
   if (r.error) throw new Error(r.error.message)
 }
-export type ContactView = { supplier_key: string; supplier_name?: string | null; channel: 'email' | 'portal' | 'none'; address?: string | null; url?: string | null; steps?: string[] | null; source: import('@/lib/supplierContact').ContactSource; source_detail?: string | null; source_date?: string | null; confidence: number; foreign_supplier?: boolean; cached?: boolean }
+export type ContactView = { supplier_key: string; supplier_name?: string | null; channel: 'email' | 'portal' | 'none'; address?: string | null; url?: string | null; steps?: string[] | null; source: import('@/lib/supplierContact').ContactSource; source_detail?: string | null; source_date?: string | null; confidence: number; foreign_supplier?: boolean; cached?: boolean } & Pick<import('@/lib/supplierContact').SupplierContact, 'automatic' | 'candidates' | 'checked' | 'personal_area_url' | 'contact_page_url'>
 export type DraftResult = { supplier_key: string; ok: boolean; code?: string; error?: string; request_id?: string; web_link?: string | null; to?: string; subject?: string; lang?: 'he' | 'en' }
 const MAIL_DOWN = 'החיבור לאאוטלוק לא זמין כרגע — נסה שוב בעוד רגע'
-/** ONE call: the channel per supplier (saved → portal list → mailbox → site → none). Never throws. */
-export async function findSupplierContacts(keys: string[], refresh = false): Promise<{ ok: boolean; error?: string; contacts?: ContactView[]; partial?: boolean; mail_error?: string | null }> {
+export type ContactsAnswer = { ok: boolean; error?: string; contacts?: ContactView[]; partial?: boolean; mail_error?: string | null; web_used?: number; web_off?: boolean; remaining?: string[] }
+/** ONE call: the channel per supplier (saved → portal list → mailbox → site → web → none). Never throws.
+ *  Repair 87: `stage` = one supplier, one stage (the answer's checked.next is the stage that is left); `web_budget` = web searches left in this click. */
+export async function findSupplierContacts(keys: string[], opts: { refresh?: boolean; stage?: 'mail' | 'site' | 'web'; web_budget?: number } = {}): Promise<ContactsAnswer> {
   try {
-    const { data, error } = await supabase.functions.invoke('invoice-mail-search', { body: { action: 'contacts', supplier_keys: keys, refresh } })
+    const { data, error } = await supabase.functions.invoke('invoice-mail-search', { body: { action: 'contacts', supplier_keys: keys, refresh: false, ...opts } })
     if (error) return { ok: false, error: MAIL_DOWN }
-    return data as { ok: boolean; contacts?: ContactView[] }
+    return data as ContactsAnswer
   } catch { return { ok: false, error: MAIL_DOWN } }
 }
 /** ONE call: a DRAFT per supplier in Oren's Outlook (never sent by the console). Never throws. */

@@ -1,15 +1,15 @@
 // Repair 82 — "התאמת הוצאות": the real invoice request (a DRAFT in Oren's Outlook, never sent by the console), the batch
 // "הכן בקשות לכל החסרות", and "כללים שאישרת" (every rule that may decide alone, with its date and "בטל כלל").
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronLeft, Copy, ExternalLink, Loader2, Undo2 } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { JUDGEMENT_CATEGORIES, OREN_RULE_PRIORITY, ruleLabel, type ReconMovement } from '@/lib/expenseMatch'
-import { contactSourceText, isEmail, isNoReply } from '@/lib/supplierContact'
+import { AUTOMATIC_NOTE, CLIENT_NOTE, contactSourceText, isEmail, isNoReply, notFoundText, oldAddressNote, WEB_MAX_SUPPLIERS, type ContactCandidate } from '@/lib/supplierContact'
 import {
   deleteAlias, deleteCategoryRule, draftInvoiceRequests, findSupplierContacts, revokeApproval, revokeRule,
-  type ApprovalRow, type CategoryRuleRow, type ContactView, type DraftResult, type PaperlessExpenseView,
+  type ApprovalRow, type CategoryRuleRow, type ContactView, type ContactsAnswer, type DraftResult, type PaperlessExpenseView,
 } from '@/lib/expenseReconData'
 import { cn } from '@/lib/utils'
 
@@ -21,6 +21,31 @@ const CONTACT_CHUNK = 40, DRAFT_CHUNK = 30
 
 const addrError = (a: string) => (!a.trim() ? 'הזן כתובת מייל' : !isEmail(a) ? 'כתובת לא תקינה' : isNoReply(a) ? 'זו כתובת no-reply — היא לא עונה' : null)
 
+// ── Repair 87 ──
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' })
+const STAGE_TEXT = { mail: 'מחפש במייל…', site: 'מחפש באתר הספק…', web: 'מחפש ברשת…' } as const
+type Stage = keyof typeof STAGE_TEXT
+const candText = (k: ContactCandidate) => contactSourceText({ source: k.source, source_detail: k.detail, source_date: k.date })
+/** amber: an old address / an automatic sender / a client's contact */
+function AddressNotes({ date, automatic, client }: { date?: string | null; automatic?: boolean; client?: boolean }) {
+  const old = oldAddressNote({ source_date: date }, today())
+  return <>
+    {old && <span className="block text-xs text-amber-800" data-testid="request-old">{old}</span>}
+    {automatic && <span className="block text-xs text-amber-800" data-testid="request-automatic">{AUTOMATIC_NOTE}</span>}
+    {client && <span className="block text-xs text-amber-800" data-testid="request-client">{CLIENT_NOTE}</span>}
+  </>
+}
+/** no address, but there is another way (or, next to an address: also a personal area) */
+function OtherWays({ c, compact }: { c: ContactView; compact?: boolean }) {
+  const link = (href: string, id: string) => <a href={href} target="_blank" rel="noreferrer" dir="ltr" className="inline-flex max-w-full items-center gap-1 break-all underline" data-testid={id}>{compact ? 'פתח' : href} <ExternalLink className="size-3 shrink-0" /></a>
+  if (c.channel === 'portal') return null
+  return <>
+    {c.personal_area_url && <span className={cn('block text-sky-900', compact ? 'text-[11px]' : 'text-sm')} data-testid="request-personal-area">לספק הזה יש אזור אישי: {link(c.personal_area_url, 'request-personal-area-link')}</span>}
+    {(c.channel === 'none' || c.automatic) && !c.personal_area_url && c.contact_page_url && <span className={cn('block text-sky-900', compact ? 'text-[11px]' : 'text-sm')} data-testid="request-contact-page">לספק הזה יש דף יצירת קשר: {link(c.contact_page_url, 'request-contact-page-link')}</span>}
+  </>
+}
+const hasOtherWay = (c: ContactView) => !!(c.personal_area_url || c.contact_page_url)
+
 function ContactLine({ c }: { c: ContactView }) {
   if (c.channel === 'portal') return (
     <div className="space-y-1 rounded-md border border-sky-200 bg-sky-50 p-2 text-sm" data-testid="request-portal">
@@ -29,17 +54,33 @@ function ContactLine({ c }: { c: ContactView }) {
       {!!c.steps?.length && <ol className="list-decimal ps-5 text-xs text-sky-900">{c.steps.map((s) => <li key={s}>{s}</li>)}</ol>}
     </div>
   )
-  if (c.channel === 'none') return <p className="text-sm text-amber-800" data-testid="request-none">לא מצאתי כתובת — הוסף ידנית</p>
-  return <p className="text-xs text-muted-foreground" data-testid="request-source">{contactSourceText(c)}</p>
+  if (c.channel === 'none') return hasOtherWay(c) ? <OtherWays c={c} /> : <p className="text-sm text-amber-800" data-testid="request-none">{notFoundText(c.checked)}</p>
+  if ((c.candidates?.length ?? 0) > 1) return <OtherWays c={c} /> // the list below carries the sources
+  return <div><p className="text-xs text-muted-foreground" data-testid="request-source">{contactSourceText(c)}</p><AddressNotes date={c.source_date} automatic={c.automatic} client={c.candidates?.[0]?.client} /><OtherWays c={c} /></div>
 }
 
+/** one supplier, stage by stage: the server answers which stage is left (checked.next), so the text shows only what really runs */
+async function searchByStages(key: string, refresh: boolean, job: { stopped: boolean }, onStage: (s: Stage) => void): Promise<{ r: ContactsAnswer; mailError: string | null }> {
+  let r = await findSupplierContacts([key], { refresh, stage: 'mail' })
+  let mailError = r.mail_error ?? null
+  for (let i = 0; i < 2 && !job.stopped; i++) {
+    const next = r.ok ? r.contacts?.[0]?.checked?.next : null
+    if (!next) break
+    onStage(next)
+    r = await findSupplierContacts([key], { refresh, stage: next })
+    mailError ??= r.mail_error ?? null
+  }
+  return { r, mailError }
+}
 /** "בקש חשבונית מהספק" for one row (+ the same supplier's other open rows of the month, all ticked) */
 export function RequestDialog({ m, siblings, text, onClose, onMark, onDrafted, busy }: {
   m: ReconMovement | null; siblings: ReconMovement[]; text: string; onClose: () => void; onMark: (m: ReconMovement) => void; onDrafted: (ids: string[]) => void; busy: boolean
 }) {
   const [copied, setCopied] = useState(false)
   const [contact, setContact] = useState<ContactView | null>(null)
-  const [loading, setLoading] = useState(!!m)
+  const [stage, setStage] = useState<Stage | null>(m ? 'mail' : null) // Repair 87: the stage that is really running
+  const [mailErr, setMailErr] = useState<string | null>(null)
+  const loading = stage != null
   const [loadErr, setLoadErr] = useState<string | null>(null)
   const [to, setTo] = useState('')
   const [lang, setLang] = useState<'he' | 'en'>('he')
@@ -49,20 +90,26 @@ export function RequestDialog({ m, siblings, text, onClose, onMark, onDrafted, b
   const [res, setRes] = useState<DraftResult | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const rows = useMemo(() => (m ? [m, ...siblings.filter((x) => x.id !== m.id)] : []), [m, siblings])
-  const apply = (r: Awaited<ReturnType<typeof findSupplierContacts>>) => {
-    setLoading(false)
-    if (!r.ok || !r.contacts?.[0]) { setLoadErr(r.error ?? 'לא ניתן לחפש כתובת כרגע'); return }
-    const c = r.contacts[0]
-    setContact(c); setTo(c.address ?? ''); setLang(c.foreign_supplier ? 'en' : 'he')
+  const job = useRef<{ stopped: boolean } | null>(null) // the running search; a newer one / a closed dialog stops it
+  const start = (key: string, refresh: boolean) => {
+    if (job.current) job.current.stopped = true
+    const j: { stopped: boolean } = { stopped: false }
+    job.current = j
+    void searchByStages(key, refresh, j, setStage).then(({ r, mailError }) => {
+      if (j.stopped) return
+      setStage(null); setMailErr(mailError)
+      const c = r.contacts?.[0]
+      if (!r.ok || !c) { setLoadErr(r.error ?? 'לא ניתן לחפש כתובת כרגע'); return }
+      setContact(c); setTo(c.address ?? ''); setLang(c.foreign_supplier ? 'en' : 'he')
+    })
+    return j
   }
-  const load = (refresh = false) => { if (!m) return; setLoading(true); setLoadErr(null); void findSupplierContacts([m.merchant_norm], refresh).then(apply) }
   const key = m?.merchant_norm ?? null
+  const load = (refresh = false) => { if (!key) return; setStage('mail'); setLoadErr(null); setMailErr(null); start(key, refresh) }
   useEffect(() => {
     if (!key) return
-    let alive = true
-    void findSupplierContacts([key]).then((r) => { if (alive) apply(r) })
-    return () => { alive = false }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const j = start(key, false)
+    return () => { j.stopped = true }
   }, [key])
   const ids = rows.filter((x) => picked[x.id]).map((x) => x.id)
   const total = rows.filter((x) => picked[x.id]).reduce((s, x) => s + x.amount, 0)
@@ -96,9 +143,21 @@ export function RequestDialog({ m, siblings, text, onClose, onMark, onDrafted, b
             ))}
             {rows.length > 1 && <p className="text-xs text-muted-foreground">מייל אחד עם טבלה · סה״כ {money(total)}</p>}
           </div>
-          {loading && <p className="flex items-center gap-1 text-sm text-muted-foreground" data-testid="request-loading"><Loader2 className="size-4 animate-spin" /> מחפש את הכתובת של הספק (המייל שלך, אתר הספק)…</p>}
-          {loadErr && <p className="text-sm text-red-700" role="alert" data-testid="request-load-error">{loadErr} <Button size="xs" variant="ghost" onClick={() => void load()}>נסה שוב</Button></p>}
-          {contact && <ContactLine c={contact} />}
+          {loading && <p className="flex items-center gap-1 text-sm text-muted-foreground" data-testid="request-loading"><Loader2 className="size-4 animate-spin" /> {STAGE_TEXT[stage]}</p>}
+          {loadErr && <p className="text-sm text-red-700" role="alert" data-testid="request-load-error">{loadErr} <Button size="xs" variant="ghost" onClick={() => load()}>נסה שוב</Button></p>}
+          {mailErr && <p className="text-xs text-amber-800" data-testid="request-mail-error">חיפוש במייל לא זמין: {mailErr}</p>}
+          {contact && !loading && <ContactLine c={contact} />}
+          {contact && !loading && !res && contact.channel === 'email' && (contact.candidates?.length ?? 0) > 1 && (
+            <div className="space-y-1" role="radiogroup" aria-label="כתובות שמצאתי" data-testid="request-candidates">
+              {contact.candidates!.map((k) => (
+                <label key={k.address} className="flex cursor-pointer items-start gap-2 rounded-md border px-2 py-1.5 text-sm" data-testid="request-candidate">
+                  <input type="radio" name="request-candidate" className="mt-1" checked={to.trim().toLowerCase() === k.address} onChange={() => setTo(k.address)} />
+                  <span className="min-w-0"><span dir="ltr" className="block break-all text-right">{k.address}</span>
+                    <span className="block break-words text-xs text-muted-foreground" data-testid="request-source">{candText(k)}</span><AddressNotes date={k.date} automatic={k.automatic} client={'client' in k && !!k.client} /></span>
+                </label>
+              ))}
+            </div>
+          )}
           {contact && contact.channel !== 'portal' && !res && (
             <div className="flex flex-wrap items-end gap-2">
               <label className="flex min-w-64 flex-1 flex-col gap-1 text-xs">כתובת הספק
@@ -107,7 +166,7 @@ export function RequestDialog({ m, siblings, text, onClose, onMark, onDrafted, b
               <select value={lang} onChange={(e) => setLang(e.target.value as 'he' | 'en')} aria-label="שפה" className="h-8 rounded-md border bg-background px-2 text-sm" data-testid="request-lang">
                 <option value="he">עברית</option><option value="en">English</option>
               </select>
-              {contact.channel !== 'none' && <Button size="xs" variant="ghost" onClick={() => void load(true)} disabled={loading} data-testid="request-refresh">חפש שוב</Button>}
+              <Button size="xs" variant="ghost" onClick={() => load(true)} disabled={loading} data-testid="request-refresh">חפש שוב</Button>
             </div>
           )}
           {contact && contact.channel !== 'portal' && !res && to && aErr && <p className="text-xs text-red-700" data-testid="request-to-error">{aErr}</p>}
@@ -131,16 +190,27 @@ export function RequestDialog({ m, siblings, text, onClose, onMark, onDrafted, b
   )
 }
 
-async function loadContacts(keys: string[]): Promise<{ out: Record<string, ContactView>; error: string | null }> {
+/** every supplier of the click: the server searches a few per call and answers `remaining` — asked again until nothing is left */
+async function loadContacts(keys: string[], onProgress: (done: number) => void, alive: () => boolean): Promise<{ out: Record<string, ContactView>; error: string | null }> {
   const out: Record<string, ContactView> = {}
-  let error: string | null = null
-  for (let i = 0; i < keys.length; i += CONTACT_CHUNK) {
-    const r = await findSupplierContacts(keys.slice(i, i + CONTACT_CHUNK))
+  let error: string | null = null, web = WEB_MAX_SUPPLIERS, todo = keys
+  while (todo.length && alive()) {
+    const r = await findSupplierContacts(todo.slice(0, CONTACT_CHUNK), { web_budget: web })
     if (!r.ok) { error = r.error ?? 'לא ניתן לחפש כתובות כרגע'; break }
     for (const c of r.contacts ?? []) out[c.supplier_key] = c
     if (r.mail_error) error = `חיפוש במייל לא זמין: ${r.mail_error}`
+    web = r.web_off ? 0 : Math.max(0, web - (r.web_used ?? 0))
+    const left = todo.filter((k) => !out[k])
+    if (left.length === todo.length) { error ??= 'החיפוש נעצר לפני הסוף — סגור ופתח שוב כדי להמשיך'; break } // no progress: never loop
+    todo = left; onProgress(keys.length - left.length)
   }
   return { out, error }
+}
+/** where the address in the box came from (a typed one: "הוזן ידנית") */
+function BatchSource({ c, to }: { c: ContactView; to: string }) {
+  const a = to.trim().toLowerCase()
+  const k = c.candidates?.find((x) => x.address === a) ?? (a === (c.address ?? '') ? { source: c.source, detail: c.source_detail ?? null, date: c.source_date ?? null, automatic: !!c.automatic } : null)
+  return <span className="block break-words text-[11px] text-muted-foreground">{k ? contactSourceText({ source: k.source, source_detail: k.detail, source_date: k.date }) : 'הוזן ידנית'}{k && <AddressNotes date={k.date} automatic={k.automatic} client={'client' in k && !!k.client} />}</span>
 }
 type Group = { key: string; name: string; rows: ReconMovement[]; total: number }
 /** "הכן בקשות לכל החסרות (N ספקים)": contacts for every supplier, then ONE draft per supplier with an e-mail channel */
@@ -163,9 +233,10 @@ export function BatchRequestDialog({ open, onClose, monthLabel, rows, onDrafted 
   const [phase, setPhase] = useState<'loading' | 'ready' | 'drafting' | 'done'>('loading')
   const [err, setErr] = useState<string | null>(null)
   const [results, setResults] = useState<DraftResult[]>([])
+  const [foundN, setFoundN] = useState(0)
   useEffect(() => {
     let alive = true
-    void loadContacts(groups.map((g) => g.key)).then(({ out, error }) => {
+    void loadContacts(groups.map((g) => g.key), (n) => { if (alive) setFoundN(n) }, () => alive).then(({ out, error }) => {
       if (!alive) return
       if (error) setErr(error)
       setContacts(out); setTo(Object.fromEntries(Object.values(out).map((c) => [c.supplier_key, c.address ?? '']))); setPhase('ready')
@@ -197,7 +268,7 @@ export function BatchRequestDialog({ open, onClose, monthLabel, rows, onDrafted 
           <DialogTitle>בקשות חשבונית — {monthLabel}</DialogTitle>
           <DialogDescription>טיוטה אחת לכל ספק בתיקיית הטיוטות באאוטלוק (טבלה כשיש כמה חיובים). שום דבר לא נשלח — אתה שולח (א׳–ה׳ 09:00–17:00).</DialogDescription>
         </DialogHeader>
-        {phase === 'loading' && <p className="flex items-center gap-1 py-6 text-sm text-muted-foreground" data-testid="batch-loading"><Loader2 className="size-4 animate-spin" /> מחפש כתובת לכל ספק…</p>}
+        {phase === 'loading' && <p className="flex items-center gap-1 py-6 text-sm text-muted-foreground" data-testid="batch-loading"><Loader2 className="size-4 animate-spin" /> מחפש כתובת לכל ספק…{foundN > 0 && ` (${foundN} מתוך ${groups.length})`}</p>}
         {err && <p className="text-sm text-red-700" role="alert" data-testid="batch-error">{err}</p>}
         {phase !== 'loading' && (
           <div className="max-h-[55vh] overflow-y-auto">
@@ -218,7 +289,13 @@ export function BatchRequestDialog({ open, onClose, monthLabel, rows, onDrafted 
                           : <div className="space-y-0.5">
                               <input dir="ltr" value={to[g.key] ?? ''} disabled={phase !== 'ready'} onChange={(e) => setTo((t) => ({ ...t, [g.key]: e.target.value }))}
                                 placeholder={c.channel === 'none' ? 'לא מצאתי כתובת — הוסף ידנית' : ''} className="h-7 w-full rounded-md border bg-background px-2 text-xs" data-testid="batch-to" />
-                              <span className="block text-[11px] text-muted-foreground">{c.channel === 'none' && !to[g.key] ? 'לא מצאתי כתובת — הוסף ידנית' : contactSourceText(c)}</span>
+                              {c.channel === 'none' && !to[g.key]
+                                ? !hasOtherWay(c) && <span className="block text-[11px] text-muted-foreground">{notFoundText(c.checked)}</span>
+                                : <BatchSource c={c} to={to[g.key] ?? ''} />}
+                              {phase === 'ready' && c.candidates?.filter((k) => k.address !== (to[g.key] ?? '').trim().toLowerCase()).map((k) => (
+                                <button key={k.address} type="button" className="block max-w-full cursor-pointer truncate text-right text-[11px] text-sky-800 underline" title={candText(k)} onClick={() => setTo((t) => ({ ...t, [g.key]: k.address }))} data-testid="batch-candidate">או: <span dir="ltr">{k.address}</span></button>
+                              ))}
+                              <OtherWays c={c} compact />
                             </div>}
                       </td>
                       <td className="px-2 py-1.5 text-xs">
