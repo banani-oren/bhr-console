@@ -113,3 +113,7 @@ Verified 2026-12-04: a temporary admin-only edge function (`paperless-probe`, JW
 - **Continuation signal:** a receipt made as a continuation carries the bill's `aItems[].sProductID` (30117↔10171 `ubak8dc2bs`, 30124↔10169 `ubac4mcac7`, 30122↔10175, 30123↔10173); API receipt 30125 has a different product (`uverswaou6` vs 10172's `ubaknss4ok`). Used only to rank candidates ("נוצרה מחשבון העסקה"), never as a requirement.
 - **State seen in that search (21:41:01Z):** 10172 `bClosed:true`; 30125 present; 10182 (same "משרה 1572 (70%)" item, ₪14,868 incl. VAT) `bClosed:true`.
 - **Real calls spent in Repair 61:** 1 documents.search (2026-12-09 21:41:01Z, read-only). 0 creates, 0 previews, 0 PDF downloads, nothing modified.
+
+## Repair 86 (2026-12-26)
+- **1 real documents.search** (18:42:38Z, iDocType 1, 2026-01-01 → 2026-12-26): 321 expense documents, the same set as on 2026-12-21. Oren had uploaded supplier invoices around 26/12; none was returned.
+- **Open question (not verified):** whether `documents.search` returns documents that were uploaded but not yet processed in Paperless. Check with one specific invoice.
