@@ -33,7 +33,8 @@
     "test:supplier-contact": "node scripts/test-supplier-contact.mjs",
     "test:send-date": "node scripts/test-send-date.mjs",
     "test:recon-focus": "node scripts/test-recon-focus.mjs",
-    "test:mail-automation": "node scripts/test-mail-automation.mjs"
+    "test:mail-automation": "node scripts/test-mail-automation.mjs",
+    "test:paperless-check": "node scripts/test-paperless-check.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

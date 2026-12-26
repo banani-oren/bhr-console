@@ -19,11 +19,13 @@
 // decisions, forwarded + ingested, settled findings) in every list, the month picker and the card filter; the mailbox is searched
 // on its own when the tab opens (server: every 6 h at most), evidence on "נמצא במייל", "העבר אוטומטית חשבוניות מ-<ספק>" (a rule
 // Oren switches on, listed in "כללים שאישרת"), the portal line + "הורדתי והעברתי", "פייפרלס — נדחו לאחרונה" and "פורטלים".
+// Repair 86 (additive): the sync itself moved to usePaperlessCheck (shared with the /cashflow header button "בדוק מה חדש בפייפרלס");
+// `show=all` (set by its result dialog) = "הכל" for this visit only + the section of ?row= opened; ?doc= highlights a document row.
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Copy, ExternalLink, FileDown, Loader2, Lock, RefreshCw, Undo2, X } from 'lucide-react'
-import { evidenceFor, ownerTransfers, type EvidenceCtx } from '@/lib/movementEvidence'
+import { evidenceFor, type EvidenceCtx } from '@/lib/movementEvidence'
 import type { FinMov } from '@/lib/financeMoney'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -31,11 +33,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { HE_MONTHS } from '@/lib/cashflow'
 import { cardLabel } from '@/lib/financeMoney'
 import {
-  invoiceRequestText, reconcileExpenses, reconMonth, supplierKey, toCategoryRules, EXPENSE_STATUS_LABEL, STATUS_LABEL,
-  type ExpenseResult, type MovementResult, type ReconMovement, type RuleApproval,
+  invoiceRequestText, reconMonth, supplierKey, EXPENSE_STATUS_LABEL, STATUS_LABEL,
+  type ExpenseResult, type MovementResult, type ReconMovement, type ReconResult,
 } from '@/lib/expenseMatch'
 import {
-  RECON_INVALIDATE, addAlias, addDecision, closeMonth, coveredMonths, reconErrorText, revokeDecision, saveMovementLabel, syncPaperlessExpenses, useReconData,
+  RECON_INVALIDATE, addAlias, addDecision, closeMonth, reconErrorText, revokeDecision, saveMovementLabel, useReconData,
   addNote, applyNotePlan, checkReconNote, revokeLink, revokeRule, updateNoteText,
   type PaperlessExpenseView, type ReconNote,
   approveBuiltIn, approveCategoryRule, rejectProposal,
@@ -50,7 +52,9 @@ import { duplicateCandidates } from '@/lib/paperlessFeedback'
 import { callInvoiceMail } from '@/lib/invoiceMailData'
 import { cn } from '@/lib/utils'
 import EntryChecksSection from '@/components/cashflow/EntryChecksSection'
-import { EC_KEYS, runEntryChecks } from '@/lib/entryChecksData'
+import { useReconResult } from '@/hooks/useReconResult'
+import { usePaperlessCheck } from '@/hooks/usePaperlessCheck'
+import { cooldownText } from '@/lib/paperlessCheck'
 import { applyView, DEFAULT_VIEW, focusCount, focusLine, portalGroups, portalOf, rowDone, type PortalContact, type ReconView, type RowMailState } from '@/lib/reconFocus'
 import { enableAutoForward, RECON_KEYS, saveReconView, useReconView, useSupplierContactRows } from '@/lib/expenseReconData'
 import { autoForwardLabel, OPEN_TAB_STALE_MS } from '@/lib/mailAutomation'
@@ -91,9 +95,10 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const [card, setCard] = useState('all')
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'amount', dir: -1 })
   const [open, setOpen] = useState<Record<string, boolean>>({})
-  const [busy, setBusy] = useState<string | null>(null)
+  const paperless = usePaperlessCheck() // Repair 86: one sync, one busy state, shared with the header button
+  const [busyLocal, setBusy] = useState<string | null>(null)
+  const busy = busyLocal ?? (paperless.busy ? 'sync' : null)
   const [err, setErr] = useState<string | null>(null)
-  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [reasonFor, setReasonFor] = useState<ReconMovement | null>(null)
   const [requestFor, setRequestFor] = useState<ReconMovement | null>(null)
   const [manualFor, setManualFor] = useState<PaperlessExpenseView | null>(null)
@@ -104,31 +109,19 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   // Repair 85: "רק מה שחסר" / "הכל" (recon_user_prefs, per user)
   const viewQ = useReconView()
   const [viewLocal, setViewLocal] = useState<ReconView | null>(null)
-  const view: ReconView = viewLocal ?? viewQ.data ?? DEFAULT_VIEW
+  const landing = params.get('show') === 'all' // Repair 86: "הכל" for this visit — never saved
+  const view: ReconView = landing ? 'all' : viewLocal ?? viewQ.data ?? DEFAULT_VIEW
   const focus = view === 'missing'
-  const setView = (v: ReconView) => { setViewLocal(v); void saveReconView(v).then(() => qc.setQueryData(RECON_KEYS.view, v)).catch(() => undefined) }
+  const setView = (v: ReconView) => { if (landing) setParams((p) => { const n = new URLSearchParams(p); n.delete('show'); return n }, { replace: true }); setViewLocal(v); void saveReconView(v).then(() => qc.setQueryData(RECON_KEYS.view, v)).catch(() => undefined) }
   const contactsQ = useSupplierContactRows()
   const contactMap = useMemo(() => new Map<string, PortalContact>((contactsQ.data ?? []).map((c) => [c.supplier_key, c])), [contactsQ.data])
   const [afConfirm, setAfConfirm] = useState<string | null>(null)
   const [autoMsg, setAutoMsg] = useState<string | null>(null)
 
-  const cats = useMemo(() => new Map((data.categoriesQ.data ?? []).map((c) => [c.id, c.name])), [data.categoriesQ.data])
   const expensesById = useMemo(() => new Map((data.expensesQ.data ?? []).map((e) => [e.id, e])), [data.expensesQ.data])
-  const covered = useMemo(() => coveredMonths(data.syncsQ.data ?? []), [data.syncsQ.data])
-  // Repair 71 B1: business bank debits that arrived in the owner's private account (fingerprints: date, amount, אסמכתא)
-  const owner = useMemo(() => ownerTransfers(data.movementsQ.data ?? [], data.fingerprintsQ.data ?? []), [data.movementsQ.data, data.fingerprintsQ.data])
   const labels = useMemo(() => new Map((data.labelsQ.data ?? []).map((l) => [l.movement_id, l.label])), [data.labelsQ.data])
   const movById = useMemo(() => new Map((data.movementsQ.data ?? []).map((m) => [m.id, m])), [data.movementsQ.data])
-  const result = useMemo(() => {
-    if (!data.movementsQ.data || !data.expensesQ.data || !data.decisionsQ.data || !data.aliasesQ.data || !data.categoriesQ.data) return null
-    return reconcileExpenses({
-      movements: data.movementsQ.data.map((m) => ({ ...m, category: m.category_id ? cats.get(m.category_id) ?? null : null })),
-      expenses: data.expensesQ.data, decisions: data.decisionsQ.data, aliases: data.aliasesQ.data, coveredMonths: covered,
-      ownerTransferIds: new Set(owner.keys()),
-      links: data.linksQ.data ?? [], seriesRules: data.rulesQ.data ?? [], // Repair 72
-      categoryRules: data.categoryRulesQ.data ? toCategoryRules(data.categoryRulesQ.data, cats) : [], approvals: (data.approvalsQ.data ?? []) as RuleApproval[], // Repair 82
-    })
-  }, [data.movementsQ.data, data.expensesQ.data, data.decisionsQ.data, data.aliasesQ.data, data.categoriesQ.data, cats, covered, owner, data.linksQ.data, data.rulesQ.data, data.categoryRulesQ.data, data.approvalsQ.data])
+  const { result, cats, owner } = useReconResult(data) // Repair 86: the same matcher input as the header's result dialog
   const decidedAt = useMemo(() => new Map((data.decisionsQ.data ?? []).map((d) => [d.id, d.created_at])), [data.decisionsQ.data])
   // Repair 82: the latest draft per movement ("טיוטה מחכה באאוטלוק")
   const draftOf = useMemo(() => {
@@ -165,11 +158,12 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   const lastOk = (data.syncsQ.data ?? []).find((s) => s.status === 'ok') ?? null
   const mailRows = useMailRowStates(ym)
   const focusRow = params.get('row')
+  const focusDoc = params.get('doc') // Repair 86: a Paperless document row
   useEffect(() => {
-    if (!focusRow || !mo) return
-    const el = document.querySelector(`[data-testid="recon-row"][data-id="${CSS.escape(focusRow)}"]`)
+    if ((!focusRow && !focusDoc) || !mo) return
+    const el = document.querySelector(focusRow ? `[data-testid="recon-row"][data-id="${CSS.escape(focusRow)}"]` : `[data-testid="recon-exp-row"][data-id="${CSS.escape(focusDoc!)}"]`)
     if (el) el.scrollIntoView({ block: 'center' })
-  }, [focusRow, mo])
+  }, [focusRow, focusDoc, mo])
   // Repair 85: what is done — Paperless matched / covered / Oren's decision, or forwarded and ingested
   const mailOf = (id: string): RowMailState => { const ms = mailRows.get(id); return ms ? (ms.kind === 'forwarded' ? { kind: 'forwarded', result: ms.f.result ?? null } : { kind: ms.kind }) : null }
   const isDone = (x: MovementResult) => rowDone(x, mailOf(x.m.id)) != null
@@ -256,23 +250,10 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     if (p.ruleKey.startsWith('category:')) return approveCategoryRule(p.ruleKey.slice(9), p.ruleLabel)
   })
   const confirmedDecisionOf = (x: MovementResult) => (data.decisionsQ.data ?? []).find((d) => !d.revoked_at && d.decision === 'confirm_match' && d.movement_id === x.m.id)?.id ?? null
-  const sync = async () => {
-    setBusy('sync'); setSyncMsg(null)
-    const r = await syncPaperlessExpenses()
-    setBusy(null)
-    setSyncMsg(r.ok ? { ok: true, text: `עודכן מפייפרלס: ${r.fetched ?? 0} מסמכים${r.inserted ? ` · ${r.inserted} חדשים` : ''}${r.removed ? ` · ${r.removed} נמחקו בפייפרלס` : ''}` } : { ok: false, text: r.error ?? 'שגיאה' })
-    refresh()
-    // Repair 81: "בדיקת הזנות" re-runs on the synced documents (one call to entry-checks — it never calls Paperless)
-    if (r.ok) void runEntryChecks('sync').then(() => { void qc.invalidateQueries({ queryKey: EC_KEYS.checks }); void qc.invalidateQueries({ queryKey: EC_KEYS.runs }) })
-    // Repair 73: "again on the next sync" — Paperless's answers to forwards still pending (no Graph call when none is pending)
-    void callInvoiceMail({ action: 'feedback' }, 60000).then(() => { void qc.invalidateQueries({ queryKey: ['invoice-mail'] }) })
-  }
-  /** Repair 73: a forwarded document was ingested → one sync, unless one ran in the last 7 minutes (Paperless ≈ 1 call / 7 min) */
-  const onIngested = () => {
-    const last = (data.syncsQ.data ?? [])[0]
-    if (busy === 'sync' || (last && Date.now() - Date.parse(last.started_at) < 7 * 60_000)) return
-    void sync()
-  }
+  /** Repair 73: a forwarded document was ingested → one sync, unless Paperless was called in the last 7 minutes (≈ 1 call / 7 min).
+   *  Repair 86: through the shared hook; an automatic sync never opens the result dialog. */
+  const onIngested = () => { void paperless.run('auto') }
+  const syncMsg = paperless.message
   /** Repair 73: "כבר קיים בפייפרלס" → the same supplier's document with a wider tolerance (±₪5 / ex-VAT, ±60 days) */
   const dupSuggestion = (m: ReconMovement) => {
     if (!result || !data.expensesQ.data) return null
@@ -491,7 +472,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
     </div>
   )
   const sectionEl = ({ id, title, rows, sum, collapsed, tone, children }: { id: string; title: string; rows: number; sum: number; collapsed?: boolean; tone?: string; children: React.ReactNode }) => {
-    const isOpen = open[id] ?? !collapsed
+    const isOpen = open[id] ?? (!collapsed || (landing && id === focusSection))
     return (
       <Card data-testid={`recon-section-${id}`}>
         <CardContent className="space-y-2 py-3">
@@ -505,6 +486,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
       </Card>
     )
   }
+  // Repair 86: arriving from the result dialog on a row of a collapsed section ("מתועד") → that section starts open
+  const focusSection = focusRow ? Object.entries(mo.rows).find(([, rows]) => rows.some((x) => x.m.id === focusRow))?.[0] ?? null : null
   const missingRows = [...mo.rows.missing, ...mo.rows.pending_source]
   // Repair 85: the header line — every charge of the month + every Paperless document without payment
   const allMonthRows = Object.values(mo.rows).flat()
@@ -561,9 +544,10 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
           <p className="text-xs text-muted-foreground" data-testid="recon-rhythm">סגירה מומלצת עד ה-10 בחודש העוקב (לפני דיווח המע״מ ב-15)</p>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="recon-sync">
             <span>הוצאות מפייפרלס: {lastOk?.finished_at ? `עודכן לאחרונה ${stamp(lastOk.finished_at)}` : 'טרם סונכרן'}</span>
-            <Button size="xs" variant="ghost" onClick={() => void sync()} disabled={busy != null} data-testid="recon-sync-btn">
+            <Button size="xs" variant="ghost" onClick={() => void paperless.run('click')} disabled={busy != null || paperless.waitMinutes > 0} data-testid="recon-sync-btn">
               {busy === 'sync' ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />} סנכרן מפייפרלס
             </Button>
+            {!paperless.busy && paperless.waitMinutes > 0 && <span data-testid="recon-sync-wait">{cooldownText(paperless.waitMinutes)}</span>}
             {syncMsg && <span className={syncMsg.ok ? 'text-green-700' : 'text-red-700'} role="status" data-testid="recon-sync-msg">{syncMsg.text}</span>}
           </div>
           {closed && <p className="rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-700" data-testid="recon-closed-banner">
@@ -583,7 +567,7 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
           <span className="text-[11px] text-muted-foreground">טיוטה אחת לכל ספק בתיקיית הטיוטות באאוטלוק — אתה שולח</span></div>}
         {rowsEl({ rows: missingRows, kind: 'missing' })}</> })}
       {sectionEl({ id: 'suggested', title: 'התאמה מוצעת', rows: mo.rows.suggested.length, sum: mo.suggested, tone: 'text-amber-700', children: rowsEl({ rows: mo.rows.suggested, kind: 'suggested' }) })}
-      {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={focus ? [] : mo.expenseResolved} busy={busy} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
+      {sectionEl({ id: 'nopay', title: 'הוצאה בפייפרלס בלי תשלום', rows: mo.noPayment.length, sum: mo.noPayment.reduce((s, x) => s + x.e.amount_total, 0), children: <><ExpenseRows rows={mo.noPayment} resolved={focus ? [] : mo.expenseResolved} busy={busy} focusId={focusDoc} onDecide={(e, d) => void act(`${d}:${e.id}`, () => addDecision({ paperless_expense_id: e.id, decision: d }))}
           onRevoke={(id) => void revoke(id)} onManual={(e) => setManualFor(expensesById.get(e.id) ?? null)} /></> })}
       {/* Repair 81: "בדיקת הזנות" — above "מתועד" */}
       <EntryChecksSection month={ym} monthLabel={ymLabel(ym)} docsById={expensesById} focus={focus} />
@@ -626,8 +610,8 @@ export default function ExpenseReconTab({ today, vatBp }: { today: string; vatBp
   )
 }
 
-function ExpenseRows({ rows, resolved, busy, onDecide, onRevoke, onManual }: {
-  rows: ExpenseResult[]; resolved: ExpenseResult[]; busy: string | null
+function ExpenseRows({ rows, resolved, busy, focusId, onDecide, onRevoke, onManual }: {
+  rows: ExpenseResult[]; resolved: ExpenseResult[]; busy: string | null; focusId?: string | null
   onDecide: (e: ExpenseResult['e'], d: 'paid_private' | 'cash' | 'duplicate') => void; onRevoke: (id: string) => void; onManual: (e: ExpenseResult['e']) => void
 }) {
   const all = [...rows, ...resolved].sort((a, b) => b.e.amount_total - a.e.amount_total)
@@ -639,7 +623,7 @@ function ExpenseRows({ rows, resolved, busy, onDecide, onRevoke, onManual }: {
         </thead>
         <tbody>
           {all.map((x) => (
-            <tr key={x.e.id} className="border-t align-top hover:bg-muted/30" data-testid="recon-exp-row" data-status={x.status} data-id={x.e.id}>
+            <tr key={x.e.id} className={cn('border-t align-top hover:bg-muted/30', focusId === x.e.id && 'bg-amber-50 ring-2 ring-inset ring-amber-300')} data-testid="recon-exp-row" data-status={x.status} data-id={x.e.id}>
               <td className="px-2 py-1.5 tabular-nums">{dmy(x.e.doc_date)}</td>
               <td className="px-2 py-1.5">{x.e.supplier}</td>
               <td className="px-2 py-1.5 text-xs">{x.e.doc_number ?? '—'}</td>
@@ -686,7 +670,7 @@ function ReasonDialog({ m, onClose, onSave, busy }: { m: ReconMovement | null; o
   )
 }
 
-function ManualMatchDialog({ e, onClose, onPick, result, busy }: { e: PaperlessExpenseView | null; onClose: () => void; onPick: (e: PaperlessExpenseView, m: ReconMovement) => void; result: ReturnType<typeof reconcileExpenses>; busy: boolean }) {
+function ManualMatchDialog({ e, onClose, onPick, result, busy }: { e: PaperlessExpenseView | null; onClose: () => void; onPick: (e: PaperlessExpenseView, m: ReconMovement) => void; result: ReconResult; busy: boolean }) {
   const cands = useMemo(() => {
     if (!e) return []
     const d0 = Date.parse(e.doc_date)

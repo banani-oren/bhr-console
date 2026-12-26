@@ -74,20 +74,28 @@ export function mapExpenseDoc(d: PaperlessExpenseDoc): PaperlessExpenseRow | nul
 /** The sync window: from 01/01 of the first year we reconcile to today (one documents.search per sync). */
 export const EXPENSE_SYNC_FROM = '2026-01-01'
 
+/** Repair 86: a document that was not stored before this sync (shown to Oren after "בדוק מה חדש בפייפרלס"). */
+export type NewExpenseDoc = Pick<PaperlessExpenseRow, 'paperless_doc_id' | 'doc_date' | 'supplier' | 'doc_number' | 'amount_total'>
+export const NEW_DOCS_MAX = 100
+
 /**
  * What one sync changes. A stored API row inside the window that Paperless no longer returns was deleted there →
  * `removed_at` (never deleted here: a decision may point to it). A row that comes back is restored.
+ * Repair 86: newDocuments = the inserted ones, newest first, at most NEW_DOCS_MAX (`inserted` stays the true total).
  */
 export function planExpenseSync(
   existing: { id: string; paperless_doc_id: string | null; doc_date: string; removed_at: string | null; source: string }[],
   fetched: PaperlessExpenseRow[],
   window: { from: string; to: string },
-): { upsert: PaperlessExpenseRow[]; remove: string[]; restore: string[]; inserted: number; updated: number } {
+): { upsert: PaperlessExpenseRow[]; remove: string[]; restore: string[]; inserted: number; updated: number; newDocuments: NewExpenseDoc[] } {
   const seen = new Set(fetched.map((r) => r.paperless_doc_id))
   const known = new Map(existing.filter((e) => e.paperless_doc_id).map((e) => [e.paperless_doc_id as string, e]))
   const remove = existing.filter((e) => e.source === 'api' && e.paperless_doc_id && !seen.has(e.paperless_doc_id) && !e.removed_at
     && e.doc_date >= window.from && e.doc_date <= window.to).map((e) => e.id)
   const restore = fetched.map((r) => known.get(r.paperless_doc_id)).filter((e) => e && e.removed_at).map((e) => e!.id)
-  const inserted = fetched.filter((r) => !known.has(r.paperless_doc_id)).length
-  return { upsert: fetched, remove, restore, inserted, updated: fetched.length - inserted }
+  const fresh = fetched.filter((r) => !known.has(r.paperless_doc_id))
+  const inserted = fresh.length
+  const newDocuments = [...fresh].sort((a, b) => b.doc_date.localeCompare(a.doc_date) || a.paperless_doc_id.localeCompare(b.paperless_doc_id)).slice(0, NEW_DOCS_MAX)
+    .map(({ paperless_doc_id, doc_date, supplier, doc_number, amount_total }) => ({ paperless_doc_id, doc_date, supplier, doc_number, amount_total }))
+  return { upsert: fetched, remove, restore, inserted, updated: fetched.length - inserted, newDocuments }
 }

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { CF_KEYS, useFinanceCategories, useFinanceMovements } from '@/lib/cashflowData'
 import { APPROVAL_COLS, CATEGORY_RULE_COLS, supplierKey, type RuleApproval, type ReconAlias, type ReconDecision, type ReconExpense, type ReconLink, type ReconSeriesRule } from '@/lib/expenseMatch'
+import type { NewExpenseDoc } from '@/lib/paperlessExpenses'
 import type { CheckApply, CheckResult } from '@/lib/noteChecks'
 import type { Fingerprint, MovementLabel } from '@/lib/movementEvidence'
 import { DEFAULT_VIEW, type PortalContact, type ReconView } from '@/lib/reconFocus'
@@ -24,6 +25,7 @@ export const RECON_KEYS = {
   requests: ['recon', 'invoice-requests'] as const, // Repair 82
   view: ['recon', 'view-pref'] as const, // Repair 85
   contactRows: ['recon', 'supplier-contact-rows'] as const, // Repair 85
+  paperlessClock: ['recon', 'paperless-clock'] as const, // Repair 86
 }
 const must = <T,>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data }
 /** "1234.56" → 123456 agorot without floating point */
@@ -35,15 +37,15 @@ export function decToAg(v: string | number | null | undefined): number {
   return neg ? -ag : ag
 }
 
-export type PaperlessExpenseView = ReconExpense & { account_name: string | null; currency: string | null; amount_currency: number | null; supplier_ref: string | null }
+export type PaperlessExpenseView = ReconExpense & { paperless_doc_id: string | null; account_name: string | null; currency: string | null; amount_currency: number | null; supplier_ref: string | null }
 export async function fetchPaperlessExpenses(): Promise<PaperlessExpenseView[]> {
   const out: PaperlessExpenseView[] = []
   for (let from = 0; ; from += 1000) {
     const rows = must(await supabase.from('paperless_expenses')
-      .select('id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, amount_currency, removed_at')
+      .select('id, paperless_doc_id, doc_date, supplier, supplier_ref, doc_number, account_name, amount_total, vat, currency, amount_currency, removed_at')
       .order('doc_date').order('id').range(from, from + 999)) as Record<string, string | null>[]
     for (const r of rows) out.push({
-      id: r.id as string, doc_date: r.doc_date as string, supplier: r.supplier as string, supplier_ref: r.supplier_ref, doc_number: r.doc_number,
+      id: r.id as string, paperless_doc_id: r.paperless_doc_id, doc_date: r.doc_date as string, supplier: r.supplier as string, supplier_ref: r.supplier_ref, doc_number: r.doc_number,
       account_name: r.account_name, amount_total: decToAg(r.amount_total), vat: decToAg(r.vat), currency: r.currency,
       amount_currency: r.amount_currency == null ? null : decToAg(r.amount_currency), removed_at: r.removed_at,
     })
@@ -226,13 +228,28 @@ export async function closeMonth(month: string, snapshot: Record<string, unknown
   if (r.error) throw new Error(r.error.message)
 }
 /** ONE Paperless call (edge function paperless-expenses). Never throws: { ok, error }. */
-export async function syncPaperlessExpenses(): Promise<{ ok: boolean; error?: string; fetched?: number; inserted?: number; removed?: number }> {
+export async function syncPaperlessExpenses(): Promise<{ ok: boolean; error?: string; code?: string; fetched?: number; inserted?: number; removed?: number; new_documents?: NewExpenseDoc[] }> {
   try {
     const { data, error } = await supabase.functions.invoke('paperless-expenses', { body: { action: 'sync' } })
     if (error) return { ok: false, error: 'לא ניתן לסנכרן מפייפרלס כרגע — נסה שוב בעוד כמה דקות' }
     return data as { ok: boolean; error?: string }
   } catch {
     return { ok: false, error: 'לא ניתן לסנכרן מפייפרלס כרגע — נסה שוב בעוד כמה דקות' }
+  }
+}
+/** Repair 86: when Paperless was last called (any run, ok or not: the expense sync + the P&L income sync share one key) and the
+ *  last successful expense sync. No Paperless call. */
+export type PaperlessClock = { lastCallAt: string | null; lastOkAt: string | null }
+export async function fetchPaperlessClock(): Promise<PaperlessClock> {
+  const [exp, inc, okRun] = await Promise.all([
+    supabase.from('paperless_expense_syncs').select('started_at').order('started_at', { ascending: false }).limit(1),
+    supabase.from('pnl_syncs').select('started_at').eq('kind', 'income').order('started_at', { ascending: false }).limit(1),
+    supabase.from('paperless_expense_syncs').select('finished_at').eq('status', 'ok').order('started_at', { ascending: false }).limit(1),
+  ])
+  const calls = [...(must(exp) as { started_at: string }[]), ...(must(inc) as { started_at: string }[])].map((r) => r.started_at)
+  return {
+    lastCallAt: calls.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
+    lastOkAt: (must(okRun) as { finished_at: string | null }[])[0]?.finished_at ?? null,
   }
 }
 export const reconErrorText = (e: unknown) => {

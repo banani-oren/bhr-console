@@ -10,6 +10,7 @@
 // the view / goal switches are gone (Repair 63's hero + quarter table were replaced by Blocks 2 + 3). Everything else of
 // Repair 62/63 — the 12-month chart + table with the plan rows, the category breakdown, the toggles, the scenario, the
 // insights, settings, "ללא מועד" — lives unchanged in the collapsed "כלים מתקדמים". URL keeps tab= and scn=.
+// Repair 86: "בדוק מה חדש בפייפרלס" (PaperlessCheckButton) in the header, on all four tabs — one read-only Paperless call per click.
 import { useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -39,6 +40,7 @@ import {
 import { cardLabel, cardSchedules, upcomingSettlements } from '@/lib/financeMoney'
 import WhereMoneyWent from '@/components/cashflow/WhereMoneyWent'
 import ExpenseReconTab from '@/components/cashflow/ExpenseReconTab'
+import PaperlessCheckButton from '@/components/cashflow/PaperlessCheckButton'
 import PnlTab from '@/components/cashflow/PnlTab'
 import { usePayrollMonths } from '@/lib/pnlData'
 import { salaryPayslips } from '@/lib/payroll'
@@ -94,7 +96,8 @@ export default function Cashflow() {
   // Repair 69: + 'recon' = "התאמת הוצאות"
   // Repair 78: + 'pnl' = "רווח והפסד"
   const tab = params.get('tab') === 'expenses' ? 'expenses' : params.get('tab') === 'recon' ? 'recon' : params.get('tab') === 'pnl' ? 'pnl' : 'forecast'
-  const setTab = (t: 'forecast' | 'expenses' | 'recon' | 'pnl') => setParams((p) => { const n = new URLSearchParams(p); if (t === 'forecast') n.delete('tab'); else n.set('tab', t); return n }, { replace: true })
+  const setTab = (t: 'forecast' | 'expenses' | 'recon' | 'pnl') => setParams((p) => { const n = new URLSearchParams(p); if (t === 'forecast') n.delete('tab'); else n.set('tab', t); n.delete('show'); return n }, { replace: true })
+  const [reconVisit, setReconVisit] = useState(0) // Repair 86: a click in the result dialog = a fresh visit of the recon tab (no leftover filters)
   // Repair 63: the scenario switch in the URL (Repair 64: view / goal / target params removed — the target is recover_months)
   const setParam = (k: string, v: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (v == null) n.delete(k); else n.set(k, v); return n }, { replace: true })
   const showScn = params.get('scn') === '1'
@@ -380,6 +383,7 @@ export default function Cashflow() {
     <div className="min-w-0 space-y-4" dir="rtl">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="flex items-center gap-2 text-2xl font-bold"><Wallet className="size-6 text-purple-600" /> תזרים</h1>
+        <div className="flex flex-wrap items-center gap-3">
         <div className="flex gap-1 rounded-lg border p-0.5" role="tablist">
           <button type="button" role="tab" aria-selected={tab === 'forecast'} onClick={() => setTab('forecast')} data-testid="cf-tab-forecast"
             className={cn('rounded-md px-3 py-1 text-sm cursor-pointer', tab === 'forecast' ? 'bg-purple-600 text-white' : 'hover:bg-muted')}>תחזית 12 חודשים</button>
@@ -390,10 +394,12 @@ export default function Cashflow() {
           <button type="button" role="tab" aria-selected={tab === 'pnl'} onClick={() => setTab('pnl')} data-testid="cf-tab-pnl"
             className={cn('rounded-md px-3 py-1 text-sm cursor-pointer', tab === 'pnl' ? 'bg-purple-600 text-white' : 'hover:bg-muted')}>רווח והפסד</button>
         </div>
+        <PaperlessCheckButton onOpenRecon={(t) => { setReconVisit((v) => v + 1); setParams((p) => { const n = new URLSearchParams(p); for (const k of ['row', 'doc', 'show']) n.delete(k); for (const [k, v] of Object.entries({ tab: 'recon', ...t })) n.set(k, v); return n }) }} />
+        </div>
       </div>
 
       {/* Repair 69: the recon tab has its own data, loading and error states — it never waits for the forecast */}
-      {tab === 'recon' && <ExpenseReconTab today={today} vatBp={vatBp} />}
+      {tab === 'recon' && <ExpenseReconTab key={reconVisit} today={today} vatBp={vatBp} />}
       {/* Repair 78: the P&L tab — own data, loading and error states */}
       {tab === 'pnl' && <PnlTab today={today} vatBp={vatBp} />}
 

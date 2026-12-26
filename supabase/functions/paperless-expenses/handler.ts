@@ -2,6 +2,7 @@
 // POST { action: 'sync' } → ONE documents.search { iDocType: 1, 01/01/2026 → today } → map (paperlessExpenses.ts, shared
 // with the browser + scripts) → upsert by dedupe_key; a stored document that Paperless no longer returns inside the window
 // gets removed_at (never deleted). One run row per call. No retry, no polling: one click = one call (≈1 call / 7 min limit).
+// Repair 86: the answer also carries new_documents (not stored before this run, newest first, ≤ 100) — additive, not logged.
 // POST { action: 'status' } → the last run (no Paperless call).
 // Dependency-injected (search + store) so scripts/r69/qa-sync.mjs runs THIS code against a MOCK Paperless.
 import { EXPENSE_SYNC_FROM, mapExpenseDoc, planExpenseSync, type PaperlessExpenseDoc, type PaperlessExpenseRow } from './lib/paperlessExpenses.ts'
@@ -56,7 +57,7 @@ export async function handle(body: { action?: string } | null, deps: Deps): Prom
   if (plan.remove.length) await deps.store.markRemoved(plan.remove, at)
   const result = { status: 'ok', finished_at: at, fetched: rows.length, inserted: plan.inserted, updated: plan.updated, removed: plan.remove.length }
   await deps.store.finishRun(runId, result)
-  return { status: 200, json: { ok: true, ...result, window } }
+  return { status: 200, json: { ok: true, ...result, window, new_documents: plan.newDocuments } }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the Supabase client (Deno import) is untyped here
